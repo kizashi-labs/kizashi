@@ -43,8 +43,18 @@ for _s in (sys.stdout, sys.stderr):
 
 # ok  	github.com/x/y	12.345s	coverage: 40.1% of statements
 # FAIL	github.com/x/y	600.123s
+# 	github.com/x/y		coverage: 0.0% of statements   ← 試験が 1 本も無い（-coverprofile 付き）
+# ?   	github.com/x/y	[no test files]                ← 同上（-coverprofile なし）
 # ok  	github.com/x/y	(cached)   ← 所要時間が無いので数えない
 LINE = re.compile(r'^(ok|FAIL)\s+(\S+)\s+(\d+(?:\.\d+)?)s\b')
+NO_TESTS = re.compile(r'^(?:\s+\S+/\S+\s+coverage: 0\.0% of statements|\?\s+\S+\s+\[no test files\])\s*$')
+
+
+def only_untested(lines) -> bool:
+    """出力が「試験の無いパッケージ」の行だけなら True（空の出力は False）。"""
+    body = [re.sub(r'^\d{4}-\d\d-\d\dT[\d:.]+Z\s', '', l.rstrip('\n')) for l in lines]
+    body = [l for l in body if l.strip()]
+    return bool(body) and all(NO_TESTS.match(l) for l in body)
 
 
 def parse(lines) -> list[tuple[str, str, float]]:
@@ -80,7 +90,11 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
 
     with open(a.file, encoding='utf-8', errors='replace') as f:
-        rows = parse(f)
+        lines = f.readlines()
+    rows = parse(lines)
+    if not rows and only_untested(lines):
+        print('試験のあるパッケージがありません（測る所要時間なし）: %s' % a.file)
+        return 0
     if not rows:
         # 数えられなかったことを、0 件と区別して言う。
         print('パッケージの要約行（ok/FAIL と秒数）が 1 行もありません: %s' % a.file)

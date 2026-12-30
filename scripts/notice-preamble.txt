@@ -1,0 +1,37 @@
+KIZASHI
+Copyright (c) 2026 camel
+
+This product includes software and detection content developed by third parties.
+The following is a summary of those components and their licenses.
+
+================================================================================
+DETECTION CONTENT
+================================================================================
+
+--------------------------------------------------------------------------------
+SigmaHQ community rules
+License: Detection Rule License (DRL) 1.1
+Copyright the SigmaHQ contributors
+https://github.com/SigmaHQ/sigma
+https://github.com/SigmaHQ/Detection-Rule-License
+
+Portions of the rules seeded into the `rules` database table are derived from,
+or adapted from, rules published by the SigmaHQ project and are used under the
+Detection Rule License 1.1. Attribution to SigmaHQ is retained here as required
+by that license. Rules authored for this project are marked with
+`author: Kizashi` (or `author: EDR Platform` in older revisions) and are covered
+by the project license (AGPL-3.0-or-later) rather than the DRL.
+--------------------------------------------------------------------------------
+
+--------------------------------------------------------------------------------
+MITRE ATT&CK®
+© 2015-2026 The MITRE Corporation
+https://attack.mitre.org/
+
+ATT&CK® is a registered trademark of The MITRE Corporation. Technique and tactic
+identifiers are used for interoperability and reference. This project is not
+affiliated with, endorsed by, or sponsored by The MITRE Corporation.
+--------------------------------------------------------------------------------
+
+依存ライブラリの一覧は scripts/gen_notice.py が生成しています。手で編集しないで
+ください（次の生成で消えます）。この前書きの元は scripts/notice-preamble.txt です。

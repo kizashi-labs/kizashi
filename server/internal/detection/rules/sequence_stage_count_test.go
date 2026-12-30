@@ -16,7 +16,6 @@ import (
 // 試すと、出荷物の指定が変わっても緑のまま残る。
 
 func shippedRule(t *testing.T, name string) *DetectionRule {
-	t.Skip("公開版は rulepacks/core.json を同梱しない（読むルールが無い）")
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "rulepacks", "core.json"))
 	if err != nil {
@@ -64,6 +63,7 @@ func feedStaged(t *testing.T, rule *DetectionRule, first map[string]any, n int, 
 }
 
 func TestShippedStagedRulesHonourStageCount(t *testing.T) {
+	t.Skip("公開版は rulepacks/core.json を同梱しない（読むルールが無い）")
 	auth := func(action string) map[string]any {
 		return map[string]any{"type": "auth", "agent_id": "host-1", "action": action,
 			"source_ip": "203.0.113.9", "username": "alice"}

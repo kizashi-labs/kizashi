@@ -42,14 +42,14 @@ func TestAgentRolloutStore_EnsureDoesNotOverwrite(t *testing.T) {
 	ctx := context.Background()
 	v := rolloutVersion(t, db)
 
-	r, err := s.EnsureAgentRollout(ctx, v, store.RolloutCanary, []string{" WIN-ENDPOINT-01 ", "ip-10-0-0-1", "", "win-endpoint-01"})
+	r, err := s.EnsureAgentRollout(ctx, v, store.RolloutCanary, []string{" WIN-ENDPOINT-01 ", "zz-linux-01", "", "win-endpoint-01"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if r.Version != v || r.Stage != store.RolloutCanary || r.StageChangedBy != "default" {
 		t.Fatalf("作った行: %+v", r)
 	}
-	if got := strings.Join(r.CanaryHosts, ","); got != "win-endpoint-01,ip-10-0-0-1" {
+	if got := strings.Join(r.CanaryHosts, ","); got != "win-endpoint-01,zz-linux-01" {
 		t.Fatalf("canary_hosts = %q（小文字・空白除去・重複除去・整列のはず）", got)
 	}
 
@@ -61,7 +61,7 @@ func TestAgentRolloutStore_EnsureDoesNotOverwrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Stage != store.RolloutAll || r.StageChangedBy != "operator" || strings.Join(r.CanaryHosts, ",") != "win-endpoint-01,ip-10-0-0-1" {
+	if r.Stage != store.RolloutAll || r.StageChangedBy != "operator" || strings.Join(r.CanaryHosts, ",") != "win-endpoint-01,zz-linux-01" {
 		t.Fatalf("既にある行が起動時の既定で書き換わった: %+v", r)
 	}
 
@@ -170,11 +170,11 @@ func TestAgentRolloutStore_SetCanaryHostsNormalizes(t *testing.T) {
 	if _, err := s.EnsureAgentRollout(ctx, v, store.RolloutCanary, []string{"old-host"}); err != nil {
 		t.Fatal(err)
 	}
-	r, err := s.SetAgentRolloutCanaryHosts(ctx, v, []string{"WIN-ENDPOINT-02", " ip-10-0-0-9 ", "ip-10-0-0-9"}, "op")
+	r, err := s.SetAgentRolloutCanaryHosts(ctx, v, []string{"WIN-ENDPOINT-02", " zz-linux-09 ", "zz-linux-09"}, "op")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(r.CanaryHosts, ","); got != "win-endpoint-02,ip-10-0-0-9" || r.StageChangedBy != "op" || r.Stage != store.RolloutCanary {
+	if got := strings.Join(r.CanaryHosts, ","); got != "win-endpoint-02,zz-linux-09" || r.StageChangedBy != "op" || r.Stage != store.RolloutCanary {
 		t.Fatalf("カナリアの差し替え: hosts=%q %+v", got, r)
 	}
 	// 差し替えた端末が update-check の判定（Allows）に効く。大小文字は問わない。

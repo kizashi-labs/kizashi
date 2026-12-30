@@ -63,6 +63,16 @@ class TestMain(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn('1 行もありません', out)
 
+    def test_a_shard_without_any_test_is_not_a_failure(self):
+        # 公開版の handlers は試験を同梱しないので、出力はこの 1 行だけになる。
+        untested = '\tgithub.com/x/server/internal/api/handlers\t\tcoverage: 0.0% of statements\n'
+        rc, out = self.run_main([untested, '?   \tgithub.com/x/y\t[no test files]\n'])
+        self.assertEqual(rc, 0)
+        self.assertIn('試験のあるパッケージがありません', out)
+        # 途中で切れた出力まで「試験が無い」と読まない。
+        rc, _ = self.run_main([untested, 'panic: boom\n'])
+        self.assertEqual(rc, 1)
+
 
 if __name__ == '__main__':
     unittest.main()

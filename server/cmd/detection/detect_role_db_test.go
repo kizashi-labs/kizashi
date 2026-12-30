@@ -174,6 +174,12 @@ func TestDetectionRunsAsDetectRole(t *testing.T) {
 		// 証明書の更新に所持証明を求める印（migration 566）。外せると古い経路に戻せる
 		`DELETE FROM agent_renewal_proof_required`,
 		`INSERT INTO agent_renewal_proof_required (agent_id) VALUES (gen_random_uuid())`,
+		// 端末へのコマンドの送り箱（migration 621）。積めると任意の端末に命令を送れる
+		`INSERT INTO agent_command_queue (agent_id, id, type, payload, issued_at, expires_at)
+		 VALUES ('x', 'x', 'isolate', '{}', now(), now())`,
+		`UPDATE agent_command_queue SET payload = payload`,
+		`DELETE FROM agent_command_queue`,
+		`SELECT payload FROM agent_command_queue LIMIT 1`,
 	} {
 		refusedForDetectRole(t, ctx, db, q)
 	}

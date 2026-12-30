@@ -67,11 +67,22 @@ func waitMaterialized(ctx context.Context, pool *pgxpool.Pool, name string) erro
 }
 
 // isRefreshOverlap は、別の更新が同じ範囲を処理しているというエラーか。
-// 22023 は引数の誤り一般の番号なので、文言まで見る。
+// 形は TimescaleDB の版で違う。どちらの番号もほかの誤りに使われるので、文言まで見る。
+//
+//	2.25.2      22023  materialization range … overlaps with existing range …
+//	それより後  55P03  could not refresh continuous aggregate … due to a concurrent refresh
 func isRefreshOverlap(err error) bool {
 	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "22023" &&
-		strings.Contains(pgErr.Message, "overlaps with existing range")
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	switch pgErr.Code {
+	case "22023":
+		return strings.Contains(pgErr.Message, "overlaps with existing range")
+	case "55P03":
+		return strings.Contains(pgErr.Message, "due to a concurrent refresh")
+	}
+	return false
 }
 
 func pause(ctx context.Context) error {

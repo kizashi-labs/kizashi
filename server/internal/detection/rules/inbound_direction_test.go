@@ -45,6 +45,7 @@ func feedInbound(t *testing.T, rule string, peerToSelf bool, conns []inboundConn
 }
 
 func TestInboundConnectionsAreReadPeerToSelf(t *testing.T) {
+	t.Skip("公開版は rulepacks/core.json を同梱しない（読むルールが無い）")
 	var rdp, web, scan, clients []inboundConn
 	for i := 0; i < 20; i++ {
 		rdp = append(rdp, inboundConn{"203.0.113.9", 51000 + i, 3389})

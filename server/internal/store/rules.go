@@ -349,7 +349,26 @@ func (s *RuleStore) Delete(ctx context.Context, id string) error {
 // Returns (true, nil) if a new row was inserted, (false, nil) if updated.
 // Community rules (source='sigmahq') are always updated; custom rules are
 // never overwritten by a community sync.
+//
+// ルールパックが引き取った SigmaHQ の規則は取り込まない（false を返す）。パックの行の id は
+// DB が振るので、先にパックを読み込んだ環境では id が衝突せず、直す前の版が別の行として
+// 増えて両方が鳴る。引き取った印は、パックの本文の行頭にある `id:`（related の中の id は
+// 字下げされているので当たらない）。
 func (s *RuleStore) Upsert(ctx context.Context, r *RuleRow) (created bool, err error) {
+	if r.Source == "sigmahq" {
+		var taken bool
+		if err := s.pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM rules
+				WHERE pack_key IS NOT NULL AND tenant_id IS NULL
+				  AND content ~ ('(^|\n)id:[ \t]*' || $1::uuid::text)
+			)`, r.ID).Scan(&taken); err != nil {
+			return false, fmt.Errorf("パックが引き取った規則かを調べる: %w", err)
+		}
+		if taken {
+			return false, nil
+		}
+	}
 	tag, err := s.pool.Exec(ctx, `
 		INSERT INTO rules (
 			id, name, type, platform, severity, content,

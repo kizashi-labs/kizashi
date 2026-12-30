@@ -53,7 +53,7 @@ var neverCalledReasons = map[string]string{
 	// ここから下は公開版の生成器が足したものです。呼び出し元が
 	// 有償機能の側にしか無く、それを同梱しないので届きません。
 	"AutoResponseStore.ToggleRule":             "公開版では呼び出し元を同梱しないため、呼ぶ人がいません（auto_response_store.go:234）。**本流では呼ばれています。**",
-	"CommandStore.EnqueueApplyPolicy":          "公開版では呼び出し元を同梱しないため、呼ぶ人がいません（rules.go:616）。**本流では呼ばれています。**",
+	"CommandStore.EnqueueApplyPolicy":          "公開版では呼び出し元を同梱しないため、呼ぶ人がいません（rules.go:635）。**本流では呼ばれています。**",
 	"CustomFieldStore.SetValues":               "公開版では呼び出し元を同梱しないため、呼ぶ人がいません（custom_field_store.go:554）。**本流では呼ばれています。**",
 	"HuntStore.SetSchedule":                    "公開版では呼び出し元を同梱しないため、呼ぶ人がいません（hunt_store.go:111）。**本流では呼ばれています。**",
 	"IncidentCommStore.IncidentInTenant":       "公開版では呼び出し元を同梱しないため、呼ぶ人がいません（incident_comms.go:39）。**本流では呼ばれています。**",

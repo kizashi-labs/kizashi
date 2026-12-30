@@ -595,7 +595,19 @@ detection:
   filter_dpkg_preconfigure:
     ProcessName|re: '^dpkg-preconfigu(?:re)?$'
     User|re: '^root$'
-  condition: selection and not filter_dpkg_preconfigure
+  # 同じ更新で dpkg が動かす、ほかの 3 つ（2026-12-30 検証 EC2 の実物）。どれも利用者の
+  # 情報を調べるために shadow を読む。perl などはどこからでも起動できるので、名前だけでは
+  # 外さず、dpkg から起動されたことまで見る。系統は file イベントには無く、同じ pid の
+  # 起動イベントから parent_resolver.go が付ける。付かなければ鳴る。
+  filter_debconf_user: # debconf の画面と adduser（postinst / prerm から）
+    ProcessName|re: '^(frontend|adduser)$'
+    User|re: '^root$'
+    AncestorImages|re: '(^| )/usr/bin/dpkg( |$)'
+  filter_man_db: # man-db の postinst が perl で man ユーザーを引く
+    ProcessName|re: '^perl$'
+    User|re: '^root$'
+    AncestorImages|re: '^/var/lib/dpkg/info/man-db\.postinst /usr/bin/dpkg( |$)'
+  condition: selection and not filter_dpkg_preconfigure and not filter_debconf_user and not filter_man_db
 falsepositives:
   - Shadow password management tools (passwd, chpasswd, useradd)
 `,
@@ -4198,7 +4210,11 @@ detection:
   ddwipe:
     Image|contains: dd
     CommandLine|contains: "of=/dev/"
-  condition: rmroot or tools or ddwipe
+  # update-initramfs が作った自分の一時フォルダの後始末。/var で始まるので rmroot に
+  # 当たっていた（カーネル更新のたび。2026-12-30 検証 EC2）。引数がそれ 1 つのときだけ外す。
+  mkinitramfs_tmp:
+    CommandLine|re: '^rm -rf /var/tmp/mkinitramfs[-_][0-9A-Za-z_]+$'
+  condition: (rmroot and not mkinitramfs_tmp) or tools or ddwipe
 falsepositives:
   - Authorised disk provisioning / secure wipe
 `,
@@ -7298,7 +7314,28 @@ detection:
       - "grub-mkconfig"
       - "/boot/grub"
       - "update-grub"
-  condition: bcdedit or grub
+  # OS のカーネル更新・削除での標準の GRUB 更新（2026-12-30 検証 EC2 の実物）。dpkg が
+  # run-parts で /etc/kernel/post{inst,rm}.d/zz-update-grub を動かしたときの、決まった形の
+  # コマンドだけを外す。同じ系統でも、ほかの引数・grub-install は鳴らす。
+  # 2 行目は、記号を外した写しを足す server-api の正規化の分。
+  os_update_chain:
+    AncestorImages|re: '(^| )/usr/bin/run-parts (.* )?/usr/bin/dpkg( |$)'
+    User|re: '^root$'
+  os_update_command:
+    CommandLine|re:
+      - '^/bin/sh /etc/kernel/post(inst|rm)\.d/zz-update-grub [0-9][0-9A-Za-z._+~-]* /boot/vmlinuz-[0-9A-Za-z._+~-]+$'
+      - '^/bin/sh /usr/bin/which update-grub$'
+      - '^/bin/sh /usr/sbin/update-grub$'
+      - '^/bin/sh /usr/sbin/grub-mkconfig -o /boot/grub/grub\.cfg$'
+      - '^basename /usr/sbin/grub-mkconfig$'
+      - '^grub-probe --target=[a-z_]+ /boot/grub$'
+      - '^rm -f /boot/grub/grub\.cfg\.new$'
+      - '^/usr/bin/grub-script-check /boot/grub/grub\.cfg\.new$'
+      - '^chmod 444 /boot/grub/grub\.cfg\.new$'
+      - '^cat /boot/grub/grub\.cfg\.new$'
+      - '^grep \^password /boot/grub/grub\.cfg\.new(\ngrep \^?password /boot/grub/grub\.cfg\.new)?$'
+      - '^grep -q osprober /boot/grub/grub\.cfg$'
+  condition: bcdedit or (grub and not (os_update_chain and os_update_command))
 falsepositives:
   - Legitimate OS/boot maintenance by administrators
 `,

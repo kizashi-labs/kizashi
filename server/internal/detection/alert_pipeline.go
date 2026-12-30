@@ -427,6 +427,7 @@ func (p *AlertPipeline) handleEvent(ctx context.Context, subject string, data []
 	// flattenNormalizedEvent already applied the alias layer; re-apply it so the
 	// freshly-injected parent_process maps onto ParentImage.
 	if p.parents != nil {
+		p.parents.waitForAncestry(ctx, event)
 		p.parents.enrich(event)
 		addPipelineSigmaAliases(event)
 	}

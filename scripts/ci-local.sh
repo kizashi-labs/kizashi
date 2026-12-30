@@ -120,13 +120,13 @@ SKIPS "server-test:RLS fail-closed rehearsal (exclusive database)" "専用 DB �
 SKIPS "server-test:Synthetic injection E2E (integration)"          "DB + NATS が要る。make test-integration で個別に回せる"
 SKIPS "server-coverage:Every package ran in exactly one shard" "ローカルは ./... を 1 回で回すので shard が無い（漏れようがない）。分け方の検査そのものは scripts:server-test-shard で回す"
 SKIPS "server-coverage:Merge coverage profiles" "ローカルは ./... を 1 回で回すのでプロファイルは初めから 1 本"
-SKIPS "server-coverage:Check coverage threshold (53%)" "DB が無いと DB 依存テストが skip され 53% に届かない。DATABASE_URL があるときだけ判定する"
+SKIPS "server-coverage:Check coverage threshold (35%)" "DB が無いと DB 依存テストが skip され届かない"
+SKIPS "agent-test:Cross-build (windows)" "agent-build:Build agent が同じものを組む"
 
 RUNS  "rules-validate:Validate rules/sigma and rules/yara"
 
 RUNS  "agent-test:gofmt"
 RUNS  "agent-test:staticcheck"
-RUNS  "agent-test:Unit tests (with coverage)"
 # ★**ここは RUNS と書かれていたが、回す段がどこにも無かった**（実測
 # 2026-11-05）。349 行の agent:test は -coverprofile も -tags ebpf も付けない
 # ので、カバレッジは測られていない。`ci_local_covers_ci.py` は段名だけを
@@ -136,10 +136,7 @@ RUNS  "agent-test:Unit tests (with coverage)"
 # この一覧を回すのは Windows の開発機で、linux 専用のパッケージと
 # eBPF のビルドが要る。参考値として Linux コンテナで測ると 55.3%
 # （CI は 55.6〜55.8%）。
-SKIPS "agent-test:Check coverage threshold (54%)" "手元は Windows で、CI の -tags ebpf ＋ linux 専用パッケージを回せない（Linux コンテナでの参考値 55.3%。CI 実測 55.6〜55.8%）"
 RUNS  "agent-test:Cross-platform vet (windows/darwin)"
-SKIPS "agent-test:Generate eBPF bindings (report-only + prevention LSM)" "clang/libbpf と /sys/kernel/btf/vmlinux が要る。生成物はコミット済みなので手元では不要"
-SKIPS "agent-test:Build & test the enforcing variant (ebpf prevention)" "同上（eBPF のビルドツールチェインが要る）"
 
 RUNS  "agent-build:Build agent"
 RUNS  "agent-build:Build watchdog"
@@ -157,9 +154,6 @@ RUNS  "frontend-build:Mock guard"
 RUNS  "frontend-build:Unit tests (Vitest)"
 RUNS  "frontend-build:Build"
 
-RUNS  "sdk-test:Python SDK tests"
-RUNS  "sdk-test:TypeScript SDK typecheck"
-RUNS  "sdk-test:TypeScript SDK tests"
 
 RUNS  "scripts-test:Harness restores itself after being killed"
 RUNS  "scripts-test:Mutation specs still match the tree"
@@ -219,12 +213,6 @@ SKIPS "ci-verdict:判定スクリプトを取る（作業ツリーに触らな�
 
 RUNS  "license-notice:NOTICE matches the dependencies actually shipped"
 
-SKIPS "backup-test:Create test table and insert data"   "Postgres サービスが要る"
-SKIPS "backup-test:Run backup (local mode)"             "Postgres サービスが要る"
-SKIPS "backup-test:Verify backup file and checksum exist" "上の backup が前提"
-SKIPS "backup-test:Verify checksum integrity"           "上の backup が前提"
-SKIPS "backup-test:Drop table and restore from backup"  "Postgres サービスが要る"
-SKIPS "backup-test:Verify restored data"                "上の restore が前提"
 
 # ─── 実行 ────────────────────────────────────────────────────────────────
 PASS=(); FAIL=(); SKIP=(); NOTRUN=()

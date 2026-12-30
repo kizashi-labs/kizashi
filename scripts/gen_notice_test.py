@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -294,6 +295,22 @@ class GateTest(unittest.TestCase):
         deps = [self._dep("a", "MIT"), self._dep("b", "ISC"),
                 self._dep("c", "BSD-3-Clause")]
         self.assertEqual(gen_notice.check_licenses(deps), [])
+
+
+class HeaderTest(unittest.TestCase):
+    def test_preamble_file_replaces_the_header(self):
+        """公開版は scripts/notice-preamble.txt の帰属表示を前書きに使う。"""
+        root = gen_notice.ROOT
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                gen_notice.ROOT = d
+                self.assertEqual(gen_notice.header(), gen_notice.HEADER)
+                os.makedirs(os.path.join(d, "scripts"))
+                with open(os.path.join(d, "scripts", "notice-preamble.txt"), "w", encoding="utf-8") as fh:
+                    fh.write("SigmaHQ\n")
+                self.assertTrue(gen_notice.build([], []).startswith("SigmaHQ\n"))
+        finally:
+            gen_notice.ROOT = root
 
 
 class CopyrightTest(unittest.TestCase):

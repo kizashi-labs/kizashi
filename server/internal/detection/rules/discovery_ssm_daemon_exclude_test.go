@@ -25,7 +25,6 @@ import (
 const discoveryBurstRuleName = "探索コマンドの短時間バースト（ディスカバリ）"
 
 func shippedDiscoveryBurstRule(t *testing.T) *DetectionRule {
-	t.Skip("公開版は rulepacks/core.json を同梱しない（読むルールが無い）")
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "rulepacks", "core.json"))
 	if err != nil {
@@ -87,6 +86,7 @@ const (
 )
 
 func TestDiscoveryBurst_SSMDaemonOwnCommandsDoNotCount(t *testing.T) {
+	t.Skip("公開版は rulepacks/core.json を同梱しない（読むルールが無い）")
 	// 実測した形: 常駐処理の ps・hostname ＋ 運用で送った 3 種類。
 	got := feedDiscoveryProcs(t, []discProc{
 		{"ps", ssmDaemon}, {"hostname", ssmWorker},
@@ -99,6 +99,7 @@ func TestDiscoveryBurst_SSMDaemonOwnCommandsDoNotCount(t *testing.T) {
 }
 
 func TestDiscoveryBurst_CommandsSentThroughSSMStillFire(t *testing.T) {
+	t.Skip("公開版は rulepacks/core.json を同梱しない（読むルールが無い）")
 	// 攻撃者も SSM を横展開に使う。SSM で送られたコマンドの親は sh なので外れない。
 	got := feedDiscoveryProcs(t, []discProc{
 		{"whoami", shParent}, {"id", shParent}, {"uname", shParent},
@@ -110,6 +111,7 @@ func TestDiscoveryBurst_CommandsSentThroughSSMStillFire(t *testing.T) {
 }
 
 func TestDiscoveryBurst_SSMNameOutsideInstallPathStillCounts(t *testing.T) {
+	t.Skip("公開版は rulepacks/core.json を同梱しない（読むルールが無い）")
 	// 名前だけ SSM を名乗る親（決まった置き場所ではない）は外さない。
 	fake := "/tmp/.x/amazon-ssm-agent"
 	got := feedDiscoveryProcs(t, []discProc{
@@ -121,6 +123,7 @@ func TestDiscoveryBurst_SSMNameOutsideInstallPathStillCounts(t *testing.T) {
 }
 
 func TestDiscoveryBurst_MissingParentImageStillCounts(t *testing.T) {
+	t.Skip("公開版は rulepacks/core.json を同梱しない（読むルールが無い）")
 	// 親のパスが無い（古い agent・解決に失敗した）イベントは外さない。
 	got := feedDiscoveryProcs(t, []discProc{
 		{"whoami", ""}, {"id", ""}, {"uname", ""}, {"ps", ""}, {"hostname", ""},

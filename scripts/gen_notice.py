@@ -572,8 +572,20 @@ def render_full_texts(deps):
     return "\n".join(out)
 
 
+def header():
+    """NOTICE の前書き。scripts/notice-preamble.txt があればそれを使う。
+
+    公開版は依存のほかに SigmaHQ・MITRE ATT&CK の帰属表示が要る。本流には無い。
+    """
+    path = os.path.join(ROOT, "scripts", "notice-preamble.txt")
+    if not os.path.isfile(path):
+        return HEADER
+    with open(path, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
 def build(deps_go, deps_npm):
-    parts = [HEADER, ""]
+    parts = [header(), ""]
     parts.append(render_section("BACKEND / AGENT DEPENDENCIES (Go)", deps_go))
     parts.append(render_section("FRONTEND DEPENDENCIES (npm)", deps_npm))
     parts.append(render_full_texts(deps_go + deps_npm))

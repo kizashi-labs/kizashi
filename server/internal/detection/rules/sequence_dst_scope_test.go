@@ -13,7 +13,6 @@ const internalReconRuleName = "内部ネットワーク偵察（横展開）"
 
 // 出荷しているルール本文をそのまま読む（写しで試すと、指定が消えても緑のまま残る）。
 func shippedInternalReconRule(t *testing.T) *DetectionRule {
-	t.Skip("公開版は rulepacks/core.json を同梱しない（読むルールが無い）")
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "rulepacks", "core.json"))
 	if err != nil {
@@ -64,6 +63,7 @@ func seqIPs(format string, n int) []string {
 }
 
 func TestInternalRecon_ExternalDestinationsDoNotCount(t *testing.T) {
+	t.Skip("公開版は rulepacks/core.json を同梱しない（読むルールが無い）")
 	// 実測した形: S3・apt などの外部アドレスへ短時間に多数。
 	if feedReconIPs(t, seqIPs("52.219.4.%d", 25)) {
 		t.Error("外部アドレスだけで「内部ネットワーク偵察」が鳴りました")
@@ -74,6 +74,7 @@ func TestInternalRecon_ExternalDestinationsDoNotCount(t *testing.T) {
 }
 
 func TestInternalRecon_InternalSweepStillFires(t *testing.T) {
+	t.Skip("公開版は rulepacks/core.json を同梱しない（読むルールが無い）")
 	for _, f := range []string{"10.0.1.%d", "172.19.0.%d", "192.168.1.%d", "100.64.3.%d", "169.254.9.%d", "::ffff:10.0.1.%d", "fd00::%d", "fe80::%d"} {
 		if !feedReconIPs(t, seqIPs(f, 20)) {
 			t.Errorf("内部アドレス 20 個（%s）で鳴りませんでした", f)
