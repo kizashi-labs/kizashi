@@ -1,12 +1,15 @@
 package wsbus
 
 import (
+	"context"
+	"strings"
 	"testing"
 )
 
 // mockClient はテスト用の Client 実装
 type mockClient struct {
 	role     string
+	tenant   string // 空は既定テナント（store.SameTenant の読み）
 	received [][]byte
 }
 
@@ -16,6 +19,10 @@ func (m *mockClient) Send(data []byte) {
 
 func (m *mockClient) Role() string {
 	return m.role
+}
+
+func (m *mockClient) TenantID() string {
+	return m.tenant
 }
 
 // newTestHub は各テスト用の独立した Hub を返す
@@ -139,24 +146,79 @@ func TestBroadcastToRole_EmptyRole_SendsToAll(t *testing.T) {
 	}
 }
 
-// ─── marshal ──────────────────────────────────────────────────────────────────
+// ─── frame ────────────────────────────────────────────────────────────────────
 
-func TestMarshal_InvalidData_ReturnsNil(t *testing.T) {
+func TestBroadcast_InvalidData_SendsNothing(t *testing.T) {
 	h := newTestHub()
-	// chan は json.Marshal できないので nil が返るはず
-	result := h.marshal("type", make(chan int))
-	if result != nil {
-		t.Error("marshal (不正データ): nil を返すべきです")
+	c := &mockClient{role: "admin"}
+	h.Register(c)
+	// chan は json.Marshal できないので送らない
+	h.Broadcast("type", make(chan int))
+	if len(c.received) != 0 {
+		t.Errorf("JSON にできない値が %d 件送られました", len(c.received))
 	}
 }
 
-func TestMarshal_ValidData_ReturnsJSON(t *testing.T) {
+func TestFrame_ValidData_ReturnsJSON(t *testing.T) {
 	h := newTestHub()
-	result := h.marshal("alert", map[string]string{"id": "1"})
+	result := h.frame("alert", []byte(`{"id":"1"}`))
 	if result == nil {
-		t.Fatal("marshal (有効データ): nil を返すべきではありません")
+		t.Fatal("frame (有効データ): nil を返すべきではありません")
 	}
 	if len(result) == 0 {
-		t.Error("marshal: 空のバイト列が返されました")
+		t.Error("frame: 空のバイト列が返されました")
+	}
+}
+
+// ─── テナント（技術見直し 2026-12-18 の B9）────────────────────────────────────
+//
+// 以前の Broadcast は全クライアントへ送っていた —— /api/v1/ws に繋いだ利用者は
+// 全テナントの new_alert を受けた。
+
+const (
+	busTenantA = "aaaaaaaa-0000-0000-0000-00000000000a"
+	busTenantB = "bbbbbbbb-0000-0000-0000-00000000000b"
+)
+
+func TestBroadcast_OnlyReachesThePayloadsTenant(t *testing.T) {
+	h := newTestHub()
+	h.SetTenantResolver(func(_ context.Context, payload []byte) string {
+		if strings.Contains(string(payload), `"agent_id":"agent-of-A"`) {
+			return busTenantA
+		}
+		return ""
+	})
+	a := &mockClient{role: "analyst", tenant: busTenantA}
+	b := &mockClient{role: "analyst", tenant: busTenantB}
+	def := &mockClient{role: "analyst"} // 既定テナント
+	for _, c := range []*mockClient{a, b, def} {
+		h.Register(c)
+	}
+
+	h.Broadcast("new_alert", map[string]string{"id": "x", "agent_id": "agent-of-A"})
+	if len(a.received) != 1 || len(b.received) != 0 || len(def.received) != 0 {
+		t.Fatalf("テナント A のアラートの宛先: A=%d B=%d 既定=%d, want 1/0/0",
+			len(a.received), len(b.received), len(def.received))
+	}
+
+	// 引けないものは既定テナントにだけ届く（全テナントへは開かない）。
+	h.Broadcast("new_alert", map[string]string{"id": "y", "agent_id": "unknown"})
+	if len(a.received) != 1 || len(b.received) != 0 || len(def.received) != 1 {
+		t.Fatalf("テナント不明のアラートの宛先: A=%d B=%d 既定=%d, want 1/0/1",
+			len(a.received), len(b.received), len(def.received))
+	}
+}
+
+func TestBroadcastToRole_AlsoFiltersByTenant(t *testing.T) {
+	h := newTestHub()
+	h.SetTenantResolver(func(context.Context, []byte) string { return busTenantA })
+	a := &mockClient{role: "admin", tenant: busTenantA}
+	b := &mockClient{role: "admin", tenant: busTenantB}
+	h.Register(a)
+	h.Register(b)
+
+	h.BroadcastToRole("admin", "notice", map[string]string{"k": "v"})
+	if len(a.received) != 1 || len(b.received) != 0 {
+		t.Fatalf("A=%d B=%d, want 1/0", len(a.received), len(b.received))
 	}
 }

@@ -288,9 +288,13 @@ func builtinChainRules() []chainRule {
 			reason:  "Explorer spawned cmd then PowerShell (possible process injection in explorer)",
 			pattern: []chainStep{step("explorer.exe"), step("cmd.exe"), step("powershell.exe")}},
 		// 11. T1547.001 - PowerShell → reg.exe targeting Run key
+		// reg.exe の引数に Run キー（Run / RunOnce / RunOnceEx / RunServices）が
+		// あるときだけ。以前は名前どおりの条件を持たず、PowerShell から reg.exe を
+		// 起動しただけで鳴った。2026-11-03 の ENDPOINT-02 の CI 計測では、
+		// `reg save HKLM\SAM`（T1003.002）が T1547.001 sev 8 として出ていた。
 		{id: "chain-T1547.001", mitre: "T1547.001", severity: "high",
 			reason:  "PowerShell spawned reg.exe (autostart persistence via Run key)",
-			pattern: []chainStep{step("powershell.exe"), step("reg.exe")}},
+			pattern: []chainStep{step("powershell.exe"), stepCmd("reg.exe", `\currentversion\run`)}},
 		// 12. T1003.001 - cmd → rundll32 comsvcs (LSASS dump)
 		{id: "chain-T1003.001", mitre: "T1003.001", severity: "critical",
 			reason:  "cmd spawned rundll32 with comsvcs.dll (LSASS memory dump via MiniDump)",

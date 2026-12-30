@@ -3,10 +3,9 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useRouter } from 'next/navigation'
 import { Bell, X, Check, AlertCircle, Info, ShieldAlert } from 'lucide-react'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { apiFetch, apiFetchList } from '@/lib/api'
+import { useQuery } from '@tanstack/react-query'
+import { apiFetch } from '@/lib/api'
 import { USE_MOCK } from '@/lib/mock'
-import { PageSaveFailed } from '@/components/PageSaveFailed'
 
 // ── Types ──────────────────────────────────────────────────────
 export type NotificationType = 'alert' | 'system' | 'agent' | 'alert_critical' | 'agent_offline' | 'incident_created' | 'rule_matched' | 'system_warning'
@@ -17,10 +16,30 @@ export interface Notification {
   type: NotificationType
   title: string
   message: string
-  read: boolean
+  /** サーバは返さない。この画面がブラウザに保存した既読から付ける。 */
+  read?: boolean
   created_at: string
-  timestamp?: string
   link: string
+  kind?: 'alert' | 'incident'
+  severity?: number
+}
+
+/**
+ * GET /api/v1/notifications/unread の応答（server/internal/api/notifications_unread.go）。
+ *
+ * ★**以前はこれを `apiFetchList` で読んでいた。** サーバは件数だけの
+ * `{count, urgent_alerts, new_incidents}` を返しており、配列も包みも無い
+ * 応答を `apiFetchList` は黙って `[]` にするので、**重大な警報が出ていても
+ * ベルは常に「通知はありません」だった**（2026-12-14）。いまはサーバが
+ * 同じ条件の項目を `items` で返し、ここは形を明示して読む。
+ *
+ * `count` は上限を掛けずに数えた件数なので、`items` より多いことがある。
+ */
+export interface UnreadResponse {
+  count: number
+  urgent_alerts: number
+  new_incidents: number
+  items: Notification[]
 }
 
 // ── Mock Data ──────────────────────────────────────────────────
@@ -75,22 +94,52 @@ const BASE_MOCK: Notification[] = [
 ]
 
 function getMockNotifications(): Notification[] {
-  if (typeof window === 'undefined') return BASE_MOCK
-  try {
-    const stored = localStorage.getItem(MOCK_STORAGE_KEY)
-    if (stored) return JSON.parse(stored) as Notification[]
-  } catch {
-    // ignore
-  }
   return BASE_MOCK
 }
 
-function saveMockNotifications(notifications: Notification[]) {
-  if (typeof window === 'undefined') return
+// ── 既読（このブラウザにだけ保存） ─────────────────────────────
+//
+// ★**既読はサーバに保存しない。** 利用者ごとの既読を覚える表がサーバに無く、
+// 以前ここが叩いていた POST /notifications/{id}/read と /read-all は
+// **経路そのものが無かった**（404。frontend_route_gaps.txt に載っていた）。
+// 失敗は誰にも見えず、押した項目は次の取得で未読に戻っていた。
+//
+// いまはブラウザの localStorage に、ログイン中の利用者ごとに覚える。
+// 別のブラウザや端末では未読のまま出る —— パネルにもそう書いてある。
+// 項目そのものは、警報やインシデントを処理すればサーバの一覧から消える。
+const READ_STORAGE_PREFIX = 'edr_notifications_read:'
+/** 覚えておく既読の上限。古いものから捨てる。 */
+const READ_STORAGE_MAX = 500
+
+function readStorageKey(): string {
+  if (typeof window === 'undefined') return READ_STORAGE_PREFIX + 'anon'
   try {
-    localStorage.setItem(MOCK_STORAGE_KEY, JSON.stringify(notifications))
+    const u = JSON.parse(localStorage.getItem('edr_user') || 'null')
+    const who = u && (u.id || u.email)
+    return READ_STORAGE_PREFIX + (who ? String(who) : 'anon')
   } catch {
-    // ignore
+    return READ_STORAGE_PREFIX + 'anon'
+  }
+}
+
+function loadReadIds(): string[] {
+  if (typeof window === 'undefined') return []
+  try {
+    const v = JSON.parse(localStorage.getItem(readStorageKey()) || '[]')
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+/** 保存できたか。できなければ（容量・プライベートモード）画面に出す。 */
+function saveReadIds(ids: string[]): boolean {
+  if (typeof window === 'undefined') return false
+  try {
+    localStorage.setItem(readStorageKey(), JSON.stringify(ids.slice(-READ_STORAGE_MAX)))
+    return true
+  } catch {
+    return false
   }
 }
 
@@ -223,22 +272,36 @@ const TABS: { value: FilterTab; label: string }[] = [
 // ── Main Component ─────────────────────────────────────────────
 export function NotificationCenter() {
   const router = useRouter()
-  const queryClient = useQueryClient()
   const [open, setOpen] = useState(false)
   const [activeTab, setActiveTab] = useState<FilterTab>('all')
   const [useMock, setUseMock] = useState(false)
-  const [mockNotifications, setMockNotifications] = useState<Notification[]>([])
+  const [readIds, setReadIds] = useState<string[]>([])
+  const [readSaveFailed, setReadSaveFailed] = useState(false)
   const dropdownRef = useRef<HTMLDivElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
 
+  // 同じ利用者が別のタブで既読にした分も拾う（storage イベントは他のタブでだけ起きる）。
+  useEffect(() => {
+    setReadIds(loadReadIds())
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === null || e.key === readStorageKey()) setReadIds(loadReadIds())
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [])
+
   // ── Fetch notifications from API ─────────────────────────────
-  const { data: apiNotifications, error: fetchError, isSuccess } = useQuery<Notification[]>({
+  const { data, error: fetchError, isSuccess } = useQuery<UnreadResponse>({
     queryKey: ['notifications-unread'],
-    queryFn: () => apiFetchList<Notification>('/api/v1/notifications/unread'),
+    queryFn: () => apiFetch<UnreadResponse>('/api/v1/notifications/unread'),
     refetchInterval: 60_000,
     staleTime: 30_000,
     retry: 1,
   })
+  // 形が違えば（items が配列でなければ）0 件と言わずに、取得できなかった側に倒す。
+  const shapeError = isSuccess && !Array.isArray(data?.items)
+  const apiNotifications: Notification[] = isSuccess && Array.isArray(data?.items) ? data.items : []
+  const totalCount = isSuccess && typeof data?.count === 'number' ? data.count : apiNotifications.length
 
   // デモ環境でだけ作り物に切り替えます。
   //
@@ -249,59 +312,30 @@ export function NotificationCenter() {
   // 「取得できなかった」でも「デモを見せるべき」でもありません。
   useEffect(() => {
     if (!USE_MOCK) return
-    if (fetchError || (isSuccess && Array.isArray(apiNotifications) && apiNotifications.length === 0)) {
+    if (fetchError || (isSuccess && apiNotifications.length === 0)) {
       setUseMock(true)
-      setMockNotifications(getMockNotifications())
     }
-  }, [fetchError, isSuccess, apiNotifications])
+  }, [fetchError, isSuccess, apiNotifications.length])
 
-  const notifications: Notification[] = USE_MOCK && useMock ? mockNotifications : (apiNotifications ?? [])
+  const mocking = USE_MOCK && useMock
+  const source: Notification[] = mocking ? getMockNotifications() : apiNotifications
+  const readSet = new Set(readIds)
+  const notifications: Notification[] = source.map(n => ({ ...n, read: readSet.has(n.id) }))
+  const failed = !mocking && (fetchError || shapeError)
 
-  // ── Mark single as read ──────────────────────────────────────
-  const markReadMutation = useMutation({
-    mutationFn: (id: string) => {
-      if (USE_MOCK && useMock) {
-        const updated = mockNotifications.map(n => n.id === id ? { ...n, read: true } : n)
-        saveMockNotifications(updated)
-        setMockNotifications(updated)
-        return Promise.resolve()
-      }
-      return apiFetch(`/api/v1/notifications/${id}/read`, { method: 'POST' })
-    },
-    onSuccess: () => {
-      if (!(USE_MOCK && useMock)) {
-        queryClient.invalidateQueries({ queryKey: ['notifications-unread'] })
-      }
-    },
-  })
-
-  // ── Mark all as read ─────────────────────────────────────────
-  const markAllReadMutation = useMutation({
-    mutationFn: () => {
-      if (USE_MOCK && useMock) {
-        const updated = mockNotifications.map(n => ({ ...n, read: true }))
-        saveMockNotifications(updated)
-        setMockNotifications(updated)
-        return Promise.resolve()
-      }
-      return apiFetch('/api/v1/notifications/read-all', { method: 'POST' })
-    },
-    onSuccess: () => {
-      if (!(USE_MOCK && useMock)) {
-        queryClient.invalidateQueries({ queryKey: ['notifications-unread'] })
-      }
-    },
-  })
-
-  // ── Clear all ────────────────────────────────────────────────
-  const clearAll = useCallback(() => {
-    if (USE_MOCK && useMock) {
-      saveMockNotifications([])
-      setMockNotifications([])
-    } else {
-      queryClient.setQueryData(['notifications-unread'], [])
-    }
-  }, [useMock, queryClient])
+  // ── 既読（ブラウザにだけ保存） ───────────────────────────────
+  const markRead = useCallback((ids: string[]) => {
+    if (ids.length === 0) return
+    // 手元の state だけから書くと、別のタブが後から保存した既読を上書きで消す。
+    // 保存済みの値とまとめてから書く。
+    const merged = [...loadReadIds(), ...readIds].filter((x, i, a) => a.indexOf(x) === i)
+    const next = [...merged.filter(x => !ids.includes(x)), ...ids].slice(-READ_STORAGE_MAX)
+    setReadIds(next)
+    setReadSaveFailed(!saveReadIds(next))
+  }, [readIds])
+  const markAllRead = useCallback(() => {
+    markRead(notifications.filter(n => !n.read).map(n => n.id))
+  }, [markRead, notifications])
 
   // ── Outside click handler ─────────────────────────────────────
   useEffect(() => {
@@ -323,10 +357,10 @@ export function NotificationCenter() {
 
   // ── Navigate on click ─────────────────────────────────────────
   const handleNotificationClick = useCallback((notification: Notification) => {
-    markReadMutation.mutate(notification.id)
+    markRead([notification.id])
     setOpen(false)
     router.push(notification.link)
-  }, [markReadMutation, router])
+  }, [markRead, router])
 
   // ── Filtered list ─────────────────────────────────────────────
   // Map extended types to base filter categories
@@ -382,7 +416,6 @@ export function NotificationCenter() {
           }}
         >
           {/* Panel Header */}
-          <PageSaveFailed what="通知の既読" className="m-3" />
           <div className="flex items-center justify-between px-4 py-3 border-b border-[#1e2d42]">
             <div className="flex items-center gap-2">
               <Bell className="w-4 h-4 text-[#7d92b0]" />
@@ -396,8 +429,7 @@ export function NotificationCenter() {
             <div className="flex items-center gap-2">
               {unreadCount > 0 && (
                 <button
-                  onClick={() => markAllReadMutation.mutate()}
-                  disabled={markAllReadMutation.isPending}
+                  onClick={markAllRead}
                   className="text-[10px] text-[#4d8fff] hover:text-[#7daaff] transition-colors disabled:opacity-50 px-2 py-0.5 rounded-sm hover:bg-[#4d8fff]/10"
                 >
                   すべて既読
@@ -437,7 +469,7 @@ export function NotificationCenter() {
 
           {/* Notification List */}
           <div className="flex-1 overflow-y-auto divide-y divide-[#1e2d42]/50">
-            {fetchError && !(USE_MOCK && useMock) ? (
+            {failed ? (
               <div role="alert" className="flex flex-col items-center justify-center py-12 px-4 text-center">
                 <Bell className="w-8 h-8 text-red-500/40 mb-3" />
                 <p className="text-sm text-red-300">通知を取得できませんでした</p>
@@ -458,7 +490,7 @@ export function NotificationCenter() {
                 <NotificationItem
                   key={notification.id}
                   notification={notification}
-                  onRead={(id) => markReadMutation.mutate(id)}
+                  onRead={(id) => markRead([id])}
                   onClick={handleNotificationClick}
                 />
               ))
@@ -466,25 +498,32 @@ export function NotificationCenter() {
           </div>
 
           {/* Panel Footer */}
-          {filteredNotifications.length > 0 && (
-            <div className="border-t border-[#1e2d42] px-4 py-2.5 flex items-center justify-between">
-              <button
-                onClick={clearAll}
-                className="text-[11px] text-[#4d6480] hover:text-[#e8002d] transition-colors px-2 py-1 rounded-sm hover:bg-[#e8002d]/10"
-              >
-                すべてクリア
-              </button>
+          <div className="border-t border-[#1e2d42] px-4 py-2.5 space-y-1.5">
+            {readSaveFailed && (
+              <p role="status" className="text-[10px] text-red-300">
+                既読をこのブラウザに保存できませんでした。再読み込みすると未読に戻ります。
+              </p>
+            )}
+            {!failed && !mocking && totalCount > apiNotifications.length && (
+              <p className="text-[10px] text-[#7d92b0]">
+                新しい {apiNotifications.length} 件を表示しています（ほか {totalCount - apiNotifications.length} 件）
+              </p>
+            )}
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[10px] text-[#3d5068]">
+                既読はこのブラウザにだけ保存されます（サーバには保存されません）
+              </p>
               <button
                 onClick={() => {
                   setOpen(false)
-                  router.push('/admin/audit-logs')
+                  router.push('/alerts')
                 }}
-                className="text-[11px] text-[#4d8fff] hover:text-[#7daaff] transition-colors px-2 py-1 rounded-sm hover:bg-[#4d8fff]/10"
+                className="shrink-0 text-[11px] text-[#4d8fff] hover:text-[#7daaff] transition-colors px-2 py-1 rounded-sm hover:bg-[#4d8fff]/10"
               >
-                View all →
+                警報の一覧へ →
               </button>
             </div>
-          )}
+          </div>
         </div>
       )}
     </div>

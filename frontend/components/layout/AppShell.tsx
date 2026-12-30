@@ -83,7 +83,7 @@ function TopBar({ onSearchOpen, user, logout }: {
   })()
 
   return (
-    <header className="topbar-blur sticky top-0 z-40 flex items-center gap-4 px-5 h-11 border-b border-[#1e2d42]">
+    <header className="topbar-blur sticky top-0 z-40 flex items-center gap-4 px-5 h-11 border-b border-[#1e2d42] print:hidden">
       {/* Product name — always visible */}
       <div className="flex items-center gap-2 shrink-0 border-r border-[#1e2d42] pr-4 mr-1">
         <div className="w-5 h-5 rounded-sm flex items-center justify-center bg-linear-to-br from-[#e8002d] to-[#a80020]">
@@ -208,11 +208,34 @@ export function systemIsOk(health?: { status: string } | null): boolean {
   return health?.status === 'ok'
 }
 
+// ★1 行に 1 つ書くこと。公開版の生成（scripts/public-snapshot/trim-frontend.py）は、
+// 同梱しない画面を含む**行ごと**消す。1 行にまとめると、残る画面まで一緒に消える。
+const PUBLIC_PATHS = [
+  '/login',
+  '/change-password',
+  '/landing',
+  '/privacy',
+  '/terms',
+]
+const PUBLIC_PATH_PREFIXES = [
+  '/auth/',
+]
+
+/**
+ * ログインしていない人が開く画面。ここに無い画面は /login へ飛ばす。
+ *
+ * /privacy・/terms は紹介ページのフッターから、/signup 以下は申し込む人が、
+ * アカウントを持つ前に開く。以前は /signup が無く、申し込みを始められなかった。
+ */
+export function isPublicPath(pathname: string): boolean {
+  return PUBLIC_PATHS.includes(pathname) || PUBLIC_PATH_PREFIXES.some(p => pathname.startsWith(p))
+}
+
 export function AppShell({ children }: { children: React.ReactNode }) {
   const { token, isLoading, user, logout } = useAuth()
   const pathname = usePathname()
   const router = useRouter()
-  const isLoginPage = pathname === '/login' || pathname === '/change-password' || pathname === '/landing' || pathname.startsWith('/auth/')
+  const isLoginPage = isPublicPath(pathname)
   const [searchOpen, setSearchOpen] = useState(false)
 
   const handleKeyDown = useCallback((e: KeyboardEvent) => {
@@ -259,13 +282,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     )
   }
 
+  // 印刷では外枠の高さとはみ出しの制限を外す。付けたままだと 1 画面分しか紙に出ない。
   return (
-    <div className="flex h-screen-safe overflow-hidden bg-[#080c14]">
+    <div className="flex h-screen-safe overflow-hidden bg-[#080c14] print:block print:h-auto! print:overflow-visible">
       {/* Sidebar — hidden on mobile */}
-      <div className="hidden md:block h-full">
+      <div className="hidden md:block h-full print:hidden">
         <Sidebar onSearchOpen={() => setSearchOpen(true)} />
       </div>
-      <div className="flex-1 flex flex-col overflow-hidden">
+      <div className="flex-1 flex flex-col overflow-hidden print:block print:overflow-visible">
         <TopBar onSearchOpen={() => setSearchOpen(true)} user={user} logout={logout} />
         {/* pb-16 reserves space for mobile bottom nav */}
         {/* Freeプラン エージェント上限アップグレード誘導バナー */}
@@ -279,7 +303,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <span className="text-[#5a5a8a]">— データの閲覧のみ可能です。編集・作成・削除の操作はできません。</span>
           </div>
         )}
-        <main className="flex-1 overflow-y-auto bg-[#080c14] pb-16 md:pb-0">
+        <main className="flex-1 overflow-y-auto bg-[#080c14] pb-16 md:pb-0 print:overflow-visible">
           {children}
         </main>
       </div>

@@ -38,6 +38,23 @@ class Base(unittest.TestCase):
         return _read(self.target)
 
 
+# **`cmd=[checker, ...]` と直接渡さない。**
+#
+# `check.sh` に shebang を書いて `chmod 0o755` しても、**Windows は shebang を
+# 解釈せず `chmod` も効かない。** `subprocess.run([checker])` は
+#
+#	OSError [WinError 193] %1 は有効な Win32 アプリケーションではありません
+#
+# になり、ハーネスは「検査コマンドを実行できなかった」として 2 を返す。
+# テストは `0` を期待しているので `AssertionError: 2 != 0` で落ちる ——
+# **ハーネスの不具合ではなく、テストが POSIX の shebang に依存していた**
+# （#1239。Windows で 3 件が落ち、原因を 1 か月ぶら下げた）。
+#
+# `sh` を前に置けば両方で動く。CI (ubuntu) の挙動は変わらない。
+def sh_cmd(script, *args):
+    return ['sh', script, *args]
+
+
 class TestNormalRun(Base):
     def test_restores_after_each_case(self):
         h = Harness(root=self.dir, cmd=['false'])  # 常に赤 = 常に killed
@@ -52,7 +69,7 @@ class TestNormalRun(Base):
         open(checker, 'w', encoding='utf-8').write(
             '#!/bin/sh\ngrep -q ORIGINAL "$1"\n')
         os.chmod(checker, 0o755)
-        h = Harness(root=self.dir, cmd=[checker, self.target])
+        h = Harness(root=self.dir, cmd=sh_cmd(checker, self.target))
         rc = h.run([('subject.txt', 'ORIGINAL', 'BROKEN', 'x')])
         self.assertEqual(self.read(), 'ORIGINAL\n')
         self.assertEqual(rc, 0)
@@ -89,7 +106,7 @@ class TestRecovery(Base):
             '#!/bin/sh\ngrep -q ORIGINAL "$1"\n')
         os.chmod(checker, 0o755)
 
-        h = Harness(root=self.dir, cmd=[checker, self.target])
+        h = Harness(root=self.dir, cmd=sh_cmd(checker, self.target))
         rc = h.run([])
         self.assertEqual(rc, 0)          # baseline は緑に戻っている
         self.assertEqual(self.read(), 'ORIGINAL\n')
@@ -126,7 +143,18 @@ class TestSurvivesSigkill(Base):
                     break
                 time.sleep(0.01)
             self.assertEqual(self.read(), 'BROKEN\n', '変異が当たっていません')
-            os.kill(p.pid, signal.SIGKILL)
+            # **`p.kill()` を使う。`signal.SIGKILL` は POSIX にしか無い。**
+            #
+            # Popen.kill() は POSIX で SIGKILL、Windows で
+            # TerminateProcess になる。**どちらも捕まえられず、
+            # finally も atexit も走らない** —— この検査が要求している
+            # 性質はそのまま保たれる。
+            #
+            # `signal.SIGKILL` を直に参照すると Windows では
+            # AttributeError で落ち、**検査の中身に関係なく赤になる**
+            # （#1239）。SIGTERM に落とすのは駄目で、あれは捕まえられる
+            # ので確かめている性質自体が変わる。
+            p.kill()
             p.wait(timeout=10)
         finally:
             if p.poll() is None:
@@ -142,8 +170,17 @@ class TestSurvivesSigkill(Base):
         self.assertEqual(h.recover(), ['subject.txt'])
         self.assertEqual(self.read(), 'ORIGINAL\n')
 
+    @unittest.skipIf(os.name == 'nt',
+                     'Windows では他プロセスの SIGTERM を捕まえられない '
+                     '（send_signal(SIGTERM) は TerminateProcess になる）。'
+                     '実測: ハンドラを仕掛けた子へ送っても走らず、終了コード 1 で即死。'
+                     'CI (ubuntu) では回る。#1239')
     def test_sigterm_restores_immediately(self):
-        """捕まえられるシグナルは、次回を待たずにその場で戻すこと。"""
+        """捕まえられるシグナルは、次回を待たずにその場で戻すこと。
+
+        **この 1 本だけは Windows で回せない。** 他の 16 本は回る
+        （#1239 で check.sh の shebang 依存を sh 経由に直した）。
+        """
         script = textwrap.dedent(f'''
             import sys, time
             sys.path.insert(0, {HERE!r})
@@ -329,8 +366,50 @@ class TestExitCode(Base):
         checker = os.path.join(self.dir, 'check.sh')
         _write(checker, '#!/bin/sh\ngrep -q ORIGINAL "$1"\n')
         os.chmod(checker, 0o755)
-        h = Harness(root=self.dir, cmd=[checker, self.target])
+        h = Harness(root=self.dir, cmd=sh_cmd(checker, self.target))
         self.assertEqual(h.run([('subject.txt', 'ORIGINAL', 'BROKEN', 'x')]), 0)
+
+
+class TestRunMutationsFlags(unittest.TestCase):
+    """★**打ち間違えた旗で全変異を走らせない。**
+
+    `run_mutations.py` は**作業ツリーを書き換える**（Go のテストを変異の数だけ
+    回し、そのあいだ対象ファイルの中身を差し替える）。以前は対象を
+    「`-` で始まらない引数」で決めていたので、**旗を打ち間違えると黙って
+    全仕様が対象になり、本実行が始まった。**
+
+    実測 (2026-11-16): `scripts/*.py` を `--help` 付きで総当たりした別の作業で
+    `run_mutations.py --help` が全変異を走らせ、中断した変異が作業ツリーに
+    残った。そのあと `--check` が赤を返し、原因を「main が壊れている」と
+    読み違えかけた。
+
+    ここで見るのは**何も走らせずに返す**経路だけ（`--check` や本実行は
+    呼ばない。この試験に数分かけないため）。
+    """
+
+    def setUp(self):
+        import run_mutations
+        self.rm = run_mutations
+
+    def test_unknown_flag_refuses(self):
+        self.assertEqual(self.rm.main(['run_mutations.py', '--nope']), 2)
+
+    def test_unknown_flag_refuses_even_with_a_spec(self):
+        # 仕様書名が正しくても、旗が知らないものなら走らせない。
+        name = self.rm.specs()[0]
+        self.assertEqual(self.rm.main(['run_mutations.py', '--nope', name]), 2)
+
+    def test_help_is_not_a_run(self):
+        # **ここが本題。** `--help` は「全部走らせる」ではない。
+        self.assertEqual(self.rm.main(['run_mutations.py', '--help']), 0)
+        self.assertEqual(self.rm.main(['run_mutations.py', '-h']), 0)
+
+    def test_known_flags_are_listed(self):
+        for f in ('--check', '--isolated', '--help', '-h'):
+            self.assertIn(f, self.rm.KNOWN_FLAGS)
+
+    def test_unknown_spec_still_refuses(self):
+        self.assertEqual(self.rm.main(['run_mutations.py', 'nosuchspec']), 2)
 
 
 if __name__ == '__main__':

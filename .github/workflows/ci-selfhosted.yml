@@ -1,0 +1,511 @@
+name: CI (self-hosted, targeted)
+
+# ── これは何か ──
+#
+# Actions の予算ブロック中（2026-09-20〜）に、ci.yml の代わりに**一部だけ**を
+# セルフホストランナーで回すためのもの。リポジトリ変数 CI_RUNNER が空なら
+# ジョブは起動しない（skipped）。予算が戻ったら CI_RUNNER を消すだけでよい。
+#
+# ★**ci.yml の代わりにはならない。** 走るのは「PR が触った Go パッケージ」と
+#   フロントの型・単体テストだけ。全体の -race、カバレッジ下限、agent の
+#   クロスビルド、govulncheck、e2e、Trivy/Semgrep/Gitleaks は走らない。
+#   末尾のまとめに「走らなかったもの」を毎回名指しで出す。**走らなかったものを
+#   緑と読まないこと**（ci.yml の changes ジョブ、P5-35 と同じ理由）。
+#
+# ★触っていないパッケージは検査しない。したがって「別パッケージの件数を
+#   動かす」種類の赤（台帳の上限、契約テスト）は、「横断ラチェット」の 2 段に
+#   載せたもの以外は Go 側では拾えないことがある。
+#   フロントの上限（tests/lib/*CEILING）は npm test で全部走る。
+#
+# ランナーの立て方は deploy/ci-runner/README.md。
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  targeted:
+    name: Targeted checks (changed packages only)
+    if: vars.CI_RUNNER != ''
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    # フロントは別ジョブ（targeted-frontend）に出した。1 ジョブに入れていた頃は
+    # サーバ側で約 30 分使ったあと、フロントが 29分52秒 走ったところで
+    # ジョブごと 1h0m57s で打ち切られていた（#1569 で実測）。**ハングではなく
+    # 2 つ分の仕事が 1 ジョブに入っていた**ので、上限を上げずに分ける。
+    outputs:
+      frontend: ${{ steps.pk.outputs.frontend }}
+    env:
+      GOFLAGS: -p=2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # fetch-depth: 0 はこの環境で 45 分かかりタイムアウトした（2026-08-18）。
+      # マージ基点を取るのに要る分だけ、blob 無しで足す（実測 16 秒）。
+      - name: 比較の基点を取る
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # `+` で強制更新する。セルフホストは作業ディレクトリが実行をまたいで残るので、
+          # 前回の浅い origin/main と早送りで繋がらず「non-fast-forward」で拒否される
+          # （2026-10-20、10 月中旬の実行の残りで落ちた）。
+          git fetch --no-tags --filter=blob:none --depth=200 origin +main:refs/remotes/origin/main
+          # HEAD 側も深くする。checkout は深さ 1 なので、main だけ深くしても
+          # 共通の祖先が見つからない（初回の試運転 2 本がこれで落ちた）。
+          git fetch --no-tags --filter=blob:none --depth=200 origin "$(git rev-parse HEAD)"
+          if [ "$EVENT" = "push" ] && [ -n "${BEFORE:-}" ] \
+             && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            git fetch --no-tags --filter=blob:none --depth=50 origin "$BEFORE" || true
+          fi
+
+      - name: 変更されたパッケージを数える
+        id: pk
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # core.quotepath=false: 既定では日本語を含むパスが "..." で引用され、
+          # 下の ^server/ などの判定から黙って漏れる（このランナーは毎回新しい clone）。
+          if [ "$EVENT" = "push" ] && git cat-file -e "${BEFORE:-x}^{commit}" 2>/dev/null; then
+            files="$(git -c core.quotepath=false diff --name-only "$BEFORE" HEAD)"
+          else
+            base="$(git merge-base HEAD origin/main)" || { echo "::error::マージ基点が取れません（depth 不足）。判定できないので落とします"; exit 1; }
+            files="$(git -c core.quotepath=false diff --name-only "$base" HEAD)"
+          fi
+          echo "変更ファイル $(wc -l <<<"$files") 件"
+
+          # 変更された .go のディレクトリ（= パッケージ）。消えたディレクトリは除く。
+          pkgs() {
+            local mod="$1"
+            grep -E "^$mod/.*\.go$" <<<"$files" | xargs -r -n1 dirname | sort -u \
+              | while read -r d; do [ -d "$d" ] && echo "./${d#"$mod"/}"; done | tr '\n' ' '
+          }
+          server="$(pkgs server || true)"
+          agent="$(pkgs agent || true)"
+          # migration を足したら internal/store（番号・スキーマ契約のテスト）を必ず回す
+          if grep -qE '^server/migrations/' <<<"$files"; then
+            case " $server " in *" ./internal/store "*) ;; *) server="$server ./internal/store" ;; esac
+          fi
+          frontend=false; grep -qE '^frontend/' <<<"$files" && frontend=true
+          gofiles="$(grep -E '^(server|agent)/.*\.go$' <<<"$files" | while read -r f; do [ -f "$f" ] && echo "$f"; done | tr '\n' ' ' || true)"
+          # 重い 2 つは前半・後半に分けて流す（下の go test の段）。残りは 1 段で。
+          heavy=""; rest=""
+          for d in $server; do
+            case "$d" in
+              ./internal/api/handlers|./internal/store) heavy="$heavy $d" ;;
+              *) rest="$rest $d" ;;
+            esac
+          done
+          {
+            echo "heavy=${heavy# }"; echo "rest=${rest# }"
+            echo "server=$server"; echo "agent=$agent"
+            echo "frontend=$frontend"; echo "gofiles=$gofiles"
+          } >> "$GITHUB_OUTPUT"
+          echo "server: ${server:-（なし）}"; echo "agent: ${agent:-（なし）}"; echo "frontend: $frontend"
+
+      # ★以降のステップは前が落ちても回す（!cancelled()）。1 つ目の赤で止めると
+      #   後ろの検査が走らず、赤が 1 本ずつしか見えない（ci-trial/1350 で
+      #   staticcheck の赤が go test -race を隠した、2026-09-29）。ジョブは赤のまま。
+      # ★**Go は無条件に入れる。** 下の「横断ラチェット」は変更に関係なく
+      # 走るので、ここを `server`/`agent` の有無で絞ると、**フロントだけ・
+      # 文書だけ・ワークフローだけの変更で `go: command not found`** になる。
+      #
+      # 実測の根拠 (2026-11-25、#2122。Codex のレビュー指摘 P1 で気づいた):
+      # `deploy/ci-runner/Dockerfile` に Go は入っておらず、PATH にも無い。
+      # Go はこの `actions/setup-go` だけが供給している。
+      # ★**この PR 自身がワークフローだけの変更**なので、直さなければ自分の
+      # run で落ちていた。
+      #
+      # 費用は小さい（`cache: false` だがランナーのボリュームにキャッシュが在る）。
+      - name: Set up Go
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: server/go.mod
+          cache: false   # ランナーのボリュームにキャッシュがある
+
+      # ★**Go をビルドする段より前に置く。** gcc・Go・AWS ライブラリの版が変わって
+      # キャッシュが無効になると、service/ec2 のコンパイルが他と並列で走って上限 3g を
+      # 超え、kill される。キャッシュに残らないので、以後の run も落ち続ける
+      # （2026-12-22）。並列数 1 で先に入れておく。在れば数秒で終わる。
+      #
+      # 通常用は毎回（横断ラチェットが変更に関係なく ec2 を引く）。-race 用は
+      # 約 4 分かかるので、変更パッケージが ec2 を引くときだけ。
+      - name: ec2 ライブラリを先にコンパイルする（通常用）
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: bash scripts/ci-warm-ec2.sh
+
+      - name: ec2 ライブラリを先にコンパイルする（race 用。引くときだけ）
+        if: ${{ !cancelled() && (steps.pk.outputs.server != '') }}
+        timeout-minutes: 15
+        env:
+          PKGS: ${{ steps.pk.outputs.server }}
+        run: bash scripts/ci-warm-ec2.sh race $PKGS
+
+      - name: gofmt（変更ファイル）
+        if: ${{ !cancelled() && (steps.pk.outputs.gofiles != '') }}
+        env:
+          FILES: ${{ steps.pk.outputs.gofiles }}
+        run: |
+          bad="$(gofmt -l $FILES)"
+          if [ -n "$bad" ]; then echo "未整形:"; echo "$bad"; gofmt -d $FILES; exit 1; fi
+
+      - name: go vet（server の変更パッケージ）
+        if: ${{ !cancelled() && (steps.pk.outputs.server != '') }}
+        working-directory: server
+        env:
+          PKGS: ${{ steps.pk.outputs.server }}
+        run: go vet $PKGS
+
+      - name: staticcheck（server の変更パッケージ）
+        if: ${{ !cancelled() && (steps.pk.outputs.server != '') }}
+        timeout-minutes: 15
+        working-directory: server
+        env:
+          PKGS: ${{ steps.pk.outputs.server }}
+        run: |
+          # ★**固定版が既にあれば入れ直さない。** GOPATH は永続ボリューム
+          # （deploy/ci-runner/compose.yml の `gopath`）なので、2 回目以降は
+          # 同じ実体が在る。実測 2026-10-29: この段は中央値 118 秒で、
+          # ほとんどが取得と検証。解析そのものではない。
+          #
+          # **版が違えば必ず入れ直す。** 「在るから使う」だけにすると、
+          # 固定を上げても古い版で検査し続ける（それは緑の意味を変える）。
+          want=v0.8.2
+          bin="$(go env GOPATH)/bin/staticcheck"
+          # ★**照合は `v` を外した形で。** `--version` は
+          # `staticcheck 2026.2.2 (0.8.2)` と出すので、`v0.8.2` は
+          # どこにも現れない。`$want` のまま grep すると一致せず、
+          # 「在れば入れ直さない」が**一度も効かない**（上の注記が言って
+          # いる節約は起きていなかった）。
+          if [ -x "$bin" ] && "$bin" --version 2>/dev/null | grep -qF "(${want#v})"; then
+            echo "staticcheck $want は既にあります（入れ直しません）"
+          else
+            go install "honnef.co/go/tools/cmd/staticcheck@$want"
+          fi
+          "$bin" --version
+          "$bin" $PKGS
+
+      - name: ジョブ専用の DB を作り、migration を流す
+        id: db
+        if: ${{ !cancelled() && (steps.pk.outputs.server != '') }}
+        env:
+          RUN_DB: ci_${{ github.run_id }}_${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          : "${CI_PG_ADMIN_URL:?ランナーに CI_PG_ADMIN_URL がありません（deploy/ci-runner/compose.yml）}"
+          # 共有 DB に並行で当てると毎回別のテストが落ちる（2026-09-25 実測）。
+          # ジョブごとに作って、最後に消す。
+          url="${CI_PG_ADMIN_URL%/*}/$RUN_DB"
+
+          # ci.yml の Run migrations と同じく、本番の起動と同じ経路
+          # （store.RunMigrations。cmd/migrate が呼ぶ）で流し、**失敗を捨てない**
+          # （見直し B7）。以前は psql の失敗を `|| true` で捨てていたので、
+          # 本番の起動で落ちる migration がここでも緑で通っていた。
+          # **`$1` は引数の URL なので、`set --` 等で潰さないこと。**
+          run_migrations() {
+            (cd server && go run ./cmd/migrate -db "$1" -dir migrations)
+          }
+
+          # ★**鋳型から複製する。** 552 本の migration を psql 552 回で流すと
+          # 中央値 174 秒かかる（実測 2026-10-29。この job の 15%）。中身が
+          # 変わらないかぎり結果は同じなので、一度だけ作って複製する。
+          #
+          # **鍵は migration の中身。** ファイル名だけでは、既存ファイルを
+          # 書き換えたときに古い鋳型を使い続ける。
+          # 末尾の `rm1` は流し方の版。psql で作った古い鋳型（失敗を捨てていた）を
+          # 使い回さないよう、流し方を変えたら上げる。
+          key="$(cat server/migrations/*.sql | sha256sum | cut -c1-12)rm1"
+          tmpl="edr_ci_tmpl_$key"
+
+          # **駄目なら黙って遅い道へ戻る。** 鋳型は速くするためだけの仕掛けで、
+          # ここで落ちると「DB が作れない」と見分けがつかなくなる。
+          # **`| grep -q` にしないこと。** pipefail のもとでは、一致した瞬間に
+          # grep が閉じて左辺が SIGPIPE で死に、**一致したときほど「無い」を
+          # 返す**（この repo の workflow-lint が指摘する型）。変数に取る。
+          found="$(psql "$CI_PG_ADMIN_URL" -tAc                      "SELECT 1 FROM pg_database WHERE datname='$tmpl'" 2>/dev/null || true)"
+          if [ "$(printf %s "$found" | tr -d '[:space:]')" = "1" ]; then
+            echo "鋳型 $tmpl を使います"
+          else
+            echo "鋳型 $tmpl を作ります（migration を流すのはここだけ）"
+            if psql "$CI_PG_ADMIN_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE $tmpl" 2>/dev/null; then
+              # ★**落ちたら鋳型を消してから赤にする。** 半端な鋳型が残ると、
+              # 次の run が「鋳型を使います」で複製し、失敗が見えなくなる。
+              if ! run_migrations "${CI_PG_ADMIN_URL%/*}/$tmpl"; then
+                psql "$CI_PG_ADMIN_URL" -c "DROP DATABASE IF EXISTS $tmpl WITH (FORCE)" >/dev/null 2>&1 || true
+                echo "::error::migration の適用に失敗しました（本番の起動でも api はここで止まります）"
+                exit 1
+              fi
+              # ★**作った直後は、そのままでは複製できない。** 実測 2026-10-29:
+              #   ERROR: source database "..." is being accessed by other users
+              #   DETAIL: There is 1 other session using the database.
+              # migration を流した接続が残っていることがある。切ってから、以後
+              # つながせない（template0 と同じ形）。これで 2 回目以降も通る。
+              psql "$CI_PG_ADMIN_URL" -tAc                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                 WHERE datname='$tmpl' AND pid <> pg_backend_pid()" >/dev/null 2>&1 || true
+              psql "$CI_PG_ADMIN_URL" -c                 "ALTER DATABASE $tmpl WITH ALLOW_CONNECTIONS false" >/dev/null 2>&1 || true
+            else
+              # 別のジョブが同時に作っている。待たずに自前で用意する。
+              echo "鋳型を作れませんでした（同時実行の可能性）。従来どおり流します"
+            fi
+          fi
+
+          if ! psql "$CI_PG_ADMIN_URL" -v ON_ERROR_STOP=1                  -c "CREATE DATABASE $RUN_DB TEMPLATE $tmpl" 2>/dev/null; then
+            echo "鋳型からの複製に失敗しました。空の DB に流します"
+            psql "$CI_PG_ADMIN_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE $RUN_DB"
+            run_migrations "$url"
+          fi
+
+          # **古い鋳型は溜まる。** 鍵が変われば前の鋳型は二度と使われないので、
+          # 落とせるものだけ落とす（使用中なら失敗するが、それでよい）。
+          psql "$CI_PG_ADMIN_URL" -tAc             "SELECT datname FROM pg_database WHERE datname LIKE 'edr\_ci\_tmpl\_%' AND datname <> '$tmpl'"             2>/dev/null | while read -r old; do
+              [ -n "$old" ] && psql "$CI_PG_ADMIN_URL" -c "DROP DATABASE IF EXISTS $old" >/dev/null 2>&1 || true
+            done
+
+          # ★**ここから先、この DB は鋳型専用（台帳 P4-37）。** 下の go test は
+          # `-exec scripts/go-test-pkgdb.sh` でパッケージごとの複製
+          # （`<RUN_DB>_p<指紋>_<pid>`）につなぐ。`-p=2` で 2 パッケージが同じ DB を
+          # 共有すると、表全体を数える検査が隣の書き込みで偽の赤になっていた
+          # （2026-11-24、TestAlertsOfGoneAgentsAreHiddenFromListAndStats）。
+          bash scripts/go-test-pkgdb.sh seal "$url"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: go test -race（server の変更パッケージ、DB あり。handlers と store を除く）
+        if: ${{ !cancelled() && (steps.pk.outputs.rest != '') }}
+        timeout-minutes: 30
+        working-directory: server
+        env:
+          PKGS: ${{ steps.pk.outputs.rest }}
+          DATABASE_URL: ${{ steps.db.outputs.url }}
+          TEST_DATABASE_URL: ${{ steps.db.outputs.url }}
+        # -timeout は ci.yml の 600s より広げる。この PC（-p=2、-race）では
+        # internal/store が 596 秒かかった（ci-trial/1350、2026-09-29）。
+        # 600s のままだと遅さが「時間切れの赤」に化ける。
+        run: NATS_URL="$CI_NATS_URL" go test -race -count=1 -timeout 1200s -exec "bash $PWD/../scripts/go-test-pkgdb.sh" $PKGS
+
+      # ★**handlers と store は前半・後半の 2 段に分ける。** 1 段で回していた頃は、
+      # この PC が混むと 1 パッケージ 20 分か段の 30 分の上限に当たった（2026-12-23 に
+      # 4 回続けて。失敗した試験は 0 件、時間切れの瞬間の試験は毎回別もの）。
+      # 上限は上げない。1 つの段の中で 2 パッケージが同時に走るのは以前と同じで、
+      # 同じパッケージの前半と後半は同時に走らせない（NATS と DB のロールを共有する）。
+      - name: go test -race（handlers と store の前半、DB あり）
+        if: ${{ !cancelled() && (steps.pk.outputs.heavy != '') }}
+        timeout-minutes: 30
+        working-directory: server
+        env:
+          PKGS: ${{ steps.pk.outputs.heavy }}
+          SPLIT_DIR: ${{ runner.temp }}/go-test-split
+          DATABASE_URL: ${{ steps.db.outputs.url }}
+          TEST_DATABASE_URL: ${{ steps.db.outputs.url }}
+        run: NATS_URL="$CI_NATS_URL" SPLIT_EXEC="$PWD/../scripts/go-test-pkgdb.sh" bash ../scripts/go-test-split.sh run 1 2 $PKGS
+
+      - name: go test -race（handlers と store の後半、DB あり）
+        if: ${{ !cancelled() && (steps.pk.outputs.heavy != '') }}
+        timeout-minutes: 30
+        working-directory: server
+        env:
+          PKGS: ${{ steps.pk.outputs.heavy }}
+          SPLIT_DIR: ${{ runner.temp }}/go-test-split
+          DATABASE_URL: ${{ steps.db.outputs.url }}
+          TEST_DATABASE_URL: ${{ steps.db.outputs.url }}
+        run: NATS_URL="$CI_NATS_URL" SPLIT_EXEC="$PWD/../scripts/go-test-pkgdb.sh" bash ../scripts/go-test-split.sh run 2 2 $PKGS
+
+      # 段が打ち切られたり消されたりして走らなかった試験は、緑に見える。
+      - name: handlers と store の全試験が前半か後半で走った
+        if: ${{ !cancelled() && (steps.pk.outputs.heavy != '') }}
+        working-directory: server
+        env:
+          PKGS: ${{ steps.pk.outputs.heavy }}
+          SPLIT_DIR: ${{ runner.temp }}/go-test-split
+        run: bash ../scripts/go-test-split.sh check 2 $PKGS
+
+      # ★**リポジトリ横断のラチェットは、変更に関係なく毎回回す。**
+      #
+      # 上の段は**変更したパッケージだけ**を回すので、**触っていないパッケージの
+      # 上限**に当たったことに気づけない。予算ブロック中はホストの
+      # `Server Tests`（全パッケージ）が走らないので、ここが唯一の網になる。
+      #
+      # 実測 (2026-11-24、#2075 系):
+      #
+      #	envcheck にゲートを 1 本足した   → srcscan の上限 188 → 189 で赤
+      #	srcscan に関数を足した           → handlers の returnExceptionCount
+      #	                                   43 → 44 で赤
+      #	どちらも**触っていない側**の検査で落ちた
+      #
+      # ★**`-run` が何も当たらなくても `go test` は `ok` を返す。** 2026-11-24 に
+      # `-run 'FailuresAreNotAnswered|NoNewLogicIsReproduced'` を handlers に当てて
+      # `ok` を得たが、後者は **store に在る**ので 1 件も走っていなかった
+      # （`TestMigrationNumbers` も実名は `…AreUnique` で、決め打ちだと外れる）。
+      # だから**走った本数を数えて床で止める**（0 件は緑ではない）。
+      #
+      # ★**床は実測値に置く。** 最初 12 にしたが、それでは**名前が 1 つ古く
+      # なって 16 件に減っても緑**になる —— 床が止めたい事故をちょうど通す。
+      # 2026-11-24 の実測は **17 件**なので 17 にした。ラチェットを足す分には
+      # 困らない（件数は増える方向なので通る）。**減ったら落ちる**のが目的。
+      #
+      # ★`srcscan` と `envcheck` は**丸ごと**回す —— どちらもリポジトリ全体を
+      # 走査するのが仕事なので、他のどこを触っても結果が変わり得る。
+      # 残りは重い（実測 store 610s・handlers 408s・api 218s）ので名指しにする。
+      - name: 横断ラチェット（変更に関係なく毎回）
+        if: ${{ !cancelled() }}
+        timeout-minutes: 25
+        working-directory: server
+        env:
+          DATABASE_URL: ${{ steps.db.outputs.url }}
+          TEST_DATABASE_URL: ${{ steps.db.outputs.url }}
+        run: |
+          set -euo pipefail
+          echo '== 走査そのものが仕事のパッケージ（丸ごと）'
+          # 元の DB は seal 済み（つながらない）ので、ここも複製を通す
+          pkgdb="bash $PWD/../scripts/go-test-pkgdb.sh"
+          go test -exec "$pkgdb" ./internal/srcscan/ ./internal/envcheck/ -count=1
+
+          echo '== 他パッケージに載っている横断ラチェット（名指し）'
+          out=$(go test -exec "$pkgdb" ./internal/store/ ./internal/api/handlers/ ./internal/api/ \
+                  -count=1 -v -run 'TestNoNewLogicIsReproducedInTests|TestTheReproductionCeilingComplainsBothWays|TestDebtLedger|TestMigrationNumbersAreUnique|TestGrandfatheredMigrationDuplicatesStillExist|TestFailuresAreNotAnsweredWithAValue|TestReturnExceptionCountIsPinned|TestNoReturnExceptionHasGoneStale|TestNoAssignExceptionHasGoneStale|TestTheCeilingComplaintRatchets|TestNoHandlerSurfaceIsEntirelyUnrouted|TestAPIDocsEndpointsAreRegistered' 2>&1) || { echo "$out" | tail -60; exit 1; }
+          ran=$(grep -c '^=== RUN   Test' <<<"$out" || true)
+          echo "走った検査: $ran 件"
+          if [ "$ran" -lt 17 ]; then
+            echo "::error::横断ラチェットが $ran 件しか走っていません（床 17 = 2026-11-24 の実測）。試験名が変わったか -run の綴りが外れています。**-run が当たらなくても go test は ok を返します**"
+            echo "$out" | tail -40
+            exit 1
+          fi
+      # ★**agent の側も同じ。** agentcontract は agent/ 全体のソースを読んで
+      # 件数の上限を見るので、どのパッケージを変えても結果が変わり得る。下の
+      # 「変更パッケージ」の段では、agentcontract 自身を触った PR でしか走らない。
+      # 実測 (2026-12-25): #2491・#2545・#2548・#2549・#2629 が上限 181 を 193 まで増やし、
+      # main は赤のまま誰にも知らされなかった。
+      # -run で絞らない（丸ごとで数秒。絞ると、名前が外れても ok になる）。
+      - name: agent の横断ラチェット（変更に関係なく毎回）
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        working-directory: agent
+        run: go test -count=1 ./internal/agentcontract/
+
+      # -tags ebpf は付けない。ci.yml は先に bpf2go でバインディングを生成して
+      # から付けるが、ここには clang も生成手順も無い。eBPF 側は未検査として
+      # 末尾のまとめに出す。
+      - name: go vet と go test（agent の変更パッケージ、ebpf タグ無し）
+        if: ${{ !cancelled() && (steps.pk.outputs.agent != '') }}
+        timeout-minutes: 20
+        working-directory: agent
+        env:
+          PKGS: ${{ steps.pk.outputs.agent }}
+        run: |
+          go vet $PKGS
+          go test -race -count=1 -timeout 120s $PKGS
+
+      - name: DB を消す
+        if: always() && steps.db.outputs.url != ''
+        env:
+          RUN_DB: ci_${{ github.run_id }}_${{ github.run_attempt }}
+        # パッケージごとの複製は go-test-pkgdb.sh が終わるたびに消すが、
+        # 取り消しで殺されると残る。元の名前で始まるものをまとめて消す。
+        run: |
+          left="$(psql "$CI_PG_ADMIN_URL" -tAc "SELECT datname FROM pg_database WHERE datname LIKE '${RUN_DB}\_p%'" 2>/dev/null || true)"
+          for d in $left; do
+            psql "$CI_PG_ADMIN_URL" -c "DROP DATABASE IF EXISTS \"$d\" WITH (FORCE)" >/dev/null 2>&1 || true
+          done
+          psql "$CI_PG_ADMIN_URL" -c "DROP DATABASE IF EXISTS $RUN_DB WITH (FORCE)"
+
+      - name: 変異の目印が木と一致している
+        if: ${{ !cancelled() }}
+        run: python3 scripts/run_mutations.py --check
+
+      - name: 走らなかったものを書き出す
+        if: always()
+        env:
+          SERVER: ${{ steps.pk.outputs.server }}
+          AGENT: ${{ steps.pk.outputs.agent }}
+          FRONTEND: ${{ steps.pk.outputs.frontend }}
+        run: |
+          {
+            echo "## セルフホストで回した範囲（ci.yml の代わりではない）"
+            echo
+            echo "| 領域 | 対象 |"
+            echo "|---|---|"
+            echo "| server | ${SERVER:-（変更なし → 未実行）} |"
+            echo "| agent | ${AGENT:-（変更なし → 未実行）} |"
+            echo "| frontend | $([ "$FRONTEND" = true ] && echo '別ジョブ targeted-frontend で lint / tsc / mock guard / vitest' || echo '（変更なし → 未実行）') |"
+            echo
+            echo "### ★このジョブでは**走っていない**もの（緑と読まない）"
+            echo
+            echo "- server: 全パッケージの \`go test -race ./...\`、カバレッジ下限 45%、RLS fail-closed、integration E2E、golangci-lint、\`go build ./...\`"
+            echo "- agent: \`-tags ebpf\` でのテスト、6 ターゲットのクロスビルド、eBPF バインディングの鮮度、enforcing 版、windows/darwin の vet"
+            echo "- govulncheck（server / agent）、rules-validate、sdk-test、scripts-test（変異の実行を含む）、license-notice、backup-test"
+            echo "- frontend: \`next build\`、Playwright e2e"
+            echo "- security.yml（Trivy / Semgrep / Gitleaks）、shipped-binaries、agent-os-tests"
+            echo "- 触っていない Go パッケージのテスト（横断ラチェットの 2 段に載せたものだけは毎回走る）"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # フロントだけを別ジョブにしてある。1 ジョブに入れると、サーバ側の約 30 分の
+  # あとに 30 分近くかかるフロントが乗り、60 分の枠に収まらない。**上限を上げて
+  # 直すのは禁じ手**（workflow-lint が 60 分超を弾く）なので、仕事のほうを分ける。
+  # ランナーは 1 台なので実時間は変わらないが、それぞれが自分の枠を持てる。
+  targeted-frontend:
+    name: Targeted frontend checks
+    needs: targeted
+    if: ${{ !cancelled() && vars.CI_RUNNER != '' && needs.targeted.outputs.frontend == 'true' }}
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "24"
+
+      # ★**段を割る。** ここは 1 本の段で中央値 25.4 分あり、この job の 99%
+      # を占める（実測 2026-10-29）。**1 本だと、何が遅いのかを誰も測れない。**
+      # 重いレーンの 81% をこの job と Targeted checks が占めているのに、
+      # 手の入れどころが分からない状態だった。
+      #
+      # 割っても走るものは変わらない（同じ順序・同じコマンド・前段が落ちれば
+      # 後段は走らない）。変わるのは、GitHub が段ごとに所要を記録することだけ。
+      # 次に詰まったとき、どこを直せばよいかがそのまま読める。
+      #
+      # `set -euo pipefail` は段ごとに要る（段ごとに別のシェル）。
+      - name: npm install
+        working-directory: frontend
+        run: |
+          set -euo pipefail
+          npm install --prefer-offline --no-audit --no-fund
+
+      - name: lint
+        working-directory: frontend
+        run: |
+          set -euo pipefail
+          npm run lint
+
+      - name: tsc --noEmit（全体の型検査。変更分だけにはできない）
+        working-directory: frontend
+        run: |
+          set -euo pipefail
+          npx tsc --noEmit
+
+      - name: mock guard
+        working-directory: frontend
+        run: |
+          set -euo pipefail
+          node scripts/check-mock-guards.mjs
+
+      - name: vitest
+        working-directory: frontend
+        run: |
+          set -euo pipefail
+          npm test

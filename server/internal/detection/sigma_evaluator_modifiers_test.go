@@ -124,3 +124,68 @@ detection:
 		t.Error("`all of them` must not fire when only one selection matches")
 	}
 }
+
+// SigmaHQ は windash の値を "/" で書くことが多い（`/disable`）。以前は "-" を含む値しか
+// 展開しなかったので、"-disable" を見逃していた（台帳 P4-43 の残り）。
+func TestSigmaModifier_WindashSlashValue(t *testing.T) {
+	e := loadOne(t, `
+title: Reagentc disable
+level: medium
+detection:
+  selection:
+    CommandLine|contains|windash: '/disable'
+  condition: selection
+`)
+	for _, cmd := range []string{`reagentc.exe /disable`, `reagentc.exe -disable`, "reagentc.exe –disable"} {
+		if !matched(e, map[string]interface{}{"CommandLine": cmd}) {
+			t.Errorf("%q で一致しない", cmd)
+		}
+	}
+	if matched(e, map[string]interface{}{"CommandLine": `reagentc.exe /info`}) {
+		t.Error("/info で一致した")
+	}
+}
+
+// windash|all は、綴りは値ごとに OR、all は元の値のあいだに効く。
+func TestSigmaModifier_WindashAll(t *testing.T) {
+	e := loadOne(t, `
+title: enc and nop
+level: medium
+detection:
+  selection:
+    CommandLine|contains|windash|all:
+      - '-enc'
+      - '-nop'
+  condition: selection
+`)
+	if !matched(e, map[string]interface{}{"CommandLine": `powershell.exe /enc payload -nop`}) {
+		t.Error("値ごとに綴りが違っても一致すべき（全部の綴りを求めている）")
+	}
+	if matched(e, map[string]interface{}{"CommandLine": `powershell.exe -enc payload`}) {
+		t.Error("-nop が無いのに一致した（all が効いていない）")
+	}
+}
+
+func TestWindashVariants_OnlyFlagsAtWordStart(t *testing.T) {
+	if got := windashVariants("foo-bar/baz"); len(got) != 1 {
+		t.Errorf("語の途中を入れ替えた: %q", got)
+	}
+}
+
+// "-" と "/" が混ざった値は、旗の位置ごとに独立に展開する。全部を同じ文字に揃えると
+// 元の綴り（"/c … -enc"）が展開結果から消え、以前は一致したコマンドを見逃す（Codex の指摘、#2431）。
+func TestSigmaModifier_WindashMixedFlags(t *testing.T) {
+	e := loadOne(t, `
+title: mixed
+level: medium
+detection:
+  selection:
+    CommandLine|contains|windash: '/c powershell -enc'
+  condition: selection
+`)
+	for _, cmd := range []string{`cmd.exe /c powershell -enc x`, `cmd.exe -c powershell /enc x`, `cmd.exe /c powershell /enc x`} {
+		if !matched(e, map[string]interface{}{"CommandLine": cmd}) {
+			t.Errorf("%q で一致しない", cmd)
+		}
+	}
+}

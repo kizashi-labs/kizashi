@@ -51,6 +51,15 @@ const (
 	// アラートも出ない、ハートビートは届く、画面は緑。
 	// 攻撃されていないことと、見えていないことの区別がつきません。
 	ModeFailed Mode = "failed"
+	// ModeOK: no sensor has registered a degradation.
+	//
+	// ★**以前はここで "" を返していた（2026-11-16 まで）。** サーバは空を
+	// 「未報告」として読み飛ばすので、**一度 failed を送った端末は、直っても
+	// failed のまま**だった（列を上書きする値が来ない）。Windows では健全時に
+	// 何も登録しないので、memscan や ETW の見張りが Forget しても、サーバの
+	// 赤は永久に消えなかった（P1-22 項目 6）。"off" ではなく "ok" にするのは、
+	// off が「何も集めていない」と読めるから。
+	ModeOK Mode = "ok"
 )
 
 // SensorState is one sensor's effective mode plus why it ended up there.
@@ -110,10 +119,9 @@ func Snapshot() []SensorState {
 // Sensors in ModeOff are ignored — a disabled sensor is a configuration choice,
 // not a degradation. If every recorded sensor is off, the result is ModeOff.
 //
-// An empty registry returns the empty string, meaning "not reported": today only
-// the Linux collectors register, so Windows and macOS would otherwise report a
-// misleading "off" for sensors that are in fact running happily on ETW/ESF. The
-// heartbeat path skips empty values, so those agents simply say nothing here.
+// An empty registry returns ModeOK: nothing has registered a degradation. It
+// used to return "" ("not reported"), which the heartbeat path skips — so a
+// Windows agent that once sent "failed" could never clear it (see ModeOK).
 func Aggregate() Mode {
 	mu.RLock()
 	defer mu.RUnlock()
@@ -124,7 +132,9 @@ func Aggregate() Mode {
 // without touching package state.
 func aggregate(in map[string]SensorState) Mode {
 	if len(in) == 0 {
-		return ""
+		// 劣化を登録したセンサーが無い。**"" を返すとサーバの failed が
+		// 上書きされずに残る**（ModeOK の注記）。
+		return ModeOK
 	}
 	// **失敗がいちばん重い。** 1本でも起動できていないなら、
 	// 他が健全でもその端末には見えていない面があります。

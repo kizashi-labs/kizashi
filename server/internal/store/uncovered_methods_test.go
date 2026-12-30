@@ -149,8 +149,9 @@ func TestFIMRuleStore_Toggle(t *testing.T) {
 	s := store.NewFIMRuleStore(pool)
 
 	created, err := s.Create(ctx, store.CreateFIMRuleInput{
-		Name: "store-itest-fim-rule",
-		Path: "/etc/store-itest",
+		TenantID: store.DefaultTenantID,
+		Name:     "store-itest-fim-rule",
+		Path:     "/etc/store-itest",
 	})
 	if err != nil {
 		t.Skipf("FIM ルールを作成できないためスキップ: %v", err)
@@ -158,7 +159,7 @@ func TestFIMRuleStore_Toggle(t *testing.T) {
 	t.Cleanup(func() { _, _ = pool.Exec(ctx, `DELETE FROM fim_rules WHERE id=$1`, created.ID) })
 
 	before := created.Enabled
-	toggled, err := s.Toggle(ctx, created.ID)
+	toggled, err := s.Toggle(ctx, store.DefaultTenantID, created.ID)
 	if err != nil {
 		t.Fatalf("Toggle: %v", err)
 	}
@@ -167,7 +168,7 @@ func TestFIMRuleStore_Toggle(t *testing.T) {
 	}
 
 	// 2 回目で元に戻る。
-	again, err := s.Toggle(ctx, created.ID)
+	again, err := s.Toggle(ctx, store.DefaultTenantID, created.ID)
 	if err != nil {
 		t.Fatalf("Toggle(2回目): %v", err)
 	}

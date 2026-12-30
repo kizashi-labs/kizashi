@@ -1,0 +1,1156 @@
+groups:
+  # ──────────────────────────────────────────────
+  # EDR API サービス
+  # ──────────────────────────────────────────────
+  - name: edr_api
+    rules:
+      - alert: EDRApiDown
+        expr: up{job="edr-api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "EDR API が停止しています"
+          description: "{{ $labels.instance }} への接続が 1 分以上失敗しています。"
+
+      # EDRApiHighErrorRate はここにありました。rules/edr-alerts.yml の
+      # EDRHighAPIErrorRate と、閾値 (5xx > 5%)・for (3m) が同じで、
+      # severity だけが warning と critical に割れていました。
+      #
+      # 名前が違うので Prometheus は2本として評価します。通知を繋いだ今、
+      # 同じ事象が PagerDuty(critical) と Slack(warning) の両方に、
+      # **別の重大度の別の事案として**届くことになります。
+      #
+      # critical 側に寄せました。API の 5xx が3分続くのは呼び出しを要する
+      # 状態で、warning に埋もれる方が高くつきます。
+      #
+      # 残した式は sum() でまとめてから割り、分母を clamp_min しています。
+      # 生の rate 同士の割り算だと系列ごとの比になり、トラフィックが
+      # 途切れた瞬間に 0/0 で NaN になります。
+
+      # EDRApiHighLatency はここにありました。rules/edr-alerts.yml の
+      # EDRAPIHighLatency と、閾値 (p95 > 2s)・for (5m)・severity (warning) が
+      # 同じで、名前は "Api"/"API" の綴りだけが違いました。**Prometheus は
+      # 別のアラートとして扱うので、上書きは起きず、両方が発火します。**
+      #
+      # 残したのは rules/ 側です。あちらは histogram_quantile に
+      # `sum by (le)` を掛けています。掛けないと、instance や method ごとの
+      # 系列それぞれで p95 を出すので、1台だけ遅いときに全体の p95 として
+      # 報告されます。同じ閾値でも、測っているものが違います。
+      #
+      # 完全一致の名前しか見ていなかったので、重複の検査はこれを
+      # 「重複なし」と報告していました。scripts/check_prometheus_rules.py が
+      # 大文字小文字を落とした名前でも見るようになっています。
+
+      - alert: EDRApiHighRequestRate
+        # sum が要る。無いと、経路・メソッド・状態ごとの値を 500 と比べる。
+        expr: sum(rate(edr_http_requests_total{job="edr-api"}[1m])) > 500
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "EDR API へのリクエスト数が急増しています"
+          description: "リクエスト数が {{ $value | humanize }}/s に達しています。DDoS の可能性があります。"
+
+  # ──────────────────────────────────────────────
+  # PostgreSQL / TimescaleDB
+  # ──────────────────────────────────────────────
+  #
+  # この節の2本は 2026-09-05 まで発火できませんでした。`up{job="postgres"}` の
+  # job も、`pg_*` を出す postgres_exporter も、どちらも配備されていません。
+  # **「データベースが落ちた」という最も基本的な警報が、無いのと同じ状態**で、
+  # 規則の存在も構文も既存の検査も、それを赤にしませんでした。
+  # postgres-exporter を両スタックに置き、job 'postgres' を足して結線しています。
+  - name: edr_database
+    rules:
+      - alert: PostgresDown
+        expr: up{job="postgres"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "PostgreSQL が停止しています"
+          description: "データベースへの接続が 30 秒以上失敗しています。即時対応が必要です。"
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#postgresdown"
+
+      - alert: PostgresHighConnections
+        expr: |
+          pg_stat_database_numbackends{datname="edrplatform"}
+          / pg_settings_max_connections > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PostgreSQL 接続数が上限に近づいています"
+          description: "接続使用率が {{ $value | humanizePercentage }} です (閾値: 80%)。"
+
+      # `mountpoint="/var/lib/postgresql"` は**一致しません**。それは postgres
+      # *コンテナ*が volume を載せる位置で、node_exporter が報告するのは*ホスト*の
+      # マウントポイントです（volume の実体は /var/lib/docker/volumes 配下、つまり
+      # `/` を担うファイルシステム上）。実測した node_exporter の報告に
+      # /var/lib/postgresql はありません。
+      #
+      # 除外と 1GB 下限の理由は edr-alerts.yml の EDRDiskSpaceLow と同じです。
+      # 重複通知は alertmanager.yml の inhibit_rules で抑えています。
+      #
+      # ★**この規則は 2026-09-13 まで Postgres を一切見ていませんでした。**
+      # 式は node_filesystem 全体を採点しており、EDRDiskSpaceLow (critical, 80%) と
+      # **数学的に同一の条件**でした。同一なので鳴る瞬間には必ず critical も
+      # 鳴っており、inhibit_rules によって**常に抑制され、一度も人に届きません**
+      # でした（実測 2026-09-13: warning=suppressed）。名前も内容と合っておらず、
+      # 実際には `/` で発火していました。
+      #
+      # 上のコメントのとおり Postgres 専用の mountpoint は存在しないので、
+      # ファイルシステムを絞っても Postgres 固有にはできません。**測る対象を
+      # 変えます** —— postgres-exporter の `pg_database_size_bytes` で、
+      # 「DB 自身がこのファイルシステムのどれだけを占めているか」を見ます。
+      #
+      # これは一般のディスク逼迫とは**別の事象**です。実測 2026-09-13 に
+      # ディスクが 85% まで埋まった原因は docker のビルドキャッシュ 43GB で、
+      # Postgres ではありませんでした。新しい式ならその場面で正しく沈黙します。
+      #
+      # 実測 (2026-09-13): edrplatform 25.37GB / ファイルシステム 207.9GB = 12.2%、
+      # 増加 8.93GB/7日 (1.28GB/日)。閾値 50% はこの水準から 4 倍以上の余裕が
+      # あり、「DB がディスクを埋めている当事者になった」ことを指します。
+      - alert: PostgresDiskUsageHigh
+        expr: |
+          pg_database_size_bytes{job="postgres", datname="edrplatform"}
+          / scalar(max(node_filesystem_size_bytes{job="node", mountpoint="/"}))
+          > 0.5
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PostgreSQL がディスクの半分以上を占めています"
+          description: >
+            データベース {{ $labels.datname }} が `/` の
+            {{ $value | humanizePercentage }} を占めています (閾値: 50%)。
+            保持期間の見直しか圧縮の確認を。ディスク全体の逼迫は
+            DiskSpaceLow / EDRDiskSpaceLow が別に見ています。
+
+  # ──────────────────────────────────────────────
+  # NATS メッセージング
+  # ──────────────────────────────────────────────
+  - name: edr_nats
+    rules:
+      - alert: NATSDown
+        expr: up{job="nats"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "NATS が停止しています"
+          description: "NATS メッセージングサービスが停止しています。検知エンジンが機能しません。"
+
+      # metric 名は 2026-09-05 まで `nats_slow_consumer_count` でした。**その名前を
+      # 出す exporter はありません。** prometheus-nats-exporter の varz 収集が出す
+      # のは `gnatsd_varz_slow_consumers` です（実測）。
+      - alert: NATSSlowConsumers
+        expr: gnatsd_varz_slow_consumers{job="nats"} > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "NATS のスロウコンシューマーが増加しています"
+          description: "スロウコンシューマー数: {{ $value }}。処理が追いついていません。"
+
+  # ──────────────────────────────────────────────
+  # ホストシステムリソース
+  # ──────────────────────────────────────────────
+  - name: edr_host
+    rules:
+      - alert: HighCPUUsage
+        expr: |
+          100 - (avg by (instance)
+            (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 85
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CPU 使用率が高くなっています"
+          description: "CPU 使用率: {{ $value }}% (閾値: 85%)。"
+
+      - alert: HighMemoryUsage
+        expr: |
+          (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) > 0.9
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "メモリ使用率が高くなっています"
+          description: "メモリ使用率: {{ $value | humanizePercentage }} (閾値: 90%)。"
+
+      # `fstype!="tmpfs"` だけでは、常時ほぼ満杯の overlay / squashfs / EFI 領域が
+      # 恒久的に発火します。node-exporter を結線した 2026-09-05 まで系列自体が
+      # 存在せず、この式が実際に何を採点するかは一度も観測されていませんでした。
+      #
+      # ★閾値は 85% ではなく **70%** です。critical の EDRDiskSpaceLow が 80% で
+      # 鳴り、alertmanager.yml がその間この warning を抑えます。85% のままだと
+      # **鳴る瞬間には必ず critical も鳴っているので、この警告は一度も人に
+      # 届きません**（実測 2026-09-13: 使用率 85% で critical=ACTIVE /
+      # warning=suppressed）。警告は緊急より**先**に出るのでなければ警告ではない。
+      # 70% はディスク 194GB で残り 58GB、日次の増加 (DB だけで 1.28GB/日) に対して
+      # 手を打つ時間が取れる水準です。
+      - alert: DiskSpaceLow
+        expr: |
+          (1 - (node_filesystem_avail_bytes{fstype!~"tmpfs|ramfs|devtmpfs|overlay|squashfs|autofs|iso9660|vfat|9p|nfs.*|cifs|fuse.*"}
+                / node_filesystem_size_bytes{fstype!~"tmpfs|ramfs|devtmpfs|overlay|squashfs|autofs|iso9660|vfat|9p|nfs.*|cifs|fuse.*"})) > 0.70
+          and node_filesystem_size_bytes{fstype!~"tmpfs|ramfs|devtmpfs|overlay|squashfs|autofs|iso9660|vfat|9p|nfs.*|cifs|fuse.*"} > 1e9
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ディスク空き容量が少なくなっています"
+          description: "{{ $labels.mountpoint }} の使用率: {{ $value | humanizePercentage }} (閾値: 70%)。critical (80%) より先に出る早期警告です。"
+
+  # ──────────────────────────────────────────────
+  # セキュリティ関連
+  # ──────────────────────────────────────────────
+  - name: edr_security
+    rules:
+      # edr_alerts_created_total は metrics.go の手書き Fprintf ブロックが
+      # 出しています (promauto ではなく atomic の AlertsCreated)。
+      #
+      # このルールを一度「存在しないメトリクスを参照している」として
+      # 書き換えました。私が新しく書いた検査が promauto の宣言しか読んで
+      # おらず、手書きの行を見ていなかったためです。既にある Go 側の契約
+      # 検査は正しく通していました。**狭い走査が出した「問題」を、
+      # もう一方の判定と突き合わせずに直しました。** このキャンペーンが
+      # 扱っている失敗そのものです。元に戻してあります。
+      - alert: HighAlertVolume
+        expr: |
+          increase(edr_alerts_created_total[1h]) > 1000
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "アラート件数が急増しています"
+          description: "過去 1 時間で {{ $value }} 件のアラートが発生しました。インシデントの可能性があります。"
+
+      # edr_alerts_open_total は存在しないメトリクスだった (誰も emit していない)。
+      # 実在する edr_open_alerts_critical に是正。存在しないメトリクスを参照する
+      # ルールは永久に沈黙し、健全な状態と外形が同じになる。
+      - alert: CriticalAlertsUnacknowledged
+        expr: |
+          edr_open_alerts_critical > 20
+        for: 30m
+        labels:
+          severity: critical
+        annotations:
+          summary: "未対応のクリティカルアラートが多数あります"
+          description: "未対応のクリティカルアラート: {{ $value }} 件。即時対応が必要です。"
+
+      # edr_agents_offline_total も同様に存在しなかった。'inactive' (退役ホスト) は
+      # 意図的に除外している — P5-10 で inactive を offline 扱いした読み出し側が
+      # 退役機のアラートを無限に出した。
+      - alert: AgentOffline
+        expr: |
+          edr_agents_offline > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "オフラインのエージェントがあります"
+          description: "{{ $value }} 台のエージェントが 15 分以上オフラインです。"
+
+  # ──────────────────────────────────────────────
+  # 検知パイプライン (server-detect)
+  # ──────────────────────────────────────────────
+  #
+  # 検知が「出ていない」状態と、攻撃が「無かった」状態は外形が同じである。
+  # 2026-07-26 の Windows 実機計測では窓内アラート6件がすべて server-api の
+  # builtin 由来で、DBルールと状態付き検知器9種 (いずれも server-detect にしか
+  # 実体が無い) は1件も出ていなかった。当時それが「検知能力の欠落」なのか
+  # 「経路の全損」なのかを後から判定できず、切り分けに実機ログの突合を要した。
+  #
+  # 必要なメトリクスは既にあり (engine.go の monitorConsumerLag と
+  # DetectionLastEventTimestamp)、Prometheus も detection:8081 を scrape している。
+  # 欠けていたのは**それを鳴らす側**だけだった。DetectionLastEventTimestamp の
+  # doc コメントは当初から「数分を超えたらアラートせよ」と書いていたが、
+  # そのルールが存在しないままだった。
+  # ──────────────────────────────────────────────
+  # 監視対象の死活（2026-09-14 追加）
+  # ──────────────────────────────────────────────
+  #
+  # **prometheus.yml の 8 つの job のうち、停止を鳴らせるのは 5 つだけでした。**
+  # 欠けていたのが ingestion / node / prometheus の 3 つです。
+  # `scripts/check_prometheus_rules.py` が、以後この抜けを落とします。
+  - name: edr_scrape_targets
+    rules:
+      # **ここが製品の入口です。** agent からの mTLS gRPC を受ける唯一の経路で、
+      # 止まればイベントは 1 件も入りません。
+      #
+      # `EDRNoEventsIngested` はありますが、あれが答えるのは「イベントが来ない」
+      # で、**原因が ingestion の死か、agent 側か、NATS かを区別しません。**
+      # しかも 1 時間窓なので、その間は沈黙します。入口が落ちたことは、
+      # 入口を見て言うのが一番速くて確かです。
+      - alert: EDRIngestionDown
+        expr: up{job="edr-ingestion"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "取り込みサービスが停止しています"
+          description: >-
+            ingestion への接続が 1 分以上失敗しています。**agent からのイベントは
+            1 件も入っていません。** agent 側はリングバッファに溜めて再接続を
+            試みるので、復旧すれば取りこぼしは減りますが、バッファを超えた分は
+            失われます。検知は「静かな状態」と見分けが付きません。
+
+      # ★**これが黙ると、他の警報が黙ります。**
+      #
+      # node-exporter が死ぬと、それを材料にしているルールは「異常なし」では
+      # なく **評価されなくなります**。今朝 critical で鳴っていたディスク警報も
+      # そのまま静かになります:
+      #
+      #     node_filesystem_avail_bytes / node_filesystem_size_bytes
+      #     node_memory_* / node_cpu_seconds_total
+      #
+      # この箱は過去にビルド起因のディスク枯渇で SSH ごと落ちています。
+      # **枯渇に気づく唯一の経路が、気づかれずに消える**のが最悪の形です。
+      - alert: EDRNodeExporterDown
+        expr: up{job="node"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "node-exporter が停止しています（ホストの警報が沈黙します）"
+          description: >-
+            node-exporter への接続が 5 分以上失敗しています。ディスク・メモリ・CPU を
+            材料にする警報は、**異常なしではなく評価不能**になります。
+            EDRDiskSpaceLow が鳴らないことが「空きがある」を意味しなくなります。
+
+      # **Prometheus が自分を scrape できていない状態。**
+      #
+      # Prometheus が落ちていれば何も評価されず、これも鳴りません（そちらは
+      # 外側のデッドマンスイッチ EDRWatchdog の担当です）。ここが拾うのは
+      # **動いているのに自分の scrape に失敗している**中途半端な状態で、
+      # そのとき他の scrape も同じように傷んでいる可能性が高くなります。
+      - alert: EDRPrometheusSelfScrapeDown
+        expr: up{job="prometheus"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Prometheus が自分自身を scrape できていません"
+          description: >-
+            Prometheus は動いていますが、自分の /metrics を 5 分以上取得できて
+            いません。**他の scrape も同じ理由で傷んでいる可能性があります** ——
+            この状態では「鳴っていない」を「異常がない」と読めません。
+
+  - name: edr_detection_pipeline
+    rules:
+      - alert: EDRDetectionDown
+        expr: up{job="edr-detection"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "検知エンジンが停止しています"
+          description: >-
+            server-detect への接続が 1 分以上失敗しています。DBルール (rules テーブル) と
+            状態付き検知器 (discovery / file_burst / auth_attack / lateral_fanout /
+            exfil_volume / killchain 等) はこのプロセスにしか存在しないため、
+            停止中はそれらの検知が全て失われます。server-api の builtin Sigma のみが
+            残るため、アラートは出続けることに注意してください。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrdetectiondown"
+
+      # デッドマンズスイッチ。プロセスは生きていてヘルスプローブも通るのに、
+      # NATS→検知の経路だけが静かに止まっている状態を捉える。
+      #
+      # ⚠ job="edr-detection" で必ず絞ること。internal/metrics はグローバル登録なので
+      #   server-api も同名メトリクスを公開するが、更新するのは cmd/detection だけで
+      #   api 側は永久に 0 のままである。絞らないと api の系列に対して
+      #   time() - 0 ≈ 17億秒 となり、この式は常に真になる。
+      #   2026-08-05 に検証環境の Prometheus で実測:
+      #     time() - edr_detection_last_event_timestamp_seconds > 300
+      #       → 該当 1 件 {job="edr-api", instance="api:8080"} = 1785923243 秒
+      #     同式に {job="edr-detection"} を付けると → 該当 0 件
+      #   つまり絞らずにデプロイすると 5 分後から critical が鳴り続け、本物の停止が
+      #   その中に埋もれる。デッドマンズスイッチが常時発火していたら意味がない。
+      - alert: EDRDetectionPipelineStalled
+        expr: |
+          time() - edr_detection_last_event_timestamp_seconds{job="edr-detection"} > 300
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "検知パイプラインが停止しています (イベントが流れていません)"
+          description: >-
+            検知エンジンが最後にイベントを処理してから {{ $value | humanizeDuration }} 経過しています。
+            プロセスは生存しているため死活監視では検出できません。ingestion→NATS→detection の
+            どこかで停止しています。イベント送信が本当に無い時間帯かどうかを
+            edr_events_ingested_total と併せて確認してください。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrdetectionpipelinestalled"
+
+      # ラグは「停止」の前兆であり、かつ計測を無効化する。consumer が数百万件
+      # 遅れていると、実行した TTP に対応する検知は窓の外で発火するため、
+      # 検知率計測が「未検知」と誤読される (2026-07-13 に 4M 件の実測あり)。
+      # こちらも job で絞る。api 側の系列は常に 0 なので現時点では誤発火しないが、
+      # 「0 = ラグなし」ではなく「api は更新しないので常に 0」であり、意味が違う。
+      # detection は 1 台で動かす（理由は docker-compose.yml の detection の後の注記）。
+      - alert: EDRDetectionConsumerLagging
+        expr: edr_detection_consumer_pending{job="edr-detection"} > 50000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "検知エンジンが取り込みに追いついていません"
+          description: >-
+            JetStream の未配信メッセージが {{ $value }} 件あります。この状態では検知が
+            実時間から遅れるため、検知率計測を実施しても結果は信頼できません。
+            計測前には必ずこの値が十分小さいことを確認してください。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrdetectionconsumerlagging"
+
+      - alert: EDRDetectionConsumerLagCritical
+        expr: edr_detection_consumer_pending{job="edr-detection"} > 1000000
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "検知エンジンのラグが危険水準です"
+          description: >-
+            JetStream の未配信メッセージが {{ $value }} 件。実質的に検知が機能していません。
+            イベントノイズの削減か consumer のスケールアウトが必要です。
+
+      # 取り込み口が受け取ったイベントを DB に書けずに捨てている。
+      #
+      # **捨てた分は戻らない。** agent は Send が成功した時点でイベントを手放す
+      # （再送しない）。以前は ingestion の slog.Warn 1 行だけで、DB が止まって
+      # いた間・events の CHECK に無い型が来た間の欠落は、検知が「静かな状態」と
+      # 見分けられなかった（2026-12-11 の見直し）。
+      #
+      # 数えるのは 1 件ずつ書き直しても落ちた分だけ（一括挿入の失敗は数えない。
+      # 書き直しで救えた分は失っていない）。1 件でも捨てたら鳴らす。
+      # 毒の 1 件（新しい event_type など）なら 15 分の窓を過ぎれば自然に戻る。
+      - alert: EDRIngestionEventWritesFailing
+        expr: sum by (job, instance) (increase(edr_ingestion_event_insert_failures_total{job="edr-ingestion"}[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "取り込み口がイベントを DB に書けずに捨てています"
+          description: >-
+            直近 15 分で {{ $value | humanize }} 件のイベントを events に書けず、捨てました。
+            agent は再送しないので、この分は戻りません。ingestion のログで
+            「イベントのDB保存に失敗しました」の error を見てください（DB の停止・
+            容量、または events の CHECK に無い event_type）。
+
+      # 取り込み口が端末のテナントを DB に聞けず、その通を断り続けている（B16）。
+      #
+      # 聞けなかった通は既定テナントへ書かずに断る。送り直す agent は退避へ戻して
+      # 送り直すので、**一時的な瞬断なら次の通で引き直して戻る**（鳴らさない）。
+      # 窓（5 分）より for（10 分）を長くして、10 分以上続いたときだけ鳴らす。
+      # その間、その端末の分は events に入らず端末の退避に溜まる
+      # （古い agent の分は失われ、上の
+      # EDRIngestionEventWritesFailing にも出る）。
+      #
+      # reason=db_error（権限など、DB が別の理由で答えない）は送り直しても同じ
+      # 答えになるので、直すまで止まり続ける。db_unavailable は DB の停止・接続。
+      - alert: EDRIngestionTenantLookupFailing
+        expr: sum by (job, instance, reason) (increase(edr_ingestion_tenant_lookup_failures_total{job="edr-ingestion",reason=~"db_unavailable|db_error"}[5m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "取り込み口が端末のテナントを引けず、イベントを断っています（{{ $labels.reason }}）"
+          description: >-
+            直近 5 分で {{ $value | humanize }} 回、端末のテナントを agents 表から引けませんでした。
+            その通は既定テナントへ書かずに断っているので、端末のイベントが events に入っていません
+            （送り直す agent は退避に溜めて待ちます）。ingestion のログで
+            「端末のテナントを引けませんでした」の error を見てください
+            （db_unavailable は DB の停止・接続、db_error は権限などの設定）。
+
+      # テナントの決まらない端末のイベントが既定テナントへ入っている（B16）。
+      #
+      # agents.tenant_id は NOT NULL（migration 525）なので、no_tenant は起きない
+      # はずで、no_agent_row は agents 行の無い端末がストリームを張っている
+      # （削除された端末など）。どちらもイベントは既定テナントへ書かれる。
+      # 数えるのは端末ごとに 5 分に 1 回（テナントのキャッシュの寿命）。
+      - alert: EDRIngestionAgentTenantUnknown
+        expr: sum by (job, reason) (increase(edr_ingestion_tenant_lookup_failures_total{job="edr-ingestion",reason=~"no_agent_row|no_tenant"}[1h])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "テナントの決まらない端末のイベントが既定テナントへ入っています（{{ $labels.reason }}）"
+          description: >-
+            直近 1 時間で {{ $labels.reason }} が増えました。その端末のイベントは既定テナントに
+            書かれています。どの端末かは ingestion のログ「端末の agents 行がありません」
+            「端末の agents 行にテナントがありません」の agent を見てください。
+            no_agent_row は削除済みの端末が繋ぎ続けている可能性があります。
+
+      # 端末の中でテレメトリが失われた（2026-12-11）。
+      #
+      # 上の EDRIngestionEventWritesFailing は「届いた後に DB に書けなかった」分。
+      # こちらは**届く前に端末で失われた**分で、以前はどこにも出ていなかった
+      # （ETW の EventsLost は読まず、退避バッファの追い出しは数えず、
+      # heartbeat の events_buffered はサーバが読んでいなかった）。
+      # 値は agent のハートビートの累計から ingestion が取った差分。
+      # どの端末かは ingestion のログ「端末でテレメトリの欠落が増えました」の
+      # hostname に出る（系列は端末をラベルに持たない）。
+      #
+      # reason の単位: spool_evicted_batches・spool_unreadable_batches はバッチ、etw_rt_buffers_lost は
+      # ETW のバッファ、他はイベント。1 件でも失えば鳴らす（検知が「静かな状態」と
+      # 見分けられないので）。1 時間増えなければ自然に戻る。
+      - alert: EDRAgentTelemetryDropped
+        expr: sum by (job, reason) (increase(edr_agent_events_dropped_total{job="edr-ingestion"}[1h])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "端末でテレメトリが失われています（{{ $labels.reason }}）"
+          description: >-
+            直近 1 時間で {{ $labels.reason }} が増えました（増分は系列で見る）。
+            端末の中で、サーバへ届く前に失われた分です。どの端末かは ingestion の
+            ログ「端末でテレメトリの欠落が増えました」の hostname を見てください。
+            etw_* は ETW の消費が追いついていない、spool_evicted_batches は切断が長く
+            退避バッファの古い分を捨てた、spool_unreadable_batches は退避バッファの
+            中で読めなくなった分を捨てた（端末のログ「退避バッファの」で場所が出る）、
+            file_queue_full はファイル操作のバースト、
+            ebpf_ringbuf_full は Linux の eBPF の読み出しが追いつかずリングバッファの
+            満杯で捨てた（端末のログ「[ebpf] リングバッファが満杯」でセンサーが出る）、
+            ebpf_record_malformed は eBPF の記録が短すぎるか解析できずに捨てた（.o と
+            agent の構造体の食い違い。端末のログ「[ebpf] 形の合わない記録」でセンサーが出る）、
+            send_failed_events は送信にも退避にも失敗した、を意味します。
+
+      # 取り込み口が平文で動いている。
+      #
+      # **「設定していない」ではなく「誰でもどの端末にもなれる」。** 平文では
+      # Enroll 以外のクライアント証明書の検査が丸ごと止まり、端末は本文の
+      # x-agent-id で名乗る。9091 に届く者は、他の端末のハートビートも
+      # イベントも送れる（台帳 issue_ingestion_9091_open_plaintext）。
+      #
+      # 新しい配備は .env.example の INGESTION_TLS_ENABLED=true で mTLS。平文に
+      # なるのは false の明示と、`.env` に値の無い既存の配備（compose が
+      # legacy-unset を渡し、端末を切らないため平文を続ける）だけ（台帳 P1-13）。
+      # **外形は正常に見える**（端末は繋がり、イベントは流れる）ので、
+      # 起動ログの 1 行以外に気づく手がかりが無かった。
+      - alert: EDRIngestionPlaintext
+        expr: edr_ingestion_mtls_enabled{job="edr-ingestion"} == 0
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "取り込み口が平文で動いています（誰でもどの端末にもなれます）"
+          description: >-
+            ingestion がクライアント証明書を要求していません。9091 に到達できる者は、
+            x-agent-id を名乗るだけで他の端末のハートビートやイベントを送れます。
+            切り替えには INGESTION_TLS_ENABLED=true と、端末側への CA 証明書の
+            配布が両方必要です（agent は Server.CACert が空なら平文で繋ぎます）。
+
+  - name: edr_drift
+    rules:
+      # ★**main に入った修正が、動いている環境で効いていない。**
+      # 配備が入れ替えるのはイメージだけで、作業ツリーの設定（compose・警報ルール）、
+      # api が読むルールパック、Prometheus が掴んでいるファイルは誰かが動かすまで
+      # 古いまま残る。どれも healthy・「読み込みました」で、失敗には見えない。
+      # 実測 (2026-11-12、検証 EC2): 1 日で 3 つの層がずれ、どれも人が道具を
+      # 走らせたときにだけ見つかった（作業ツリー 617 コミット遅れ、ファイル単体
+      # mount の古い prometheus.yml、#1899 のルールが DB に入っていなかった）。
+      #
+      # deploy/drift-check/ の timer が 1 時間ごとに scripts/config-drift.sh と
+      # service-build-drift.sh を走らせ、node-exporter の textfile に書く。
+      # main は毎日動くので、ずれてすぐには鳴らさない（反映の作業中も NG になる）。
+      # 6 時間続いたら鳴らす。
+      - alert: EDRDeployedStateDrift
+        expr: kizashi_drift_ok == 0
+        for: 6h
+        labels:
+          severity: warning
+        annotations:
+          summary: "反映状態が main とずれています（{{ $labels.check }}）"
+          description: >-
+            {{ $labels.check }} の検査が 6 時間以上ずれを報告しています。
+            config = 作業ツリーの設定・api が読むルールパック・Prometheus が読むファイル、
+            build = api / ingestion / detection のイメージの世代、
+            bindmount = ファイル単体の bind mount がホストとずれていないか（台帳 P4-25）、
+            agentauth = 端末向け REST（heartbeat）の認証が enforce で効いているか
+            （`scripts/agent-rest-auth-drift.sh`。migrate や認証無しに戻ると鳴る）。
+            中身は `journalctl -u edr-drift-check -n 50`、手で測るなら
+            `scripts/config-drift.sh` / `scripts/service-build-drift.sh`。
+            **main で直した警報ルール・検知ルールが、ここでは効いていません。**
+
+      # ★**上の警報は「問題が入れ替わった」を出せない。** ラベルが `check` だけ
+      # なので、同じ check の中で別の問題にすり替わっても値が動かず、Alertmanager
+      # から見ると**同じ警報が鳴り続けているだけ**で、新しい通知は出ない。
+      #
+      # 実測 (2026-12-09): `EDRDeployedStateDrift{check="config"}` は 12-03 00:00Z
+      # から firing し続けていた（メール通知も出ていた。累計 261 件・失敗 0）。
+      # そこへ #2347 の警報ルールが 01:06Z に置かれて未読込になったが、01:07Z の
+      # 検査で動いたのは **NG の文面の時刻だけ**で、`ok` も `problems` も警報も
+      # 動かなかった。**14 時間、その警報は存在しなかった**（#2372 の冒頭）。
+      #
+      # `kizashi_drift_problem{check,id}` は NG の 1 行ごとに出る。id は文面から
+      # **時刻・数・SHA を落としてから**作るので、「同じ問題で時刻だけ進んだ」は
+      # 同じ id のままになり、**別の問題に入れ替わると別の系列**になる —— つまり
+      # Alertmanager には**新しい警報として届く**。
+      #
+      # ★**上の集約の警報は残す（この下の警報と重なるが、消さない）。** 写された
+      # drift-textfile.sh が古いと `kizashi_drift_problem` は**そもそも出ない**ので、
+      # こちらに寄せ切ると**黙って検知しなくなる**。重複は通知が 2 本になるだけだが、
+      # 寄せ切る側の失敗は沈黙である（この台帳が何度も踏んだ形）。
+      - alert: EDRDeployedStateDriftProblem
+        expr: kizashi_drift_problem == 1
+        for: 6h
+        labels:
+          severity: warning
+        annotations:
+          summary: "ずれが 6 時間続いています（{{ $labels.check }} / 問題 {{ $labels.id }}）"
+          description: >-
+            {{ $labels.check }} の検査が同じ NG を 6 時間以上出し続けています。
+            id は NG の文面から作った目印で、**問題が入れ替わればこの警報が
+            新しく鳴ります**（EDRDeployedStateDrift は鳴り続けたままで動きません）。
+            文面は `journalctl -u edr-drift-check -n 80 | grep 問題の id=` に
+            id ごと出ています。手で測るなら `scripts/config-drift.sh`。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrdeployedstatedriftproblem"
+
+      # 検査が走らなくなると、上の警報は**黙る**（最後に書いた値のまま残るか、
+      # textfile ごと消える）。「ずれていない」と「見ていない」を分ける。
+      - alert: EDRDriftCheckStale
+        expr: time() - kizashi_drift_last_run_timestamp_seconds > 3 * 3600
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "反映状態のずれの検査が 3 時間以上走っていません"
+          description: >-
+            edr-drift-check.timer が 1 時間ごとに書くはずの textfile が
+            {{ $value | humanizeDuration }} 更新されていません。この間、
+            EDRDeployedStateDrift は**鳴りません**。
+            `systemctl status edr-drift-check.timer edr-drift-check.service` と
+            `journalctl -u edr-drift-check -n 50` を見てください。
+
+      # 動いている版が main から 7 日以上遅れている（main にあって入っていない
+      # server/ の変更のうち、いちばん古いものが 7 日前）。build の検査は 3 サービスが
+      # 互いに揃っているかしか見ないので、揃って古いままだと鳴らない（2026-11-16、
+      # #1932 が api に入らないままだった）。検証環境は main を追う前提なので 7 日で鳴らす。
+      - alert: EDRDeployLagging
+        expr: kizashi_drift_deploy_lag_seconds > 7 * 86400
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.service }} が main から 7 日以上遅れています"
+          description: >-
+            {{ $labels.service }} の動いている版には、main に入って
+            {{ $value | humanizeDuration }} たつ server/ の変更が入っていません。
+            同じ SHA で api / ingestion / detection を焼き直して入れ替え、
+            `scripts/service-build-drift.sh --expect <SHA>` で確かめてください。
+
+      # textfile ごと消えた・読めなくなったときは、時刻の系列そのものが無くなり、
+      # 上の Stale も EDRDeployedStateDrift も**何も返さずに黙る**。
+      # 「一度は書かれていたのに、今は無い」を拾う（30 日は Prometheus の保持期間）。
+      # タイマーを入れていないホストは一度も書かれないので鳴らない。
+      # 意図して外したときは 30 日で自然に消える。
+      - alert: EDRDriftCheckMetricsMissing
+        expr: |
+          max_over_time(kizashi_drift_last_run_timestamp_seconds[30d])
+            unless kizashi_drift_last_run_timestamp_seconds
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "反映状態のずれの検査の指標が消えました（textfile が無い・読めない）"
+          description: >-
+            以前は取れていた kizashi_drift_* が今は取れていません。この間、
+            EDRDeployedStateDrift と EDRDriftCheckStale は**どちらも鳴りません**。
+            /var/lib/edr-drift/edr_drift.prom があるか、node-exporter の
+            node_textfile_scrape_error、`journalctl -u edr-drift-check -n 50` を見てください。
+            意図して外したなら、この警報は 30 日で消えます。
+
+      # ★**カーネル監査が切れている。** auditd は active、`auditctl -l` にもルールが
+      # 載ったままなので、`systemctl` でも `auditctl -l` でも健全に見える。
+      # 実測 (2026-10-16〜11-17、検証 EC2): unattended-upgrades の systemd 更新で
+      # journald が再起動し、同じ秒に audit_enabled=0（journald.conf の Audit= は
+      # 既定 off＝起動時に監査を切る）。/srv/downloads の見張り edr_dist が
+      # **32 日間 1 件も記録していなかった**。scripts/audit-textfile.sh が毎時測る。
+      # auditd を入れていないホストは系列が無いので鳴らない。
+      - alert: EDRKernelAuditDisabled
+        expr: kizashi_drift_audit_enabled == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "カーネル監査が無効です（auditd のルールは載っていても何も記録されません）"
+          description: >-
+            `auditctl -s` が enabled 0 です。auditd が active でも、この間
+            /srv/downloads などの見張りは**何も記録しません**。
+            journald の再起動（systemd の更新）が原因なら
+            `/etc/systemd/journald.conf.d/50-edr-audit.conf`（Audit=yes）があるか確かめ、
+            `sudo auditctl -e 1` で戻して `edr-change add` で記録する。
+            手順は deploy/auditd/edr-dist.rules。
+
+      - alert: EDRAuditWatchMissing
+        expr: kizashi_drift_audit_watch_present == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "監査の見張り {{ $labels.key }} が載っていません"
+          description: >-
+            `auditctl -l` に key={{ $labels.key }} のルールがありません。
+            rules.d に置いてあっても `augenrules --load` されていなければ効きません。
+            `sudo augenrules --load && sudo auditctl -l` で確かめる（deploy/auditd/）。
+
+      # auditctl -s を読めない。読めないときは enabled を出さないので、上の 2 本は
+      # 鳴らない。測る行は ExecStartPre=-+ なので、失敗しても drift の本体は走り、
+      # EDRDriftCheckStale でも拾えない。**初回から読めないホストでも probe_ok=0 は
+      # 書かれる**ので、時刻だけで見るより確実（PR #1974 のレビューで指摘）。
+      - alert: EDRAuditProbeFailing
+        expr: kizashi_drift_audit_probe_ok == 0
+        for: 3h
+        labels:
+          severity: warning
+        annotations:
+          summary: "カーネル監査の状態を 3 時間以上読めていません"
+          description: >-
+            `auditctl -s` を読めていません。この間、EDRKernelAuditDisabled と
+            EDRAuditWatchMissing は**鳴りません**。
+            `journalctl -u edr-drift-check -n 50` の [audit] 行を見てください。
+
+      # 測る行そのものが走らなくなると、上の 3 本は**最後の値のまま黙る**。
+      # こちらの時刻（読めても読めなくても毎回書く）で分ける。
+      - alert: EDRAuditCheckStale
+        expr: time() - kizashi_drift_audit_last_run_timestamp_seconds > 3 * 3600
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "カーネル監査の状態が 3 時間以上測れていません"
+          description: >-
+            /var/lib/edr-drift/edr_audit.prom が {{ $value | humanizeDuration }}
+            更新されていません。この間、EDRKernelAuditDisabled は**鳴りません**。
+            `journalctl -u edr-drift-check -n 50` の [audit] 行を見てください。
+
+      # 配布ディレクトリへの手置き（P1-19、sev8）を毎時、変更記録と auditd に照合する
+      # （scripts/dist-reconcile-textfile.sh）。それまでは人が照合の道具を流したときに
+      # しか突き合わせが起きず、説明のつかない書き込みがあっても誰も気づけなかった。
+      - alert: EDRDistAlertUnexplained
+        expr: kizashi_drift_dist_alerts_unexplained > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "配布ディレクトリの警報 {{ $value }} 件が変更記録・監査で説明できません"
+          description: >-
+            /srv/downloads への書き込みの警報（P1-19）に、変更記録が無い・パスが読めない・
+            auditd の書き手と記録が食い違う、のどれかがあります。**配布物の差し替えは
+            全端末に届きます。** `scripts/dist-alert-reconcile.sh` を流して「✗」の行を見て、
+            書き手を確かめてから人が閉じる（自動では閉じません）。
+            `journalctl -u edr-drift-check -n 80` の [dist] 行にも同じ内容があります。
+
+      # 照合が走らない・監査を読めないと、上の警報は**鳴りません**（記録が無いのか、
+      # 照合していないのかが区別できない）。
+      - alert: EDRDistReconcileFailing
+        expr: kizashi_drift_dist_reconcile_ok == 0 or kizashi_drift_dist_audit_readable == 0
+        for: 3h
+        labels:
+          severity: warning
+        annotations:
+          summary: "配布ディレクトリの警報の照合が 3 時間以上できていません"
+          description: >-
+            照合が最後まで走らない（DB に繋がらない・道具が落ちた）か、auditd の記録を
+            読めていません。この間 EDRDistAlertUnexplained は監査との食い違いを**見ません**。
+            `journalctl -u edr-drift-check -n 80` の [dist] 行を見てください。
+
+      - alert: EDRDistReconcileStale
+        expr: time() - kizashi_drift_dist_reconcile_last_run_timestamp_seconds > 3 * 3600
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "配布ディレクトリの警報の照合が 3 時間以上走っていません"
+          description: >-
+            /var/lib/edr-drift/edr_dist_reconcile.prom が {{ $value | humanizeDuration }}
+            更新されていません。この間、EDRDistAlertUnexplained は**鳴りません**。
+            `systemctl status edr-drift-check.timer` と install.sh の写しを確かめてください。
+
+  # ──────────────────────────────────────────────
+  # ビルドキャッシュ（日次の剪定）
+  # ──────────────────────────────────────────────
+  # ★**同じ型で 3 回ディスクを埋めている。**
+  #   2026-09-13  43GB     ディスク 85%。EDRDiskSpaceLow（critical）が発火
+  #   2026-11-05  手で剪定して 81% → 73%
+  #   2026-11-23  22.42GB  72%。DiskSpaceLow が発火し、手で剪定して 61% へ
+  #
+  # ★**剪定が無かったのではない。** 2026-10 以前から日次の cron が入っていて
+  # （`prune -af --filter until=48h`、記録は ~/docker-prune.log）、**毎日ちゃんと
+  # 回収していた**（直近 20 日すべて非ゼロ、最大 8.37GB/日）。それでも 11-16 の
+  # 56% から 11-21 に 73% まで上がった —— 1.4.48〜1.4.50 の配布で何度も焼いた日で、
+  # **配布の焼き込みは 48 時間以内に 20GB 以上を作る**ので、年齢で絞る剪定は
+  # その 2 日間何も消せない。足りなかったのは間隔ではなく**量の上限**である。
+  #
+  # deploy/build-cache-prune/ の timer が 1 日 1 回 scripts/build-cache-prune.sh を
+  # 打ち（第 1 段 = 48 時間以上未使用、第 2 段 = 上限 12GB）、結果を node-exporter の
+  # textfile に書く（drift-check と同じ /var/lib/edr-drift）。
+  #
+  # ディスクそのものは DiskSpaceLow（70%）/ EDRDiskSpaceLow（80%）が別に見ている。
+  # ここで見るのは**剪定が効いているか**で、埋まる前に出すのが目的である。
+  # 前の cron はログファイルに書くだけで、**止まっても誰も気づけなかった。**
+  - name: edr_build_cache
+    rules:
+      # 剪定が走らなくなると、キャッシュは黙って積もる（日次なので 3 日 =
+      # 2 回続けて落ちたら鳴る幅）。
+      - alert: EDRBuildCachePruneStale
+        expr: time() - kizashi_build_cache_prune_last_run_timestamp_seconds > 3 * 86400
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "ビルドキャッシュの剪定が 3 日以上走っていません"
+          description: >-
+            日次で書くはずの /var/lib/edr-drift/edr_build_cache.prom が
+            {{ $value | humanizeDuration }} 更新されていません。この間キャッシュは
+            積もり続け、配布のある週は 2 日で 20GB 以上増えます（2026-11-20〜22 実測）。
+            `systemctl status edr-build-cache-prune.timer edr-build-cache-prune.service` と
+            `journalctl -u edr-build-cache-prune -n 50` を見てください。
+
+      # ★**印の置き忘れで見送られ続けている。** 実機確認の印があるあいだ第 1 段は
+      # 見送る（その人の焼き直しが伸びるため）。印は置き忘れが実際に起きており、
+      # 18〜36 時間残った例が 2 日続けてある（CLAUDE.md「持ち主が消えた印」）。
+      # 見送りは「走った」として時刻を進めるので、上の Stale では**鳴らない**。
+      #
+      # 上限を超えているときは印があっても第 2 段を打つので、ディスクの歯止めは
+      # この間も効いている（kizashi_build_cache_prune_capped_under_marker）。
+      - alert: EDRBuildCachePruneSkipped
+        expr: kizashi_build_cache_prune_skipped == 1
+        for: 24h
+        labels:
+          severity: warning
+        annotations:
+          summary: "ビルドキャッシュの剪定が印のため 24 時間以上見送られています"
+          description: >-
+            ~/edr-platform/.verify-in-progress があるため第 1 段を見送っています。
+            実機確認が続いているなら正常です。置き忘れなら
+            `scripts/verify-marker.sh show` で期限を見て、期限切れなら
+            `expire` で消してください（`rm` しないこと）。
+            上限（12GB）を超えれば印があっても削るので、ディスクが埋まることはありません。
+
+      # 剪定は走っているのに量が落ちていない。上限 12GB に対し 30GB が 6 時間続く形。
+      #
+      # ★**どちらの警報も、共有分を除いた量で見る（2026-12-22）。** 合計で見ていた
+      # あいだ、残り 16.69GB のうち 16.03GB がイメージとの共有分（剪定では減らず、
+      # 消してもディスクは空かない）なのに CapNotMet が 2 日続けて鳴った。
+      # ディスクそのものは DiskSpaceLow が見ている。
+      - alert: EDRBuildCacheLarge
+        expr: kizashi_build_cache_reclaimable_bytes > 30e9
+        for: 6h
+        labels:
+          severity: warning
+        annotations:
+          summary: "ビルドキャッシュが 30GB を超えたままです（上限 12GB が守れていません）"
+          description: >-
+            イメージと共有している分を除いて、ビルドキャッシュが {{ $value | humanize1024 }}B
+            あります。第 2 段は上限
+            12GB を超えていれば年齢の下限を 24→12→6→3→1 時間と下げますが、剪定は
+            1 日 1 回なので、前回の剪定の後に焼いた分か、床（1 時間）まで下げても
+            落ちなかった分です。
+            `scripts/build-cache-prune.sh list` で件数と量を見て、
+            `journalctl -u edr-build-cache-prune -n 50` で第 2 段がどの段まで下げたかを
+            確かめてください。2026-09-13 には 43GB でディスクが 85% まで埋まりました。
+
+      # ★**剪定は走ったが、床まで下げても上限を下回らなかった。** 焼いた直後なら
+      # ありうるが、続くならディスクが埋まる。上の CacheLarge は 30GB まで待つので、
+      # その手前で出す。
+      #
+      # 実測 (2026-11-24): 初版の第 2 段は `--max-used-space` を使っていて、上限を
+      # 1.59GB 超えていても **0B しか回収しなかった**（-a を足しても同じ）。効く
+      # primitive は年齢フィルタだけだった。**旗が受理されることと、効くことは別。**
+      # この系列は「第 2 段が仕事をしなかった」を、黙らせずに出すためにある。
+      - alert: EDRBuildCachePruneCapNotMet
+        expr: kizashi_build_cache_prune_cap_not_met == 1
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+          summary: "ビルドキャッシュの剪定が、床まで下げても上限を下回れていません"
+          description: >-
+            第 2 段が年齢の下限を床（既定 1 時間）まで下げても、イメージと共有している分を
+            除いた量が上限 12GB を下回りませんでした。剪定の直前に焼いた分なら次の剪定で
+            減ります。続くならディスクが埋まります（過去に 3 回埋まっています）。
+            `journalctl -u edr-build-cache-prune -n 50` でどの段まで下げたかを見て、
+            `docker buildx du --verbose` で Shared: false の行の Last used を見てください。
+            1 時間より古いのに残っていれば、新しいからではない別の理由です。
+
+      # textfile ごと消えた・タイマーを外したときは、時刻の系列そのものが
+      # 無くなり、上の 3 本は**何も返さずに黙る**。
+      # タイマーを入れていないホストは一度も書かれないので鳴らない。
+      - alert: EDRBuildCacheMetricsMissing
+        expr: |
+          max_over_time(kizashi_build_cache_prune_last_run_timestamp_seconds[30d])
+            unless kizashi_build_cache_prune_last_run_timestamp_seconds
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ビルドキャッシュの剪定の指標が消えました（textfile が無い・読めない）"
+          description: >-
+            以前は取れていた kizashi_build_cache_* が今は取れていません。この間、
+            EDRBuildCachePruneStale も EDRBuildCacheLarge も**鳴りません**。
+            /var/lib/edr-drift/edr_build_cache.prom があるか、node-exporter の
+            node_textfile_scrape_error を見てください。
+            意図して外したなら、この警報は 30 日で消えます。
+
+  # ────────────────────────────────────────────────────────────────────────
+  # 古いイメージの片付け（deploy/image-prune/、scripts/ec2-image-prune.sh）
+  #
+  # ★**道具は 2026-11 からあったのに、起こす人が居なかった。** 手で打った実績は
+  # 11-05 に 78 タグ/24GB、11-25 に 63 タグ/9GB、12-02 に 133 タグ/18GB で、
+  # 最後の回はディスクが 74% で DiskSpaceLow が鳴っていた（片付けて 65%）。
+  # タイマーにしたので、**止まったら鳴る**ようにする —— ログファイルは誰も読まない。
+  - name: edr_image_prune
+    rules:
+      # 日次なので 3 日 = 2 回続けて落ちたら鳴る幅（ビルドキャッシュ側と同じ）。
+      - alert: EDRImagePruneStale
+        expr: time() - kizashi_image_prune_last_run_timestamp_seconds > 3 * 86400
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "イメージの片付けが 3 日以上走っていません"
+          description: >-
+            日次で書くはずの /var/lib/edr-drift/edr_image_prune.prom が
+            {{ $value | humanizeDuration }} 更新されていません。この間イメージは
+            積もり続けます（配布のある週は 1 週間で 133 タグ・18GB、2026-12-02 実測）。
+            `systemctl status edr-image-prune.timer edr-image-prune.service` と
+            `journalctl -u edr-image-prune -n 50` を見てください。
+
+      # ★**印の置き忘れで見送られ続けている。** 実機確認の印があるあいだ apply は
+      # 見送る（別のセッションが固定している世代を消さないため）。印の置き忘れは
+      # 実際に起きていて、18〜36 時間残った例が 2 日続けてある（CLAUDE.md
+      # 「持ち主が消えた印」）。見送りも「走った」として時刻を進めるので、
+      # 上の Stale では**鳴らない**。だから別に見る。
+      #
+      # ★**`for:` は 36h。24h ではない。** この指標は**ラッチ**で、次の走行まで
+      # 1 のまま残る（書き換えるのは日次の走行だけ）。タイマーは
+      # `OnCalendar=05:41` ＋ `RandomizedDelaySec=10min` なので、**1 回だけ
+      # 見送った場合でも 1 が最長 24h10m 続く** —— `for: 24h` だと走行の揺れ次第で
+      # 鳴ってしまう（Codex の指摘、2026-12-02。計算で確かめた）。
+      #
+      #	1 回の見送り    23h50m 〜 24h10m   → 36h では鳴らない
+      #	2 回続けて      47h50m 〜         → 36h で鳴る
+      #
+      # **鳴らせたいのは「2 日続けて見送られている」ほう**なので 36h にした。
+      # 「連続回数を数える」形（指標をもう 1 本持つ）も採れるが、走行の間隔が
+      # 分かっているなら `for:` で表せるので、状態を増やさない方を選んだ。
+      - alert: EDRImagePruneSkipped
+        expr: kizashi_image_prune_skipped == 1
+        for: 36h
+        labels:
+          severity: warning
+        annotations:
+          summary: "イメージの片付けが 2 日続けて、印のせいで見送られています"
+          description: >-
+            実機確認の印（~/edr-platform/.verify-in-progress）があるため apply を
+            2 回続けて見送っています（指標は次の走行まで 1 のまま残るので、36 時間
+            続いたということは 2 回以上見送られたということです）。作業が終わって
+            いるなら `scripts/verify-marker.sh show` で期限を見て、切れていれば
+            `expire` を通してください。**印は rm しないこと**（CLAUDE.md）。
+
+      # ★**追いついていない。** 消す基準は「新しい 3 世代 ＋ 7 日以内は残す」なので、
+      # 毎日走っていれば候補は数タグずつにしかならない。100 を超えて張り付くのは、
+      # 走っていない（Stale が鳴る）か、走っても消せていないということ。
+      # 12-02 の実測では 133 タグ ＝ 18GB だった。
+      - alert: EDRImagePruneNotKeepingUp
+        expr: kizashi_image_prune_candidates > 100
+        for: 6h
+        labels:
+          severity: warning
+        annotations:
+          summary: "消せるイメージが {{ $value }} タグ溜まっています"
+          description: >-
+            日次の片付けが効いていれば候補は数タグずつにしかなりません。100 を超えて
+            6 時間続くのは、走っていないか、走っても消せていないということです。
+            `journalctl -u edr-image-prune -n 50` と
+            `scripts/ec2-image-prune.sh list` を見てください。目安として
+            133 タグで 18GB でした（2026-12-02 実測）。
+
+      # ★**基準の外に置き忘れたものを鳴らす（2026-12-09 に追加）。** 片付けの対象は
+      # `REPO_PREFIXES` で決まる。接頭辞が ghcr の 1 つきりだった間、compose が
+      # ローカル名で焼く `edr-platform-updater` は**基準の外**にあり、11-09 から
+      # **94 タグ**溜まっていた（使っていない 93 本で推定 3.8GB）。
+      #
+      # ★**上の 3 本はどれも鳴らなかった。** 片付けは毎日成功し、候補は 0 で、
+      # 時刻も進んでいた —— **対象外のものは「候補 0」と区別が付かない**。
+      # 道具の出力も「残す: 75 タグ」と言うだけで、94 本は数にも入っていなかった。
+      # だから「対象外の edr-platform 系が在る」こと自体を鳴らす。
+      #
+      # ★**`for:` は 36h。24h ではない**（Codex の指摘、2026-12-09）。この指標も
+      # `skipped` と同じ**ラッチ**で、書き換えるのは日次の走行だけ。タイマーは
+      # `OnCalendar=05:41` ＋ `RandomizedDelaySec=10min` なので、**一時的なタグを
+      # 1 回観測しただけでも正の値が最長 24h10m 続く** —— `for: 24h` では、焼いた
+      # 直後に別レジストリのタグが一瞬居ただけで誤報する。
+      #
+      #	1 回の観測      23h50m 〜 24h10m   → 36h では鳴らない
+      #	2 回続けて      47h50m 〜         → 36h で鳴る
+      #
+      # 鳴らせたいのは「2 日続けて対象外が在る」ほう（＝接頭辞の足し忘れ）である。
+      # 1 タグでも鳴らす —— 足し忘れは、数ではなく有無の問題だから。
+      - alert: EDRImagePruneUntracked
+        expr: kizashi_image_prune_untracked_tags > 0
+        for: 36h
+        labels:
+          severity: warning
+        annotations:
+          summary: "片付けの基準の外に edr-platform のイメージが {{ $value }} タグあります"
+          description: >-
+            scripts/ec2-image-prune.sh の REPO_PREFIXES のどれにも当たらない
+            edr-platform 系のタグがあります。**その分は何世代でも溜まり続け、
+            候補 0 として見えません**（2026-12-09 に updater が 94 タグ溜まって
+            いたのがこの形）。`scripts/ec2-image-prune.sh list` が接頭辞の一覧を
+            出すので、足りない接頭辞を REPO_PREFIXES に加えてください。
+
+      # 指標そのものが消えたら、上の 3 つは**どれも鳴らない**。以前は取れていた
+      # ことを 30 日覚えておいて、消えたら鳴らす（ビルドキャッシュ側と同じ形）。
+      - alert: EDRImagePruneMetricsMissing
+        expr: >-
+          max_over_time(kizashi_image_prune_last_run_timestamp_seconds[30d])
+          unless kizashi_image_prune_last_run_timestamp_seconds
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "イメージの片付けの指標が取れなくなりました"
+          description: >-
+            以前は取れていた kizashi_image_prune_* が今は取れていません。この間、
+            EDRImagePruneStale も EDRImagePruneNotKeepingUp も**鳴りません**。
+            /var/lib/edr-drift/edr_image_prune.prom があるか、node-exporter の
+            node_textfile_scrape_error を見てください。
+            意図して外したなら、この警報は 30 日で消えます。
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Prometheus が「ホストに在る設定」を読んでいるか（deploy/prometheus-reload/）
+  #
+  # ★**置かれていることと、読まれていることは別である。** PR が警報ルールを
+  # 変えても、Prometheus が読み直すまでその警報は**存在しない**
+  # （`/api/v1/rules` に出てこない）。
+  #
+  # 実測 (2026-12-09): #2347 で足した `EDRImagePruneUntracked` は 01:06Z に main へ
+  # 入り、ファイルは正しく置かれ promtool も通っていたが、Prometheus は 12-05
+  # 02:06:58Z に読んだ一式を持ったままで、15:51Z に手で読み直させるまで **14 時間
+  # 存在しなかった**。
+  #
+  # ★**この間、ずれの警報は鳴っていた。黙っていたのではなく、情報を運んで
+  # いなかった。** `EDRDeployedStateDrift`（上の edr_drift）は 12-03 00:00Z から
+  # firing し続け、メールも出ていた（累計 261 件・失敗 0）。12-09 01:06Z に #2347 の
+  # 未読込が加わっても `kizashi_drift_ok` も `kizashi_drift_problems` も
+  # 警報の状態も動かなかった —— ラベルが `check` だけなので、**同じ check の中で
+  # 別の問題に入れ替わっても区別できない**。だから「新しく壊れた」が測れなかった。
+  # 7 日間（12-03〜12-09）の config の NG 86 件のうち **74 件がこの未読込**で、
+  # 常時点灯の主な出どころだった。
+  #
+  # ここの 4 本は**この問題だけ**を見るので、入れ替わりでも値が動く。
+  # ─────────────────────────────────────────────────────────────────────
+  - name: edr_prom_reload
+    rules:
+      # 読み直しは毎時のタイマーが自分で打つ。それでも 2 時間以上「要る」のままなら、
+      # 打てていない（タイマーが止まった・印で見送り続けた・打っても据わらない）。
+      #
+      # ★**for を 2h にする算用。** タイマーは毎時 :33 ＋ 最大 4 分の散らしなので、
+      # 観測の間隔は最大 1 時間 4 分。1 回の観測では `for: 2h` を満たせず、
+      # **2 回続けて「要る」だったときに初めて鳴る**（イメージの片付けの指標が
+      # ラッチで 36h を要したのと同じ算用。あちらは日次、こちらは毎時）。
+      - alert: EDRPrometheusConfigStale
+        expr: kizashi_prom_reload_needed == 1
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Prometheus が、置かれている設定を読んでいません"
+          description: >-
+            ホストの prometheus.yml か警報ルールが、Prometheus の最後の読み込みより
+            新しい状態が 2 時間以上続いています。**この間、新しく置いた警報は
+            存在しません**（/api/v1/rules に出てきません）。
+            毎時の edr-prometheus-reload.timer が打つはずなので、打てていません。
+            `systemctl status edr-prometheus-reload.timer` と
+            `journalctl -u edr-prometheus-reload -n 50`、手で測るなら
+            `scripts/prometheus-reload.sh check`。
+
+      # 中身がホストと違うときは **reload では直らない**（古い inode を掴んでいる）。
+      # 道具はこの場合に何も打たないので、人が再起動する必要がある。
+      # 実測 2026-11-12: /-/reload では直らず、docker restart で直った。
+      - alert: EDRPrometheusNeedsRestart
+        expr: kizashi_prom_reload_restart_required == 1
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Prometheus の中の設定がホストと違います（再起動が要ります）"
+          description: >-
+            コンテナの中から見える prometheus.yml か警報ルールが、ホストのファイルと
+            違います。ファイル単体の bind mount が古い inode を掴んでいる形なので、
+            **読み直しでは直りません**。道具は打たずに止まっています。
+            `edr-change run --by <名前> --service prometheus --why '<理由>' --
+            docker restart edr-prometheus` で作り直してください。
+
+      # 設定が壊れていると、Prometheus は**古い設定のまま動き続ける**。
+      # 起動しないわけではないので、どこにも赤く出ない。
+      - alert: EDRPrometheusReloadFailing
+        expr: kizashi_prom_reload_failed == 1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Prometheus の設定の読み込みが失敗しています"
+          description: >-
+            直近の読み込みが失敗しているか、打った読み直しが据わりませんでした。
+            Prometheus は**古い設定のまま動いています**（止まってはいないので
+            healthy に見えます）。`docker logs edr-prometheus` で理由を見てください。
+            promtool が通っていても、コンテナの中のファイルが別物なら落ちます。
+
+      # ★**タイマーが止まっても指標は消えない。** textfile はディスクに残るので、
+      # node-exporter は**同じ値を毎回出し続ける**。だから下の `unless`（系列の消失）
+      # では捕まらず、止まった時点が `needed=0` だったなら ConfigStale も鳴らない。
+      # **以後に設定を変えても、自動の読み直しが止まっていることは誰も言わない。**
+      # 走行時刻の古さで測る（イメージの片付けの Stale と同じ形。あちらは日次なので
+      # 3 日、こちらは毎時なので 3 時間 ＝ 2 回続けて落とした分）。
+      # Codex の指摘（2026-12-10）。
+      - alert: EDRPrometheusReloadStale
+        expr: time() - kizashi_prom_reload_last_run_timestamp_seconds > 3 * 3600
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Prometheus の読み直しが 3 時間以上走っていません"
+          description: >-
+            毎時書くはずの /var/lib/edr-drift/edr_prom_reload.prom が
+            {{ $value | humanizeDuration }} 更新されていません。**指標は残るので
+            EDRPrometheusConfigStale は鳴りません** —— 止まった時点の値を
+            出し続けるだけです。この間に置いた警報ルールは読み込まれません。
+            `systemctl status edr-prometheus-reload.timer edr-prometheus-reload.service`
+            と `journalctl -u edr-prometheus-reload -n 50` を見てください。
+
+      # ★**印の置き忘れで見送られ続けている。** 打つ操作だけを見送るので、ずれて
+      # いれば ConfigStale も鳴る。こちらは**なぜ打てていないか**を言う担当。
+      # 印は 18〜36 時間置き忘れられた実例が 2 日続けてある（CLAUDE.md）。
+      - alert: EDRPrometheusReloadStoodDown
+        expr: kizashi_prom_reload_skipped == 1
+        for: 6h
+        labels:
+          severity: warning
+        annotations:
+          summary: "実機確認の印があるため、読み直しを見送り続けています"
+          description: >-
+            6 時間以上、毎時の走行が .verify-in-progress を見て見送っています。
+            本当に確認中ならそのままで構いませんが、**置き忘れなら印を外して
+            ください**（持ち主が消えた印は実際に起きています）。
+            `scripts/verify-ec2.sh --script scripts/verify-marker.sh show` で
+            持ち主と期限を見て、期限切れなら expire。
+
+      # 指標そのものが消えたら、上の 3 つは**どれも鳴らない**。以前は取れていた
+      # ことを 30 日覚えておいて、消えたら鳴らす（ほかの textfile 系と同じ形）。
+      - alert: EDRPrometheusReloadMetricsMissing
+        expr: >-
+          max_over_time(kizashi_prom_reload_last_run_timestamp_seconds[30d])
+          unless kizashi_prom_reload_last_run_timestamp_seconds
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Prometheus の読み直しの指標が取れなくなりました"
+          description: >-
+            以前は取れていた kizashi_prom_reload_* が今は取れていません。この間、
+            EDRPrometheusConfigStale も EDRPrometheusNeedsRestart も**鳴りません**。
+            /var/lib/edr-drift/edr_prom_reload.prom があるか、node-exporter の
+            node_textfile_scrape_error を見てください。
+            意図して外したなら、この警報は 30 日で消えます。

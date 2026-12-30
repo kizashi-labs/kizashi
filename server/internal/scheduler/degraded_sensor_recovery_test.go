@@ -5,7 +5,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/edr-platform/server/internal/store/dbtest"
 )
 
 // TestResolveRecoveredSensorAlerts covers the auto-close for degraded-sensor
@@ -21,7 +21,7 @@ func TestResolveRecoveredSensorAlerts(t *testing.T) {
 	if url == "" {
 		t.Skip("TEST_DATABASE_URL not set - skipping degraded sensor recovery test")
 	}
-	pool, err := pgxpool.New(context.Background(), url)
+	pool, err := dbtest.NewSystemPool(context.Background(), url)
 	if err != nil {
 		t.Fatalf("pool: %v", err)
 	}
@@ -77,6 +77,41 @@ func TestResolveRecoveredSensorAlerts(t *testing.T) {
 		NewAgentHealthAlerter(pool, nil).resolveRecoveredSensorAlerts(ctx)
 		if got := statusOf(t, alertID); got != "open" {
 			t.Errorf("status = %q、期待 open。まだ盲目な端末のアラートを消しています", got)
+		}
+	})
+
+	// ★Windows は 'failed' を立てる。'poll' しか見ていなかったので、
+	// 'failed' の端末のアラートまで閉じていた（2026-11-16 まで）。
+	t.Run("failed のエージェントのアラートは残す", func(t *testing.T) {
+		_, alertID := seed(t, "recov-still-failed", "failed", "open")
+		NewAgentHealthAlerter(pool, nil).resolveRecoveredSensorAlerts(ctx)
+		if got := statusOf(t, alertID); got != "open" {
+			t.Errorf("status = %q、期待 open。まだ見えていない端末のアラートを消しています", got)
+		}
+	})
+
+	// 旧版 Windows で ETW だけが直り、旧版 memscan の failed だけが残った。
+	// 作成側はこれを「劣化なし」と読むので、閉じる側も同じ判定で閉じる
+	// （以前は集約値 failed を見て開いたまま残した。Codex の指摘）。
+	t.Run("旧版 memscan だけが残った failed は自動クローズされる", func(t *testing.T) {
+		agentID, alertID := seed(t, "recov-legacy-ppl", "failed", "open")
+		if _, err := pool.Exec(ctx,
+			`UPDATE agents SET telemetry_detail = $2 WHERE id = $1::uuid`, agentID,
+			"memscan=failed(開けなかったプロセス 12 件 / 列挙 113 件)"); err != nil {
+			t.Fatalf("set detail: %v", err)
+		}
+		NewAgentHealthAlerter(pool, nil).resolveRecoveredSensorAlerts(ctx)
+		if got := statusOf(t, alertID); got != "auto_resolved" {
+			t.Errorf("status = %q、期待 auto_resolved。作成側が劣化なしと読む端末のアラートが残ります", got)
+		}
+	})
+
+	// 新しい Windows 版は、劣化が消えると 'ok' を送る。
+	t.Run("ok に戻ったエージェントのアラートは自動クローズされる", func(t *testing.T) {
+		_, alertID := seed(t, "recov-ok", "ok", "open")
+		NewAgentHealthAlerter(pool, nil).resolveRecoveredSensorAlerts(ctx)
+		if got := statusOf(t, alertID); got != "auto_resolved" {
+			t.Errorf("status = %q、期待 auto_resolved", got)
 		}
 	})
 

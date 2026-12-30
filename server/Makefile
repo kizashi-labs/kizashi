@@ -182,7 +182,7 @@ sign-windows:
 	  /f "$(SIGN_CERT_PATH)" \
 	  /p "$(SIGN_CERT_PASSWORD)" \
 	  /d "Kizashi Agent" \
-	  /du "https://kizashi-edr.example.com" \
+	  /du "https://kizashi.example.com" \
 	  "$(AGENT_WINDOWS_BIN)"
 	signtool.exe sign /as \
 	  /fd sha256 \

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/edr-platform/server/internal/email"
+	"github.com/edr-platform/server/internal/safego"
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
@@ -92,13 +93,13 @@ func (h *EmailVerificationHandler) SendVerification(c *gin.Context) {
 	}
 
 	verifyLink := fmt.Sprintf("%s/auth/verify-email?token=%s", h.baseURL, rawToken)
-	go func() {
+	safego.Go("handlers.EmailVerificationHandler.SendVerification", func() {
 		mailCtx, mailCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer mailCancel()
 		if err := h.Mailer.SendEmailVerification(mailCtx, email, verifyLink); err != nil {
 			slog.Warn("メール確認メールの送信に失敗しました", "email", email, "error", err)
 		}
-	}()
+	})
 
 	c.JSON(http.StatusOK, gin.H{"message": "確認メールを送信しました"})
 }

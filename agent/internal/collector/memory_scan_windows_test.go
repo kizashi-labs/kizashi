@@ -58,3 +58,35 @@ func TestScanProcessMemoryWindows(t *testing.T) {
 		t.Fatalf("ScanProcessMemory(self) did not flag the planted RWX region")
 	}
 }
+
+// A page of a loaded DLL made PAGE_EXECUTE_READWRITE (the shape of a hook or an
+// AMSI patch, and of .NET Framework's clr.dll writing its own code) is reported
+// with the DLL's name and the offset from its image base. Nothing is written to
+// the page; only its protection is changed and then restored.
+func TestScanImageRWXCarriesModule(t *testing.T) {
+	dll, err := syswin.LoadLibrary("version.dll")
+	if err != nil {
+		t.Skipf("LoadLibrary(version.dll): %v", err)
+	}
+	defer syswin.FreeLibrary(dll)
+	page := uintptr(dll) + 0x1000 // first page after the headers: .text
+	var old uint32
+	if err := syswin.VirtualProtect(page, 4096, syswin.PAGE_EXECUTE_READWRITE, &old); err != nil {
+		t.Skipf("VirtualProtect: %v", err)
+	}
+	defer func() { _ = syswin.VirtualProtect(page, 4096, old, &old) }()
+
+	for _, f := range ScanProcessMemory(os.Getpid()) {
+		if f.RWX && !f.Unbacked && f.Module == "version.dll" {
+			if f.ModuleOffset != "0x1000" {
+				t.Errorf("module_offset = %q, want 0x1000", f.ModuleOffset)
+			}
+			if f.ModulePath == "" {
+				t.Error("module_path is empty")
+			}
+			t.Logf("detected: %s +%s (%s) reason=%s", f.Module, f.ModuleOffset, f.ModulePath, f.Reason)
+			return
+		}
+	}
+	t.Fatal("the RWX page of version.dll was not reported with its module")
+}

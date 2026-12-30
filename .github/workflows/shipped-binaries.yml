@@ -1,0 +1,209 @@
+name: Shipped Binaries
+
+# **配布バイナリそのもの**を測る。宣言（go.mod / package.json）ではない。
+#
+# security.yml の gen_notice ゲートは go.mod を読む。それは「何を要求している
+# か」であって、downloads/ に置かれているファイルの中身ではない。両者が
+# 食い違う経路が実際にあり、ライセンス上の実害が出た（2026-09-01）:
+#
+#   PR #891 が GPLv3 の golang-etw を除去してマージされ、
+#   agent-windows-prevention.yml はそのマージコミットでビルドに成功していた。
+#   その後 14:33 UTC の `ci: update agent binaries [skip ci]` が
+#   downloads/edr-agent-windows-amd64-prevention.exe を #891 以前のビルドへ
+#   巻き戻し、**GPLv3 を含むバイナリが配布され続けた。**
+#   go.mod からは消えているので gen_notice は緑。git も競合を検出しない。
+#
+# 巻き戻しの原因そのものは ci.yml の deploy-binaries を「自分が焼いたファイル
+# だけ触る」に直して塞いだ。ここはその**外形の見張り**である。原因を直した
+# だけでは、次に別の経路で同じ状態になったときにまた気づけない。
+#
+# ── 2026-12-15 から、測るのは強制版だけ ──────────────────────────
+#
+# ci.yml の deploy-binaries（通常版 6 本をコミットしていた）は廃止した。
+# 通常版は api イメージの中で焼かれ、git の downloads/ には置かれない
+# （読み手がいなかった。downloads/README.md）。残るのは agent-ebpf.yml と
+# agent-windows-prevention.yml がコミットする強制版 2 本で、リリースの
+# 組み立て（scripts/release/prepare-remote.sh）はそれを git から取り出す。
+# このゲートは downloads/ にある物をそのまま測るので、手を入れていない。
+#
+# ── なぜ push トリガーではないのか ────────────────────────────
+#
+# downloads/ を更新するコミットは全て `[skip ci]` を付けている（更新ループを
+# 止めるため）。GitHub はそれを見て **push イベントのワークフローを1つも
+# 起動しない。** つまり「配布物が変わった瞬間に走る」トリガーは作れない。
+# なので定期実行で見る。
+#
+# ── 頻度は週次。日次ではない ──────────────────────────────
+#
+# docs/CI・デプロイ運用とコスト最適化.md §2-3 が security.yml の週次 cron を
+# 「コミットが無くても課金する」として削除している。ここで日次を足すのは
+# その判断を黙って覆すことになる。このジョブは軽い（checkout + go setup +
+# `go mod download` + Python 1 本、数分）が、**無活動でも課金する性質は
+# security.yml の cron と同じ**なので、頻度は最小限にしておく。
+# 今回の見逃しは 5 か月だった。週次で十分に短い。
+# 急ぐときは手動: `gh workflow run shipped-binaries.yml --ref main`
+#
+# ── なぜ pull_request に paths を置かないのか (2026-09-07) ────────
+#
+# 以前は `downloads/**` ほかを触る PR にだけ反応させていた。**それでは
+# 巻き戻しの多数派を取り逃がす。**
+#
+# main の downloads/ は push のたびに CI の自動コミットが更新する
+# （当時は通常版も。2026-12-15 からは強制版だけ）。したがって**リベースしていないブランチは、例外なく古い
+# downloads/ を抱えている。** その PR 自体は downloads/ を 1 バイトも
+# 触っていないので paths フィルタに掛からないが、マージすれば配布物は
+# 旧版へ戻る。実測 (2026-09-07): ローカルの 49 ブランチ中 **44 本**が
+# main と異なる downloads/ を持っていた。paths フィルタは、危険な
+# ブランチのごく一部しか見ていなかった。
+#
+# 実例: fix/settings-admin-guard は /settings の権限漏れを直す PR で、
+# downloads/ には触れていない。だが edr-agent-linux-amd64-ebpf が
+# 16,015,522 -> 16,007,330 バイトの旧版のままで、マージすれば配布物が
+# 戻っていた（#1026 の本体は別途 main に入っている）。
+#
+# 週次 cron は事後の検出なので、最長 7 日は旧版が流れる。PR の時点で
+# 止めるには全 PR で測るしかない。ジョブは数分で、**PR にしか付かない**
+# ——無活動での課金は cron の頻度が決めており、そちらは週次のまま。
+#
+# ── 2026-12-15 から: 置いてある物ではなく、配る手順で焼いた物を測る ──────
+#
+# 強制版 2 本（-ebpf / -prevention.exe）も git に置かなくなった。配る物は
+# リリースの組み立て（scripts/release/prepare-remote.sh）が、同じ SHA から
+# scripts/release/build-forced.sh で焼く。だからここも**同じスクリプトで焼いて**
+# 測る —— 配る物と同じ手順で焼いた物の版・タグ・埋め込まれた第三者モジュールを
+# 見ることになり、build-forced.sh 自体も PR ごとに走る。
+#
+# **上の「paths を置かない理由」は、もう当たらない。** 巻き戻しの原因だった
+# 「リベースしていない枝が古い downloads/ を抱えている」は、git に配布物が
+# 無くなったので起きない。焼く物はソースだけで決まるので、ソースに触る PR に
+# 絞る（焼くのに数分かかり、自前ランナーは 1 台なので）。
+
+on:
+  schedule:
+    - cron: '17 2 * * 1'   # 毎週月曜 02:17 UTC
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'agent/**'
+      - 'proto/**'
+      - 'server/VERSION'
+      - 'scripts/release/build-forced.sh'
+      - 'scripts/check_shipped_binaries.py'
+      - 'scripts/gen_notice.py'
+      - '.github/workflows/shipped-binaries.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shipped-binaries:
+    timeout-minutes: 30
+    name: Distributed binaries are fresh and permissively licensed
+    # **予算ブロック中はリポジトリ変数でセルフホストへ退避する。**
+    # 予算が戻ったら変数を消すだけで元に戻る（ci.yml の scripts-test と同じ形）。
+    #
+    # 2026-10-26 実測で、この検査は直近 12 PR で一度も実走していなかった
+    # （最大 3 秒・全件 failure＝予算ブロック）。**走らないゲートは
+    # 配布物を見張らない**ので退避する。
+    #
+    # 軽量ランナーではなく `CI_RUNNER` にしたのは Go が要るため。
+    # `CI_RUNNER_LIGHT` は Go を焼かない軽い仕事のために空けておく。
+    #
+    # ── `fetch-depth: 0` の重さ（実測と、残っている risk） ──────────
+    #
+    # 以前ここには「セルフホストでの全クローンは **45 分かかってタイムアウト
+    # した**実績がある（ci-selfhosted.yml の注記、2026-08-18）」を理由に
+    # 退避を見送る、と書いてあった。実測では速い —— job 122161058657 と
+    # 122257856309 の checkout は **17 秒 / 18 秒**。
+    #
+    # ★**ただし「作業ツリーが使い回されるから常に速い」とは書けない。**
+    # `ci-selfhosted.yml` が**同じ `CI_RUNNER` ラベル・同じ
+    # `_work/<repo>/<repo>`** を、既定の `fetch-depth: 1` ＋ `--depth=200`
+    # で浅く取る。浅い木が残っていると、ここの `fetch-depth: 0` は
+    # `--unshallow` を引き起こす。**初回だけではなく、ci-selfhosted が
+    # 先に走るたびに起こりうる。**
+    #
+    # そこで下の checkout に `filter: blob:none` を置いた（`changes` と同じ）。
+    # unshallow してもコミットと木だけになり、**2.3 GB の中身は引かない**。
+    # 上の 17 秒 / 18 秒は「浅くなっていなかった run」の値であって、
+    # **速いことの保証ではない**と読むこと。
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    steps:
+      # fetch-depth: 0 が要る。埋め込まれた vcs.revision が main の HEAD から
+      # 何コミット離れているかを数えるので、浅いクローンだと
+      # 「リビジョンがこのクローンにありません」しか言えない。
+      #
+      # `blob:none` で中身は引かない。`check_shipped_binaries.py` が git に
+      # 聞くのは `rev-parse` / `cat-file -e <commit>` / `rev-list --count` だけで、
+      # **過去の blob は 1 つも読まない**（検査するバイナリは現コミットの
+      # 作業ツリーにある）。上の注記のとおり、同じランナーを共有する
+      # `ci-selfhosted.yml` が木を浅くするので、unshallow の上限を切っておく。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Set up Go
+        timeout-minutes: 10
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: agent/go.mod
+          cache-dependency-path: agent/go.sum
+          # ★ **セルフホストでは actions/cache を使わない。**
+          #
+          # セルフホストへ移した初回（job 122161058657、2026-10-27）が
+          # これで落ちた。**検査そのものは通っている**:
+          #
+          #   checkout                  success  17 秒
+          #   Set up Go                 success   3 秒
+          #   Prime the module cache    success   2 秒
+          #   配布バイナリの鮮度とライセンス  success   2 秒
+          #   Post Set up Go            FAILURE  ちょうど 10 分 00 秒  ← これ
+          #
+          # 落ちたのは `setup-go` の**後処理（キャッシュ保存）**で、
+          # 所要が上の `timeout-minutes: 10` とちょうど一致している。
+          # **ジョブの中身が全部緑でも、後片付けで赤になる。**
+          #
+          # セルフホストのランナーは `GOMODCACHE` をジョブ間で持ち越すので、
+          # actions/cache の層は**何も足さずに、毎回数 GB を上げようとする**
+          # （しかも上りは利用者側の回線）。切るのが正しい。
+          #
+          # `ubuntu-latest` では従来どおり使う —— あちらは木が毎回空で、
+          # キャッシュが無いと `go mod download` が丸ごと走る。
+          # 予算が戻って `CI_RUNNER` を消せば、この式も自動で true に戻る。
+          cache: ${{ vars.CI_RUNNER == '' }}
+
+      # 出荷物に埋まっているモジュールの多くは agent/go.mod にもある。
+      # **無いものもある** —— go.mod から消えたのにバイナリには残っている、
+      # というのがまさに見張りたい状態なので、その分は検査側が
+      # `go mod download <mod>@<ver>` で個別に引く。
+      - name: Prime the module cache
+        timeout-minutes: 10
+        working-directory: agent
+        run: go mod download
+
+      # build-forced.sh が要る道具（agent-ebpf.yml の「Install eBPF toolchain」と同じ）。
+      # セルフホストの image には入っている（deploy/ci-runner/Dockerfile）。
+      - name: eBPF の道具
+        timeout-minutes: 10
+        run: |
+          if [ "${RUNNER_ENVIRONMENT:-github-hosted}" = "self-hosted" ]; then
+            command -v clang >/dev/null || { echo "::error::image に clang がありません。deploy/ci-runner/Dockerfile を建て直してください"; exit 1; }
+            command -v bpftool >/dev/null || { echo "::error::image に bpftool がありません。同上"; exit 1; }
+          else
+            sudo apt-get update
+            sudo apt-get install -y clang llvm libbpf-dev libelf-dev zlib1g-dev pkg-config libssl-dev gcc make git
+            git clone --depth 1 --recurse-submodules https://github.com/libbpf/bpftool.git /tmp/bpftool
+            make -C /tmp/bpftool/src
+            echo "BPFTOOL=/tmp/bpftool/src/bpftool" >> "$GITHUB_ENV"
+          fi
+
+      # **配る物と同じ手順で焼く。** prepare-remote.sh が配る一式を組むときに
+      # 流すのと同じスクリプト。ここが落ちる変更は、次の版を組めない。
+      - name: 強制版を焼く（scripts/release/build-forced.sh）
+        timeout-minutes: 15
+        run: bash scripts/release/build-forced.sh . "$RUNNER_TEMP/forced"
+
+      - name: 配布バイナリの鮮度とライセンス
+        run: python3 scripts/check_shipped_binaries.py --downloads "$RUNNER_TEMP/forced" --ref origin/main

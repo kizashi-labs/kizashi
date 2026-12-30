@@ -1,6 +1,9 @@
 package api
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -150,21 +153,78 @@ func TestAPIDocsEndpointsAreRegistered(t *testing.T) {
 //
 // 実際に導入時点で 31 件が判定可能で、うち 20 件が実装と食い違っていた。
 
-// handlerFieldTypes は router.go の `type Handlers struct` から
-// フィールド名 → ハンドラ型名 の対応を取る。
-func handlerFieldTypes(routerSrc string) map[string]string {
-	block := regexp.MustCompile(`(?s)type Handlers struct \{(.*?)\n\}`).FindStringSubmatch(routerSrc)
-	if block == nil {
-		return nil
-	}
-	fieldRe := regexp.MustCompile(`^\s*(\w+)\s+\*?(?:handlers|billing)\.(\w+)`)
+// handlerFieldTypes は フィールド名 → ハンドラ型名 の対応を取る。
+//
+// **`type Handlers struct` だけを読んではいけません。** `Handlers` は
+// `noncoreHandlers`（handlers_noncore.go）を**埋め込んで**おり、ハンドラの
+// 大半はそちらに宣言されています。router.go の一枚しか見ない実装では、
+// 切り出された時点で**対応が取れなくなったフィールドが静かに落ちます**。
+//
+// 落ち方が見えにくいことに注意してください。解決できないと型名が空文字に
+// なり、`bodies[""+"."+メソッド名]` を引いて外れ、そのエントリは
+// 「静的に判定不能」として黙って数から抜けます。**赤くならず、判定件数だけが
+// 減ります。** 実際にそうなっていました —— 60 件中 9 件しか判定できず、
+// 残り 51 件のほとんどはこの埋め込みが理由でした（下限 25 に引っかかって
+// 初めて発覚。その下限が無ければ、この検査は「20 件の不一致」を見落としたまま
+// 緑になっていたはずです）。
+//
+// ここは「どの構造体にあるか」を問いません。**パッケージ内のどこかで
+// `*handlers.X` / `*billing.X` として宣言されていること**だけを見ます。
+// 置き場所は今後も動きます。
+func handlerFieldTypes(t *testing.T, apiDir string) map[string]string {
+	t.Helper()
 	out := map[string]string{}
-	for _, line := range strings.Split(block[1], "\n") {
-		if m := fieldRe.FindStringSubmatch(line); m != nil {
-			out[m[1]] = m[2]
+	entries, err := os.ReadDir(apiDir)
+	if err != nil {
+		return out
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
 		}
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, name, mustReadFile(filepath.Join(apiDir, name)), 0)
+		if err != nil {
+			// continue で飛ばすと、その file は走査から消え、中に何が
+			// 書いてあっても 0 件になる（scan_honesty が留めている形）。
+			t.Fatalf("%s を parse できません: %v", name, err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			st, ok := n.(*ast.StructType)
+			if !ok || st.Fields == nil {
+				return true
+			}
+			for _, fld := range st.Fields.List {
+				star, ok := fld.Type.(*ast.StarExpr)
+				if !ok {
+					continue
+				}
+				sel, ok := star.X.(*ast.SelectorExpr)
+				if !ok {
+					continue
+				}
+				pkg, ok := sel.X.(*ast.Ident)
+				if !ok || (pkg.Name != "handlers" && pkg.Name != "billing") {
+					continue
+				}
+				for _, nm := range fld.Names {
+					out[nm.Name] = sel.Sel.Name
+				}
+			}
+			return true
+		})
 	}
 	return out
+}
+
+// mustReadFile は読めなければ空を返す（呼び出し側で parse に失敗して飛ばされる）。
+func mustReadFile(path string) []byte {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	return b
 }
 
 // collectRouteHandlers は (メソッド, 絶対パス) → ハンドラ式 を返す。
@@ -215,10 +275,41 @@ func collectRouteHandlers(src string) map[string]string {
 }
 
 // matchBrace は s[open] の '{' に対応する '}' の位置を返す（見つからなければ -1）。
+// matchBrace は open に位置する '{' に対応する '}' の位置を返す。
+//
+// **文字列とコメントを飛ばさずに数えてはいけません。** 以前はここが素朴な
+// depth カウンタで、`"{"` のような文字列リテラルや、コメントに書かれた
+// `if x != nil {` のような**相方のいない波括弧 1 個**で壊れました。
+// 壊れると -1 が返り、呼び出し側は「判定できないもの」として静かに
+// **数えるのをやめます** —— 赤くならず、判定件数だけが減ります。
+//
+// Go と TypeScript の両方に使うので、パーサではなく字句だけを見る走査に
+// しています。文字列 (" ' `)、行コメント、ブロックコメント、エスケープを
+// 飛ばせば、両言語の波括弧の対応は正しく取れます。
 func matchBrace(s string, open int) int {
 	depth := 0
 	for i := open; i < len(s); i++ {
 		switch s[i] {
+		case '"', '\'', '`':
+			j := skipQuoted(s, i)
+			if j <= i {
+				return -1 // 閉じないリテラル。数えるより諦める
+			}
+			i = j
+		case '/':
+			if i+1 < len(s) && s[i+1] == '/' {
+				for i < len(s) && s[i] != '\n' {
+					i++
+				}
+				continue
+			}
+			if i+1 < len(s) && s[i+1] == '*' {
+				j := strings.Index(s[i+2:], "*/")
+				if j < 0 {
+					return -1
+				}
+				i += 2 + j + 1
+			}
 		case '{':
 			depth++
 		case '}':
@@ -231,11 +322,31 @@ func matchBrace(s string, open int) int {
 	return -1
 }
 
+// skipQuoted は s[i] のクォートで始まるリテラルの終端位置を返す。
+// 閉じていなければ i を返す。生文字列 (`) にエスケープは無い。
+func skipQuoted(s string, i int) int {
+	quote := s[i]
+	for j := i + 1; j < len(s); j++ {
+		switch s[j] {
+		case '\\':
+			if quote != '`' {
+				j++ // エスケープされた 1 文字を飛ばす
+			}
+		case quote:
+			return j
+		case '\n':
+			if quote != '`' {
+				return i // 生文字列以外は改行をまたがない
+			}
+		}
+	}
+	return i
+}
+
 // handlerBodies は handlers / billing パッケージから
 // (型名, メソッド名) → 関数本体 を集める。
 func handlerBodies(t *testing.T, root string) map[string]string {
 	t.Helper()
-	funcRe := regexp.MustCompile(`func \(\w+ \*(\w+)\) (\w+)\(c \*gin\.Context\) \{`)
 	out := map[string]string{}
 	for _, dir := range []string{
 		filepath.Join(root, "server", "internal", "api", "handlers"),
@@ -250,17 +361,59 @@ func handlerBodies(t *testing.T, root string) map[string]string {
 				continue
 			}
 			src := mustRead(t, filepath.Join(dir, e.Name()))
-			for _, loc := range funcRe.FindAllStringSubmatchIndex(src, -1) {
-				typ := src[loc[2]:loc[3]]
-				meth := src[loc[4]:loc[5]]
-				open := loc[1] - 1
-				if end := matchBrace(src, open); end > 0 {
-					out[typ+"."+meth] = src[open : end+1]
+			// **本体の範囲は go/parser に決めさせます。** 正規表現 + 波括弧数えだと、
+			// ハンドラの中に相方のいない波括弧が 1 つあるだけで本体を取り損ね、
+			// **そのハンドラが判定対象から静かに落ちます**（赤にならず件数だけ減る）。
+			fset := token.NewFileSet()
+			f, err := parser.ParseFile(fset, e.Name(), src, 0)
+			if err != nil {
+				// 同上: parse 失敗の握り潰しはその file を走査から消す。
+				t.Fatalf("%s を parse できません: %v", e.Name(), err)
+			}
+			for _, decl := range f.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Body == nil || fn.Recv == nil || len(fn.Recv.List) != 1 {
+					continue
 				}
+				star, ok := fn.Recv.List[0].Type.(*ast.StarExpr)
+				if !ok {
+					continue
+				}
+				ident, ok := star.X.(*ast.Ident)
+				if !ok {
+					continue
+				}
+				if !isGinHandlerSignature(fn) {
+					continue
+				}
+				open := fset.Position(fn.Body.Lbrace).Offset
+				end := fset.Position(fn.Body.Rbrace).Offset
+				if open < 0 || end <= open || end >= len(src) {
+					continue
+				}
+				out[ident.Name+"."+fn.Name.Name] = src[open : end+1]
 			}
 		}
 	}
 	return out
+}
+
+// isGinHandlerSignature reports whether fn takes exactly one `*gin.Context`.
+func isGinHandlerSignature(fn *ast.FuncDecl) bool {
+	params := fn.Type.Params
+	if params == nil || len(params.List) != 1 {
+		return false
+	}
+	star, ok := params.List[0].Type.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := star.X.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Context" {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	return ok && pkg.Name == "gin"
 }
 
 // goTopKeys は gin.H{...} リテラルのトップレベルのキーを返す。
@@ -374,9 +527,13 @@ func TestAPIDocsResponseShapes(t *testing.T) {
 	docsPath := filepath.Join(root, "frontend", "app", "admin", "api-docs", "page.tsx")
 	docsSrc := mustRead(t, docsPath)
 
-	fieldTypes := handlerFieldTypes(routerSrc)
-	if len(fieldTypes) < 20 {
-		t.Fatalf("Handlers struct の解析に失敗した可能性があります (フィールド数=%d)", len(fieldTypes))
+	fieldTypes := handlerFieldTypes(t, filepath.Join(root, "server", "internal", "api"))
+	// **下限 20 では緩すぎました。** `Handlers` 単体でも 20 は超えるので、
+	// 埋め込み先（noncoreHandlers）が丸ごと落ちていても、この検査は通り続けます。
+	// 実際そうなっていて、判定できる件数だけが静かに 9 件まで減っていました。
+	if len(fieldTypes) < 100 {
+		t.Fatalf("ハンドラのフィールド対応の解析に失敗した可能性があります (フィールド数=%d)。"+
+			"埋め込み先の構造体まで拾えているか確認してください", len(fieldTypes))
 	}
 	routeHandlers := collectRouteHandlers(routerSrc)
 	bodies := handlerBodies(t, root)
@@ -394,32 +551,39 @@ func TestAPIDocsResponseShapes(t *testing.T) {
 
 	var problems []string
 	checked := 0
+	drop := map[string]int{}
 	for i, e := range entries {
 		method, path := docsSrc[e[2]:e[3]], docsSrc[e[4]:e[5]]
 
 		expr, ok := routeHandlers[method+" "+normalizePath(path)]
 		if !ok {
+			drop["1_ルート不在"]++
 			continue // ルート不在は TestAPIDocsEndpointsAreRegistered が検出する
 		}
 		fm := fieldMethodRe.FindStringSubmatch(expr)
 		if fm == nil {
+			drop["2_無名関数"]++
 			continue // 無名関数など
 		}
 		body, ok := bodies[fieldTypes[fm[1]]+"."+fm[2]]
 		if !ok {
+			drop["3_本体なし:"+fieldTypes[fm[1]]+"."+fm[2]]++
 			continue
 		}
 		// 成功レスポンスが 1 つ、かつ gin.H リテラルのときだけ判定する
 		if len(okJSONRe.FindAllString(body, -1)) != 1 {
+			drop["4_成功レスポンスが1つでない"]++
 			continue
 		}
 		loc := okGinRe.FindStringIndex(body)
 		if loc == nil {
+			drop["5_ginHリテラルでない"]++
 			continue // 構造体・変数を返している
 		}
 		litStart := strings.LastIndexByte(body[:loc[1]], '{')
 		litEnd := matchBrace(body, litStart)
 		if litEnd < 0 {
+			drop["6_リテラル範囲取得失敗"]++
 			continue
 		}
 		implKeys := toSet(goTopKeys(body[litStart : litEnd+1]))
@@ -433,11 +597,13 @@ func TestAPIDocsResponseShapes(t *testing.T) {
 		seg := docsSrc[e[1]:segEnd]
 		rm := respRe.FindStringIndex(seg)
 		if rm == nil {
+			drop["7_docs側にJSON例なし"]++
 			continue // レスポンス例が JSON ではない（ファイル返却の説明など）
 		}
 		objStart := strings.LastIndexByte(seg[:rm[1]], '{')
 		objEnd := matchBrace(seg, objStart)
 		if objEnd < 0 {
+			drop["8_docs側リテラル範囲取得失敗"]++
 			continue
 		}
 		docKeys := toSet(tsTopKeys(seg[objStart : objEnd+1]))
@@ -461,6 +627,27 @@ func TestAPIDocsResponseShapes(t *testing.T) {
 	// 下限も設けておく。
 	t.Logf("レスポンス形状: %d 件を判定 / %d 件は静的に判定不能（構造体返却・成功レスポンス複数・ファイル返却など）",
 		checked, len(entries)-checked)
+
+	// **「判定不能」の中身を必ず出します。** 件数だけだと、正当な理由
+	// （構造体を返している）と、抽出の壊れ（型名が解決できていない）が
+	// 同じ 1 件として見えます。実際それで見落としました —— 判定が 9 件まで
+	// 落ちていたとき、その 51 件の内訳が出ていれば「本体なし」が並んでいる
+	// ことに一目で気づけたはずです。**理由別に並べば、次は数えるまでもなく
+	// 分かります。**
+	{
+		keys := make([]string, 0, len(drop))
+		for k := range drop {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			t.Logf("  判定不能の内訳: %s = %d", k, drop[k])
+		}
+	}
+
+	// **下限は「抽出が壊れていないか」を見るためのものです。** 25 に届かない
+	// なら、実装が変わったのではなく走査が届いていないと考えてください
+	// （埋め込み構造体を拾えていなかったときは 9 件でした）。
 	if checked < 25 {
 		t.Fatalf("形状を判定できた件数が想定より少なすぎます (=%d)。抽出ロジックが壊れていないか確認してください", checked)
 	}

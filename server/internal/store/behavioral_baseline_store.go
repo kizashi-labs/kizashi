@@ -39,6 +39,23 @@ type BaselineConfig struct {
 	DeviationSensitivity string  `json:"deviation_sensitivity"`
 }
 
+// baselineStatusExpr は保存済みの baseline_status に「更新停止」を上乗せする式。
+//
+// ベースラインを作り直す BaselineRebuilder は、直近7日以内に見えた端末しか
+// 対象にしません。対象から外れた端末の行はそのまま残るので、最後に作られた
+// ときの状態が固定されます。検証EC2 では 2026-07-18 に凍った端末が 9月の
+// 画面で「異常検知」の赤バッジを出し続けていました —— 2 か月近く前の逸脱です。
+//
+// 行を消したり書き換えたりはしません。過去のベースラインは残したまま、
+// 「これはもう更新されていない」ことを読み出し側で伝えます。
+// 判定条件は BaselineRebuilder の対象条件と同じものを使います。
+const baselineStatusExpr = `
+	CASE WHEN COALESCE(a.last_seen, 'epoch'::timestamptz) < NOW() - INTERVAL '7 days'
+	          AND COALESCE(a.status, '') <> 'online'
+	     THEN 'stale'
+	     ELSE b.baseline_status
+	END`
+
 // BehavioralBaselineStore は agent_behavioral_baselines テーブルを操作する。
 type BehavioralBaselineStore struct {
 	pool *pgxpool.Pool
@@ -141,7 +158,7 @@ func (s *BehavioralBaselineStore) GetByAgentID(ctx context.Context, agentID stri
 
 	row := s.pool.QueryRow(ctx, `
 		SELECT b.agent_id, a.hostname, COALESCE(a.os_type,'windows'),
-		       b.baseline_status, b.learning_started, b.data_points_collected,
+		       `+baselineStatusExpr+`, b.learning_started, b.data_points_collected,
 		       b.last_updated, b.anomaly_count, b.confidence_score,
 		       b.active_hours, b.typical_processes, b.typical_destinations,
 		       b.typical_directories, b.recent_deviations, b.exclusion_rules
@@ -159,22 +176,25 @@ func (s *BehavioralBaselineStore) ListAll(ctx context.Context) ([]*EndpointBasel
 	defer cancel()
 
 	rows, err := s.pool.Query(ctx, `
-		SELECT b.agent_id, a.hostname, COALESCE(a.os_type,'windows'),
-		       b.baseline_status, b.learning_started, b.data_points_collected,
-		       b.last_updated, b.anomaly_count, b.confidence_score,
-		       b.active_hours, b.typical_processes, b.typical_destinations,
-		       b.typical_directories, b.recent_deviations, b.exclusion_rules
-		FROM agent_behavioral_baselines b
-		JOIN agents a ON a.id = b.agent_id
+		SELECT * FROM (
+		    SELECT b.agent_id, a.hostname, COALESCE(a.os_type,'windows') AS os_type,
+		           `+baselineStatusExpr+` AS baseline_status,
+		           b.learning_started, b.data_points_collected,
+		           b.last_updated, b.anomaly_count, b.confidence_score,
+		           b.active_hours, b.typical_processes, b.typical_destinations,
+		           b.typical_directories, b.recent_deviations, b.exclusion_rules
+		    FROM agent_behavioral_baselines b
+		    JOIN agents a ON a.id = b.agent_id
+		) x
 		ORDER BY
-		    CASE b.baseline_status
+		    CASE x.baseline_status
 		        WHEN 'anomalous'         THEN 1
 		        WHEN 'established'       THEN 2
 		        WHEN 'learning'          THEN 3
 		        WHEN 'insufficient_data' THEN 4
 		        ELSE 5
 		    END,
-		    b.last_updated DESC
+		    x.last_updated DESC
 	`)
 	if err != nil {
 		return nil, err
@@ -291,9 +311,14 @@ func (s *BehavioralBaselineStore) SaveConfig(ctx context.Context, cfg *BaselineC
 
 	for k, v := range kv {
 		_, err := s.pool.Exec(ctx, `
-			INSERT INTO settings (key, value)
-			VALUES ($1, $2)
-			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+			INSERT INTO settings (key, value, updated_at)
+			VALUES ($1, $2, NOW())
+			ON CONFLICT (key) DO UPDATE SET
+				value      = EXCLUDED.value,
+				-- 値が変わったときだけ進める。detection は学習期間が変わった後に
+				-- 作られたベースラインだけを起動時の種にする（behavioral/seed.go）。
+				updated_at = CASE WHEN settings.value IS DISTINCT FROM EXCLUDED.value
+				                  THEN NOW() ELSE settings.updated_at END
 		`, k, v)
 		if err != nil {
 			return err

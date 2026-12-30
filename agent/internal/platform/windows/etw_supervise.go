@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	etw "github.com/0xrawsec/golang-etw/etw"
+	etw "github.com/edr-platform/agent/internal/platform/windows/etw"
 )
 
 // etwSupervisors tracks every running ETW supervisor so shutdown can wait for

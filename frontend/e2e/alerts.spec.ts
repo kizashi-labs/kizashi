@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import { visibleWithin } from './helpers'
 
 // ─── Alert management ─────────────────────────────────────────────────────────
 // Authentication is provided by the shared storageState (see global-setup.ts).
@@ -35,7 +36,7 @@ test.describe('Alert management', () => {
 
     // Locate the severity select (its first option reads "重大度: すべて")
     const severitySelect = page.locator('select').filter({ hasText: /重大度|severity/i }).first()
-    const hasSeveritySelect = await severitySelect.isVisible({ timeout: 5000 }).catch(() => false)
+    const hasSeveritySelect = await visibleWithin(severitySelect, 5000)
 
     if (hasSeveritySelect) {
       // Select クリティカル (value="9:10")
@@ -54,7 +55,7 @@ test.describe('Alert management', () => {
       const critBtn = page
         .getByRole('button', { name: /クリティカル|critical/i })
         .first()
-      const hasCritBtn = await critBtn.isVisible().catch(() => false)
+      const hasCritBtn = await visibleWithin(critBtn, 3000)
       if (hasCritBtn) {
         await critBtn.click()
         await page.waitForLoadState('domcontentloaded', { timeout: 10000 })
@@ -79,7 +80,7 @@ test.describe('Alert management', () => {
 
     // Try to click the first link to a detail page
     const detailLink = page.locator('a[href*="/alerts/"]').first()
-    const hasDetailLink = await detailLink.isVisible({ timeout: 5000 }).catch(() => false)
+    const hasDetailLink = await visibleWithin(detailLink, 5000)
 
     if (hasDetailLink) {
       const href = await detailLink.getAttribute('href')
@@ -113,7 +114,7 @@ test.describe('Alert management', () => {
     await page.waitForLoadState('domcontentloaded', { timeout: 15000 })
 
     const detailLink = page.locator('a[href*="/alerts/"]').first()
-    const hasDetailLink = await detailLink.isVisible({ timeout: 5000 }).catch(() => false)
+    const hasDetailLink = await visibleWithin(detailLink, 5000)
 
     if (hasDetailLink) {
       const href = await detailLink.getAttribute('href')
@@ -126,7 +127,7 @@ test.describe('Alert management', () => {
 
     // The detail page exposes status option buttons (Japanese labels)
     const investigatingBtn = page.getByRole('button', { name: /調査中/ }).first()
-    const hasStatusButton = await investigatingBtn.isVisible({ timeout: 8000 }).catch(() => false)
+    const hasStatusButton = await visibleWithin(investigatingBtn, 8000)
 
     if (hasStatusButton) {
       const isEnabled = await investigatingBtn.isEnabled().catch(() => false)

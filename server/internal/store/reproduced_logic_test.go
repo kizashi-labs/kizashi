@@ -193,7 +193,7 @@ func TestNoNewLogicIsReproducedInTests(t *testing.T) {
 			t.Errorf("%s を解析できません: %v", path, parseErr)
 			return nil
 		}
-		rel := filepath.ToSlash(strings.TrimPrefix(path, reproductionRoot+string(filepath.Separator)))
+		rel := strings.TrimPrefix(filepath.ToSlash(path), filepath.ToSlash(reproductionRoot)+"/")
 		for _, cg := range f.Comments {
 			for _, c := range cg.List {
 				if !hasMarker(c.Text) {

@@ -245,8 +245,8 @@ func (s *CSPMStore) Credentials(ctx context.Context, accountUUID string) (*CSPMA
 // ClaimNextScan は定期スキャンの対象を 1 件だけ占有して返す。
 // 対象が無ければ (nil, nil)。
 //
-// なぜ占有が要るか: api は複数レプリカで動く (helm の replicaCount は 2、
-// docker-compose.scale.yml も server-api と server-api-2 の 2 台)。
+// なぜ占有が要るか: api は複数レプリカで動く (k8s は 2 台、
+// helm も replicaCount と HPA で増やせる)。
 // 素朴にタイマーで回すと全レプリカが同じアカウントを同時にスキャンする。
 // AWS API の呼び出しが台数倍になってスロットリングを招くうえ、Persist が
 // 並行すると片方の「消えた資源の掃除」がもう片方の書き込み途中の状態を
@@ -321,4 +321,92 @@ func (s *CSPMStore) SetCredentials(ctx context.Context, accountUUID, roleARN, ex
 		   SET credentials_arn = $2, external_id = $3, regions = $4
 		 WHERE id = $1::uuid`, accountUUID, roleARN, externalID, regions)
 	return err
+}
+
+// CSPMScanCandidate は手動スキャン（POST /api/v1/cloud/scan）の対象候補。
+type CSPMScanCandidate struct {
+	AccountUUID    string
+	AccountID      string
+	HasCredentials bool // ロール ARN と外部 ID の両方がある
+}
+
+// ScanCandidates は、指定プロバイダの有効なアカウントを返す。
+//
+// tenantID が空なら全テナント（プラットフォーム運用者の操作。定期実行と同じ
+// 範囲）、空でなければ tenant_id がそのテナントの行だけ。cspm_accounts には
+// RLS が無いので、ここで絞らないと別テナントのアカウントを起動でき、
+// その account_id も応答に載る。
+//
+// 引受情報の無いアカウントも返す。「スキャンできるアカウントが 0 件」と
+// 「アカウントはあるが引受ロールが未登録」は運用者の打ち手が違うので、
+// 呼び出し側が理由を分けて答えられるようにする。
+func (s *CSPMStore) ScanCandidates(ctx context.Context, provider, tenantID string) ([]CSPMScanCandidate, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id::text, account_id,
+		       COALESCE(credentials_arn, '') <> '' AND COALESCE(external_id, '') <> ''
+		  FROM cspm_accounts
+		 WHERE cloud_provider = $1 AND COALESCE(enabled, true)
+		   AND ($2::text = '' OR tenant_id::text = $2::text)
+		 ORDER BY account_id`, provider, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []CSPMScanCandidate{}
+	for rows.Next() {
+		var c CSPMScanCandidate
+		if err := rows.Scan(&c.AccountUUID, &c.AccountID, &c.HasCredentials); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// ClaimScan は 1 アカウントを手動スキャンのために占有する。
+// 占有できなければ (nil, nil) —— 既に誰か（定期実行・別レプリカ・
+// 先に押された手動実行）が検査中である。
+//
+// ClaimNextScan と同じ条件・同じ 1 文の UPDATE で取る。ここを
+// SetScanStatus(…, "scanning") で済ませると、定期実行が掴んでいる最中の
+// アカウントを画面から二重に起動でき、Persist が競合して所見が点滅する
+// （ClaimNextScan の注記を参照）。前回完了からの間隔は見ない ——
+// 押した人は今の状態を見たいので。
+//
+// staleAfter は ClaimNextScan と同じ意味で、awsscan.ClaimStaleAfter を渡す。
+// tenantID は ScanCandidates と同じ意味（空なら全テナント）。候補を引いた後で
+// 行の持ち主が変わっても、別テナントの行は掴まない。
+func (s *CSPMStore) ClaimScan(ctx context.Context, accountUUID, tenantID string, staleAfter time.Duration) (*CSPMAccountCredentials, error) {
+	var out CSPMAccountCredentials
+	var roleARN, externalID *string
+	err := s.pool.QueryRow(ctx, `
+		UPDATE cspm_accounts
+		   SET scan_status = 'scanning', scan_error = NULL, last_scan_started_at = NOW()
+		 WHERE id = $1::uuid
+		   AND ($3::text = '' OR tenant_id::text = $3::text)
+		   AND cloud_provider = 'aws'
+		   AND COALESCE(enabled, true)
+		   AND COALESCE(credentials_arn, '') <> ''
+		   AND COALESCE(external_id, '') <> ''
+		   AND (COALESCE(scan_status, 'idle') <> 'scanning'
+		        OR last_scan_started_at IS NULL
+		        OR last_scan_started_at < NOW() - $2::interval)
+		RETURNING id::text, cloud_provider, account_id, credentials_arn, external_id,
+		          COALESCE(regions, '{}'), COALESCE(enabled, true)`,
+		accountUUID, staleAfter, tenantID).
+		Scan(&out.AccountUUID, &out.Provider, &out.AccountID, &roleARN, &externalID,
+			&out.Regions, &out.Enabled)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if roleARN != nil {
+		out.RoleARN = *roleARN
+	}
+	if externalID != nil {
+		out.ExternalID = *externalID
+	}
+	return &out, nil
 }

@@ -204,10 +204,19 @@ func TenantOrAbort(c *gin.Context) (string, bool) {
 // どこにも無いものを再試行しても、いつまでも同じ空が返るだけです。
 // 501 は「まだ実装されていません」を意味する唯一のステータスで、
 // missing にはそれを満たすために何が要るかを書きます。
+// ★**印は 2 つの綴りで広まっています。** この関数は `not_implemented`、
+// 各ドメインの `*Unimplemented` ヘルパ（DRP・ITDR・alert-routing など
+// 10 か所）は `unimplemented` を出していて、**検査も別々の綴りを
+// 読んでいます**（`not_implemented_test.go` は前者、`get_coverage_test.go`
+// の `hitGETUnimplemented` と `mutation_coverage8_test.go` は後者）。
+// どちらか片方だけを出すと、**同じ 501 なのに通る検査と落ちる検査が
+// できます**（実測 2026-10-16、BAS をこの関数に寄せたら落ちた）。
+// 意味は 1 つなので両方出します。読む側はどちらでも同じ答えになります。
 func NotImplemented(c *gin.Context, feature, missing string) {
 	c.JSON(http.StatusNotImplemented, gin.H{
 		"error":           feature + "はまだ実装されていません",
 		"not_implemented": true,
+		"unimplemented":   true,
 		"feature":         feature,
 		"missing":         missing,
 	})
@@ -285,6 +294,24 @@ func tableIsThere(ctx context.Context, pool *pgxpool.Pool, name string) bool {
 // 使えないと「片方だけ直った」状態が続きます。
 func probeAnswer(exists bool, err error) bool {
 	return store.ProbeAnswer(exists, err)
+}
+
+// ReadTableMissing は、**表が無いことを「0 件」と答えない**ための応答です
+// （読み取り側。書き込み側は下の FeatureNotInstalled）。
+//
+// 表の有無を確かめてから読むハンドラのうち 85 か所が、表が無いと 200 で空の
+// 一覧（集計なら 0 の並び）を返していました（台帳 P3-2、2026-12-07 に数えた）。
+// 確かめる表は全部 migration が作るので、**この分岐が動くのは migration を
+// 流していない配備だけ**です（`cmd/api` の `RUN_MIGRATIONS` の既定は false）。
+// そこで空を返すと、画面は「何も起きていない」と表示し、失敗には見えません。
+// 503 で「この配備では用意ができていない」と返します。
+func ReadTableMissing(c *gin.Context, table string) {
+	c.JSON(http.StatusServiceUnavailable, gin.H{
+		"error": "この機能のデータの表（" + table + "）がこの配備にありません。" +
+			"マイグレーションが適用されていない可能性があります。0 件という意味ではありません。",
+		"code":  "table_missing",
+		"table": table,
+	})
 }
 
 // FeatureNotInstalled は、**やっていない作業を「やった」と答えない**ための

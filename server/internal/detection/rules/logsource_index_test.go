@@ -167,3 +167,73 @@ func TestLogsourceIndex_ActuallyNarrows(t *testing.T) {
 		t.Errorf("image_load の候補は image_load ルール20件のはず: %d", nImage)
 	}
 }
+
+// ★ **ログの数字が実態と一致していること。**
+//
+// `常時評価=2333 / category別=0` を見て「1 イベントあたり 2,333 ルールを線形
+// 評価している」と読み、CPU 100% の原因だと結論しかけた事例が 2026-09-10 に
+// **2 セッション分**あります。実際に評価されるのは 36 件で、残りは所有権ゲートで
+// compile されておらず `evaluateSigma` が即 return します。
+//
+// **候補に並ぶ数と、評価される数は別です。** ログがその区別を出さないと、
+// 読んだ人は必ず前者を後者と読みます。ここで固定するのは「内訳が実態と合って
+// いること」です。
+func TestLogsourceIndex_CountsSeparateEvaluableFromOwnershipSkipped(t *testing.T) {
+	rules := []*DetectionRule{
+		idxRule("proc-1", "process_creation", "Image", `C:\Windows\System32\cmd.exe`),
+		idxRule("img-1", "image_load", "ImageLoaded", `C:\Temp\evil.dll`),
+	}
+
+	// 所有する側: Sigma を compile するので、評価可能 = 2・除外 = 0。
+	owner := NewRuleEngine()
+	owner.LoadRules(rules)
+	if got := len(owner.sigma); got != 2 {
+		t.Fatalf("所有する側は 2 件 compile すること: got %d", got)
+	}
+
+	// 所有しない側: compile を飛ばすので `sigma` は空。**それでも `rules` には
+	// 残る**ので、候補の数だけ見ると「2 件評価している」ように見えます。
+	borrower := NewRuleEngine()
+	borrower.SetDBSigmaEvaluation(false)
+	borrower.LoadRules(rules)
+
+	if got := len(borrower.sigma); got != 0 {
+		t.Fatalf("所有しない側は compile しないこと: got %d", got)
+	}
+	if got := len(borrower.rules); got != 2 {
+		t.Fatalf("compile しなくても rules には残ること（候補に並ぶ理由）: got %d", got)
+	}
+	if got := len(borrower.index.all); got != 2 {
+		t.Fatalf("インデックスの母数は rules と同じ: got %d", got)
+	}
+
+	// ★**そして実際には 1 件も一致しません。** 候補 2 件・評価 0 件です。
+	evt := map[string]interface{}{
+		"type":  "process",
+		"Image": `C:\Windows\System32\cmd.exe`,
+	}
+	if ids := matchedIDs(t, borrower, evt); len(ids) != 0 {
+		t.Fatalf("所有しない側は Sigma を評価しないこと: matched=%v", ids)
+	}
+	// 対照: 所有する側は同じイベントで一致します（イベントが悪いのではない）。
+	if ids := matchedIDs(t, owner, evt); len(ids) == 0 {
+		t.Fatal("前提が崩れています: 所有する側では一致するはず")
+	}
+}
+
+// behavioral ルールは所有権ゲートの対象外なので、所有しない側でも評価されます。
+// **「評価可能 = 0」ではない**ことを固定します（除外されるのは Sigma だけ）。
+func TestLogsourceIndex_BehaviouralSurvivesOwnershipGate(t *testing.T) {
+	e := NewRuleEngine()
+	e.SetDBSigmaEvaluation(false)
+	e.LoadRules([]*DetectionRule{
+		idxRule("sig-1", "process_creation", "Image", `C:\Windows\System32\cmd.exe`),
+		{ID: "beh-1", Name: "beh-1", Type: "behavioral", Enabled: true, Severity: 50},
+	})
+	if len(e.sigma) != 0 {
+		t.Fatalf("Sigma は compile されないこと: got %d", len(e.sigma))
+	}
+	if _, ok := e.rules["beh-1"]; !ok {
+		t.Fatal("behavioral は所有権ゲートの対象外で、rules に残ること")
+	}
+}

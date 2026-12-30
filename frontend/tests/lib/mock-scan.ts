@@ -198,17 +198,6 @@ export const GUARDED_ELSEWHERE: Record<string, Excuse> = {
     why: '画面に載せている STIX の記述例です',
     guard: null,
   },
-  'app/admin/data-viz/page.tsx': {
-    why:
-      'ウィジェットの中身を描く関数です。WidgetRenderer が USE_MOCK でない' +
-      'ときに「データ源が接続されていません」を出して打ち切るので、' +
-      'ここまで来るのはデモのときだけです',
-    // 条件と、そのときに出る文言の両方。条件だけだと文言を消せてしまい、
-    // 文言だけだと条件を `if (false)` にできてしまいます。
-    guard:
-      'function WidgetRenderer({ widget }: { widget: Widget }) {\n  if (!USE_MOCK) {',
-    guardText: 'のデータ源が接続されていません',
-  },
 }
 
 /**

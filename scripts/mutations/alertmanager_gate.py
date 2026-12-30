@@ -5,7 +5,7 @@
   scripts/check-alertmanager.sh
   scripts/check_alertmanager_test.py
 
-`deploy/alertmanager.yml` は Go から読まれないので、`go test ./...` は
+`deploy/alertmanager/alertmanager.yml` は Go から読まれないので、`go test ./...` は
 1行も触りません。**フィールド名が v0.27 のスキーマに合っているかは、
 起動して初めて分かります。** そこを見るのが check-alertmanager.sh で、
 `server/scripts/run_tests.sh` から走るようになりました。
@@ -54,9 +54,14 @@ CASES = [
     (S, '    say "!! Alertmanager を取得できません（ネットワーク）。確かめられませんでした"\n    exit 2',
         '    say "!! Alertmanager を取得できません（ネットワーク）。確かめられませんでした"\n    exit 0',
      '取ってこられなかったのを「確かめた」として返す'),
-    (S, '  if ! curl -fsSL --max-time 120 -o "$WORK/am.tgz"',
-        '  if ! curl -sSL --max-time 120 -o "$WORK/am.tgz"',
+    (S, '  if ! curl -fsSL --max-time 600 --retry 5',
+        '  if ! curl -sSL --max-time 600 --retry 5',
      'curl の -f を外す（404 の本文をファイルに書いて成功で戻ります）'),
+    (S, '  if ! gzip -t "$WORK/am.tgz"; then', '  if false; then',
+     '途中で切れた取得を確かめない（理由が「展開できません」にすり替わります）'),
+    (S, '--max-time 600 --retry 5 --retry-delay 2 --retry-all-errors',
+        '--max-time 120',
+     '取得の再試行と時間の上限を元に戻す（30.8MB を 190KB/s では間に合いません）'),
 
     # ── 速くするための差し替えが、出荷値から離れる ─────────────────────────
     (S, "if 'group_wait: 30s' not in s:", "if False:",
@@ -73,9 +78,9 @@ CASES = [
         "if False:",
      'inhibit_rules が効いていなくても問題にしない'),
     (S, '''if problems:
-    print("見つかった問題:")''',
+    print("見つかった問題（%s）:" % name)''',
         '''if False:
-    print("見つかった問題:")''',
+    print("見つかった問題（%s）:" % name)''',
      '見つかった問題を報告しない'),
     (S, '    raise SystemExit(1)', '    raise SystemExit(0)',
      '問題を並べたうえで、成功として戻る'),

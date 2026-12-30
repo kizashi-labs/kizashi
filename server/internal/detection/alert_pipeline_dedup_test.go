@@ -64,3 +64,38 @@ func TestCorrelationEngine_ConfigValidation(t *testing.T) {
 		t.Errorf("valid config must be preserved, got threshold=%d window=%s", ok.threshold, ok.window)
 	}
 }
+
+// ★ 改ざん所見は 5 分の重複排除で畳まない。**回数そのものが攻撃の証拠**である。
+//
+// 2026-09-24 の実機検証で、ウォッチドッグを 6 秒間隔で 3 回落としたところ、
+// 3 件とも events_raw に届いていたのにアラートは 1 件だった (#1252)。
+// 「偶発的な 1 回」と「12 秒に 3 回」が画面上で区別できなくなる。
+func TestFoldsRepeats_TamperIsNeverFolded(t *testing.T) {
+	if foldsRepeats(map[string]interface{}{"type": "tamper"}) {
+		t.Fatal("改ざん所見を畳むと、繰り返しの攻撃が 1 件に見える")
+	}
+}
+
+// それ以外は従来どおり畳む。畳まないと、同じ誤検知が 1 秒ごとに鳴る。
+func TestFoldsRepeats_OtherTypesStillFold(t *testing.T) {
+	for _, typ := range []string{"process", "network", "file", "dns", "registry", "auth", "log", ""} {
+		if !foldsRepeats(map[string]interface{}{"type": typ}) {
+			t.Errorf("type=%q は従来どおり畳むはず（外すとノイズが増える）", typ)
+		}
+	}
+}
+
+// type が無い・型が違うイベントは畳む側へ倒す。**外す対象を広げる方向に
+// 誤ると画面が埋まる**ので、判別できないものは従来の挙動に残す。
+func TestFoldsRepeats_UnknownShapeFolds(t *testing.T) {
+	for _, ev := range []map[string]interface{}{
+		{},
+		{"type": 42},
+		{"type": nil},
+		nil,
+	} {
+		if !foldsRepeats(ev) {
+			t.Errorf("判別できないイベント %v は畳むはず", ev)
+		}
+	}
+}

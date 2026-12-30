@@ -1,0 +1,101 @@
+# EDRDetectionPipelineSilent の検査。
+#
+# **鳴る側と鳴らない側の両方**を固定します。片側だけだと、窓を 1 時間に戻しても
+# （あるいは式を `vector(0)` に潰しても）緑のままになります。
+#
+# ## 何を覆う警報か
+#
+# 「エンジンは動いているのに検知が出ない」—— ルールが全部無効になった、
+# 評価器が黙って空を返す、など。**「エンジンがイベントを処理しなくなった」側は
+# `EDRDetectionPipelineStalled`（5 分精度）が覆う**ので、ここでは見ません。
+#
+# ## なぜ窓が 12 時間か
+#
+# 実測 (2026-11-09、検証EC2、直近 7 日。検知の密度 643 件/7日 ≒ 3.8 件/時):
+#
+#	「検知 0」になった標本（15分刻み、/672）
+#	    窓 1h    187 標本 (27.8%)   ← 当時の設定。38.3 時間 firing していた
+#	    窓 6h      4 標本 ( 0.6%)
+#	    窓 12h     0 標本 ( 0.0%)
+#
+# 鳴っていた 38.3 時間すべてで、イベントは毎時 約 39,000 件届いていた。
+# **パイプラインは生きていて、検知率が低いだけだった。**
+rule_files:
+  - ../rules/edr-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ── 検知は少ないがゼロではない（この箱の日常）→ 鳴らない ──────────
+  #
+  # 13 時間ぶんの標本を作り、t=13h の時点で 12 時間窓を見る。
+  # 検知は 12 時間で 2 件だけ。**1 時間窓なら 0 件の時間帯があり鳴るが、
+  # 12 時間窓では 0 ではないので鳴らない。**
+  - interval: 1m
+    name: "検知が少ないだけなら鳴らない（12時間で2件）"
+    input_series:
+      # 最初の 1 時間で 2 件増え、その後 12 時間まったく増えない。
+      - series: 'edr_detections_total{engine="behavioral"}'
+        values: '0+0x60 2+0x720'
+      - series: 'edr_events_ingested_total'
+        values: '0+600x780'
+    alert_rule_test:
+      - eval_time: 13h
+        alertname: EDRDetectionPipelineSilent
+        exp_alerts: []
+
+  # ── 12 時間まったく検知が出ず、イベントは流れている → 鳴る ─────────
+  #
+  # **これが覆いたい形。** エンジンはイベントを消費しているのに、検知が 1 件も
+  # 出ていない（ルールが全部死んだ等）。
+  - interval: 1m
+    name: "イベントは流れているのに12時間検知ゼロなら鳴る"
+    input_series:
+      - series: 'edr_detections_total{engine="behavioral"}'
+        values: '5+0x780'
+      - series: 'edr_events_ingested_total'
+        values: '0+600x780'
+    alert_rule_test:
+      - eval_time: 13h
+        alertname: EDRDetectionPipelineSilent
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: detection
+            exp_annotations:
+              summary: "EDR detection pipeline has produced no detections in 12h"
+              description: "No detections from any engine (sigma/behavioral/heuristic/yara/ioc/chain/ baseline/memory/credential_access/process_block) in the last 12h, while events were still arriving. The engine is consuming events but producing nothing — check that rules are enabled and loaded (rulepacks on boot, `EDR_SIGMA_DB_RULES`, the `rules` table), and the evaluator itself. If the engine stopped consuming altogether, EDRDetectionPipelineStalled fires instead (5min resolution).\n"
+
+  # ── ★端末が 1 台も繋がっていない（イベントも来ない）→ 鳴らない ──────
+  #
+  # 検知が 0 なのは**正しい**。ここで鳴らすと、配備直後や全端末停止中に
+  # 「検知が壊れた」と誤報する。**「静かな環境」と「壊れた環境」を分けるのは
+  # イベントの流量だけ。**
+  - interval: 1m
+    name: "イベントも来ていないなら鳴らない（静かな環境と壊れた環境を分ける）"
+    input_series:
+      - series: 'edr_detections_total{engine="behavioral"}'
+        values: '5+0x780'
+      - series: 'edr_events_ingested_total'
+        values: '100+0x780'
+    alert_rule_test:
+      - eval_time: 13h
+        alertname: EDRDetectionPipelineSilent
+        exp_alerts: []
+
+  # ── 心拍だけが届いている程度の流量では鳴らない ────────────────────
+  #
+  # 閾値を `> 0` にすると、端末 1 台の心拍だけで「活動中の艦隊」と読んで
+  # しまう。12 時間で 1,000 件を超えることを求める。
+  - interval: 1m
+    name: "心拍程度の流量では鳴らない（閾値 1000 件/12h）"
+    input_series:
+      - series: 'edr_detections_total{engine="behavioral"}'
+        values: '5+0x780'
+      # 12 時間で 500 件しか増えない（1,000 件に届かない）。
+      - series: 'edr_events_ingested_total'
+        values: '0+0.7x780'
+    alert_rule_test:
+      - eval_time: 13h
+        alertname: EDRDetectionPipelineSilent
+        exp_alerts: []

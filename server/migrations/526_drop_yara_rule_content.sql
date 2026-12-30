@@ -1,0 +1,27 @@
+-- yara_rules から、誰も書かない本文の列を落とす。
+--
+-- **本文の列が 2 つあった。** 041 と 085 がどちらも
+-- `CREATE TABLE IF NOT EXISTS yara_rules` で定義しており、先に走る 041 が
+-- 勝つ。085 はその後 ALTER で `rule_content` を**NULL 可で**足していた。
+--
+--   content       041 (NOT NULL)。store/yara_rules.go の INSERT/UPDATE は
+--                 すべてこちら。画面もこちらへ送る
+--   rule_content  085。**書く側が 1 つも無い ＝ 常に NULL**
+--
+-- それでも `server/internal/backup/manager.go` は rule_content を読んでいた。
+-- バックアップの YARA ルールは本文が NULL で出ており、**取れているように
+-- 見えて戻せない**状態だった（2026-10-19 実測）。読む側を content に直し、
+-- 紛らわしい列はここで落とす。
+--
+-- 実測 (2026-10-19): migrations を**順に 1 回**流した DB には
+-- `rule_content` が**そもそも存在しない**（041 が先に通るので 085 の
+-- CREATE は no-op、ALTER もこの順では効かない）。この DROP が効くのは、
+-- migration を流し直した環境や、085 の ALTER が通った古い DB だけ。
+--
+-- つまりこれは**掃除**であって、不具合の修正ではない。直したのは
+-- `server/internal/backup/manager.go` が読む列の方。そちらは
+-- `column "rule_content" does not exist` で**バックアップをまるごと
+-- 中止**させていた。
+--
+-- 落として失うものは無い（書く側が 1 つも無く、あっても全行 NULL）。
+ALTER TABLE yara_rules DROP COLUMN IF EXISTS rule_content;

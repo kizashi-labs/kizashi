@@ -2,10 +2,17 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/edr-platform/agent/internal/config"
+	"github.com/edr-platform/agent/internal/enrollment"
 )
 
 // configTemplate is the agent.toml a fresh install starts from. It mirrors what
@@ -24,6 +31,7 @@ url                  = "%s"
 grpc_port            = 9090
 ingestion_grpc_port  = 9091
 connect_timeout_sec  = 30
+%s
 # cert_pins = []  # Optional: SHA-256 SPKI pins for certificate pinning
 
 [collection]
@@ -31,8 +39,21 @@ process_monitoring = true
 network_monitoring = true
 file_monitoring    = true
 
+[fim]
+enabled      = true
+interval_sec = 60
+
 [logging]
 level = "info"
+file = %q
+max_size_mb = 50
+max_backups = 3
+
+# 隔離した検体と、サーバに送れなかったイベントの退避先。
+# **書かないとファイルシステム直下になります**（config.DefaultQuarantineDir が
+# 救いますが、設定を読んだ人に置き場所が見えないので明記します）。
+[quarantine]
+dir = %q
 `
 
 // runWriteConfig implements `edr-agent -write-config -server <url>`, used by the
@@ -50,7 +71,7 @@ level = "info"
 // a new one would re-enrol the host under a fresh identity, orphaning every
 // alert, incident and timeline entry attached to the old one. Packages call this
 // unconditionally, so "already configured" must be a no-op, not a reset.
-func runWriteConfig(configPath, serverURL string) int {
+func runWriteConfig(configPath string, o writeConfigOpts) int {
 	if _, err := os.Stat(configPath); err == nil {
 		fmt.Fprintf(os.Stderr, "設定ファイルが既に存在するため何もしません: %s\n", configPath)
 		return 0
@@ -59,11 +80,27 @@ func runWriteConfig(configPath, serverURL string) int {
 		return 1
 	}
 
-	serverURL = strings.TrimRight(strings.TrimSpace(serverURL), "/")
+	serverURL := strings.TrimRight(strings.TrimSpace(o.ServerURL), "/")
 	if serverURL == "" {
 		fmt.Fprintln(os.Stderr, "-server が指定されていないため設定ファイルを作成しません。")
 		fmt.Fprintln(os.Stderr, "サーバURLの無い設定は、起動はするがどこにも接続しないエージェントを生みます。")
 		return 1
+	}
+
+	// 取り込み口との接続の決め方（台帳 P1-13）。**何も書く前に**決める ——
+	// 断ったときに半端な設定やトークンを残さないため。
+	if strings.TrimSpace(o.Token) == "" && strings.TrimSpace(o.TokenFile) != "" {
+		b, err := os.ReadFile(strings.TrimSpace(o.TokenFile)) // #nosec G304 -- 運用者が渡したトークンのパス
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "登録トークンのファイルを読めません: %v\n", err)
+			return 2
+		}
+		o.Token = strings.TrimSpace(strings.TrimPrefix(string(b), string(rune(0xFEFF)))) // メモ帳が付ける BOM
+	}
+	tlsPlan, err := o.plan()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
 	}
 
 	agentID, err := newUUIDv4()
@@ -76,12 +113,38 @@ func runWriteConfig(configPath, serverURL string) int {
 		host = "unknown"
 	}
 
-	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+	dir := filepath.Dir(configPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		fmt.Fprintf(os.Stderr, "設定ディレクトリを作成できません: %v\n", err)
 		return 1
 	}
 
-	body := fmt.Sprintf(configTemplate, agentID, host, serverURL)
+	// CA とトークンは設定より先に置く。パッケージは設定が在ることを「導入済み」の
+	// 印にしてサービスを起こすので、設定だけ在って CA が無い端末を作らない。
+	caLine := `# ca_cert = ""  # plaintext: written with -ingestion-tls 0`
+	if tlsPlan.caPEM != nil {
+		caPath := filepath.Join(dir, enrollment.CAFile)
+		if err := enrollment.WriteFileAtomic(caPath, tlsPlan.caPEM, 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "CA 証明書を置けません: %v\n", err)
+			return 1
+		}
+		// 証明書の 2 つは初回登録（agent/internal/enrollment）がこの名前で置く。
+		// 先に書いておけば、登録が起動後に遅れて通っても読み直さずに使い始める。
+		caLine = fmt.Sprintf("ca_cert              = %q\nclient_cert          = %q\nclient_key           = %q",
+			caPath, filepath.Join(dir, enrollment.CertFile), filepath.Join(dir, enrollment.KeyFile))
+	}
+	if tok := strings.TrimSpace(o.Token); tok != "" {
+		if err := enrollment.WriteFileAtomic(filepath.Join(dir, enrollment.TokenFile), []byte(tok), 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "登録トークンを置けません: %v\n", err)
+			return 1
+		}
+	}
+
+	// ログの置き場所は config.DefaultLogFile に決めさせます。**ここで別の式を
+	// 書くと、生成された設定と、設定に file が無いときエージェントが選ぶ場所が
+	// 静かにずれます** —— データディレクトリの規則がまさにそれで壊れました。
+	body := fmt.Sprintf(configTemplate, agentID, host, serverURL, caLine,
+		config.DefaultLogFile(configPath), config.DefaultQuarantineDir(configPath))
 
 	// 0640, and written with O_EXCL so two packages racing (an MSI repair
 	// alongside a scheduled install, say) cannot both decide the file was
@@ -104,6 +167,102 @@ func runWriteConfig(configPath, serverURL string) int {
 
 	fmt.Fprintf(os.Stderr, "設定ファイルを作成しました: %s (agent id %s)\n", configPath, agentID)
 	return 0
+}
+
+// writeConfigOpts は -write-config の入力。空の欄は環境変数で埋める（withEnv）。
+// パッケージのスクリプトはトークンを引数ではなく環境変数で渡す —— 引数は
+// プロセス一覧に出る。
+type writeConfigOpts struct {
+	ServerURL string
+	Token     string // -token / EDR_ENROLLMENT_TOKEN
+	// TokenFile はトークンを置いたファイル（-token-file / EDR_ENROLLMENT_TOKEN_FILE）。
+	// **MSI はこちらを使う。** WixQuietExec は展開したコマンド行をそのまま MSI の
+	// ログに書くので、-token で渡すと Hidden / HideTarget でも登録トークンが
+	// 配布ログに残る（Codex の指摘、#2248）。パスは秘密ではない。
+	TokenFile     string
+	CACert        string // -ca-cert / EDR_CA_CERT_PATH
+	CAFingerprint string // -ca-fingerprint / EDR_CA_FINGERPRINT
+	IngestionTLS  string // -ingestion-tls / EDR_INGESTION_TLS: "" と "1" は mTLS（既定）、"0" は平文
+}
+
+func (o writeConfigOpts) withEnv() writeConfigOpts {
+	fill := func(v *string, env string) {
+		if strings.TrimSpace(*v) == "" {
+			*v = os.Getenv(env)
+		}
+	}
+	fill(&o.Token, "EDR_ENROLLMENT_TOKEN")
+	fill(&o.TokenFile, "EDR_ENROLLMENT_TOKEN_FILE")
+	fill(&o.CACert, "EDR_CA_CERT_PATH")
+	fill(&o.CAFingerprint, "EDR_CA_FINGERPRINT")
+	fill(&o.IngestionTLS, "EDR_INGESTION_TLS")
+	return o
+}
+
+type writeConfigTLSPlan struct {
+	caPEM []byte // nil = 平文
+}
+
+// plan は取り込み口との接続を決める。**既定は mTLS**（台帳 P1-13）で、平文は
+// 0 を明示したときだけ。mTLS には CA ファイルと登録トークンが要る。
+//
+// CA はサーバから取りに行かない。配布基盤（Intune / Jamf / Ansible）が
+// パッケージと一緒に置いた CA を使う。取りに行くなら帯域外の指紋で確かめる
+// 処理が要り、それを各パッケージ形式のスクリプトに置くとずれる。
+func (o writeConfigOpts) plan() (writeConfigTLSPlan, error) {
+	mode := strings.TrimSpace(o.IngestionTLS)
+	caPath := strings.TrimSpace(o.CACert)
+	switch mode {
+	case "", "1":
+	case "0":
+		if caPath != "" {
+			return writeConfigTLSPlan{}, fmt.Errorf("平文（-ingestion-tls 0 / EDR_INGESTION_TLS=0）と CA" +
+				"（-ca-cert / EDR_CA_CERT_PATH）は同時に指定できません。どちらかを外してください")
+		}
+		fmt.Fprintln(os.Stderr, "平文 gRPC で設定します（-ingestion-tls 0）。9091 に届く者は誰でもこの端末を名乗れます。"+
+			"取り込み口がまだ平文のサーバに限って使ってください")
+		return writeConfigTLSPlan{}, nil
+	default:
+		return writeConfigTLSPlan{}, fmt.Errorf("-ingestion-tls / EDR_INGESTION_TLS は 1（mTLS、既定）か 0（平文）です: %q", mode)
+	}
+	if caPath == "" {
+		return writeConfigTLSPlan{}, fmt.Errorf("設定ファイルを作成しません: 既定は mTLS で、プラットフォーム CA のファイルが要ります。" +
+			"-ca-cert / EDR_CA_CERT_PATH（MSI は CACERTPATH）で渡してください" +
+			"（指紋は -ca-fingerprint / EDR_CA_FINGERPRINT、MSI は CAFINGERPRINT）。" +
+			"取り込み口がまだ平文のサーバなら -ingestion-tls 0 / EDR_INGESTION_TLS=0（MSI は INGESTIONTLS=0）")
+	}
+	if strings.TrimSpace(o.Token) == "" {
+		// mTLS では証明書が無い限り一切繋がらず、証明書は登録トークンでしか得られない。
+		return writeConfigTLSPlan{}, fmt.Errorf("設定ファイルを作成しません: mTLS では登録トークンが要ります" +
+			"（-token / EDR_ENROLLMENT_TOKEN、ファイルなら -token-file / EDR_ENROLLMENT_TOKEN_FILE、" +
+			"enroll.env の ENROLLMENT_TOKEN、MSI は ENROLLMENTTOKENFILE）。" +
+			"無ければ端末は証明書を得られず、どこにも繋がりません")
+	}
+	b, err := os.ReadFile(caPath) // #nosec G304 -- 運用者が渡した CA のパス
+	if err != nil {
+		return writeConfigTLSPlan{}, fmt.Errorf("CA 証明書を読めません: %w", err)
+	}
+	blk, _ := pem.Decode(b)
+	if blk == nil || blk.Type != "CERTIFICATE" {
+		return writeConfigTLSPlan{}, fmt.Errorf("CA 証明書が PEM の CERTIFICATE ではありません: %s", caPath)
+	}
+	if _, err := x509.ParseCertificate(blk.Bytes); err != nil {
+		return writeConfigTLSPlan{}, fmt.Errorf("CA 証明書を解析できません: %w", err)
+	}
+	if fp := normalizeFingerprint(o.CAFingerprint); fp != "" {
+		if len(fp) != 64 {
+			return writeConfigTLSPlan{}, fmt.Errorf("CA の指紋は SHA-256（16 進 64 桁、コロン可）です")
+		}
+		sum := sha256.Sum256(blk.Bytes)
+		if got := strings.ToUpper(hex.EncodeToString(sum[:])); got != fp {
+			return writeConfigTLSPlan{}, fmt.Errorf("CA の指紋が一致しません（渡された CA は %s）", got)
+		}
+	}
+	return writeConfigTLSPlan{caPEM: pem.EncodeToMemory(blk)}, nil
+}
+
+func normalizeFingerprint(s string) string {
+	return strings.ToUpper(strings.NewReplacer(":", "", " ", "", "\t", "").Replace(strings.TrimSpace(s)))
 }
 
 // newUUIDv4 returns a random RFC 4122 version 4 UUID.

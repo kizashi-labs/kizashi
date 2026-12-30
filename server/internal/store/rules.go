@@ -21,24 +21,32 @@ func NewRuleStore(db *DB) *RuleStore {
 	return &RuleStore{pool: db.Pool()}
 }
 
+// NewRuleStoreFromPool は *DB を持たない呼び手（api の待機系。
+// detection/stateful_standby.go）のための口。server-detect と同じ ListEnabled で読む。
+func NewRuleStoreFromPool(pool *pgxpool.Pool) *RuleStore {
+	return &RuleStore{pool: pool}
+}
+
 // RuleRow mirrors the rules table.
 type RuleRow struct {
-	ID                string    `json:"id"`
-	Name              string    `json:"name"`
-	Type              string    `json:"type"`
-	Platform          []string  `json:"platform"`
-	Severity          int       `json:"severity"`
-	Content           string    `json:"content"`
-	Enabled           bool      `json:"enabled"`
-	Source            string    `json:"source"`
-	MITRETags         []string  `json:"mitre_tags"`
-	AutoIsolate       bool      `json:"auto_isolate"`
-	AutoKill          bool      `json:"auto_kill"`
-	AutoQuarantine    bool      `json:"auto_quarantine"`
-	Description       *string   `json:"description,omitempty"`
-	FalsePositiveRate float64   `json:"false_positive_rate"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	ID                string   `json:"id"`
+	Name              string   `json:"name"`
+	Type              string   `json:"type"`
+	Platform          []string `json:"platform"`
+	Severity          int      `json:"severity"`
+	Content           string   `json:"content"`
+	Enabled           bool     `json:"enabled"`
+	Source            string   `json:"source"`
+	MITRETags         []string `json:"mitre_tags"`
+	AutoIsolate       bool     `json:"auto_isolate"`
+	AutoKill          bool     `json:"auto_kill"`
+	AutoQuarantine    bool     `json:"auto_quarantine"`
+	Description       *string  `json:"description,omitempty"`
+	FalsePositiveRate float64  `json:"false_positive_rate"`
+	// TenantID は持ち主のテナント（段階 2、migration 565）。nil は全テナント共有。
+	TenantID  *string   `json:"tenant_id"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // RuleFilter defines filters for listing rules.
@@ -46,8 +54,19 @@ type RuleFilter struct {
 	Type    string
 	Enabled *bool
 	Search  string
-	Limit   int
-	Offset  int
+	// SeverityMin / SeverityMax は重大度（1〜10）の範囲。0 は絞らない。
+	SeverityMin int
+	SeverityMax int
+	// Platform は対象 OS（platform 列は配列）。"" は絞らない。
+	Platform string
+	Limit    int
+	Offset   int
+	// VisibleTenant は見せる範囲（段階 2）。値があれば「共有（tenant_id NULL）∪ この
+	// テナント」だけを返す。"" は絞らない（運用者の書き出しなど、内部の呼び手だけ）。
+	VisibleTenant string
+	// SharedOnly は共有のルール（tenant_id NULL）だけを返す。共有のルールを書く運用者の
+	// 取り込みが、名前の重複を共有の行の中で判定するためのもの（段階 2）。
+	SharedOnly bool
 }
 
 // ListEnabled returns all enabled detection rules.
@@ -77,6 +96,25 @@ func ruleListWhere(filter RuleFilter) (string, []interface{}) {
 		conditions = append(conditions, "enabled = "+ph())
 		args = append(args, *filter.Enabled)
 	}
+	if filter.SeverityMin > 0 {
+		conditions = append(conditions, "severity >= "+ph())
+		args = append(args, filter.SeverityMin)
+	}
+	if filter.SeverityMax > 0 {
+		conditions = append(conditions, "severity <= "+ph())
+		args = append(args, filter.SeverityMax)
+	}
+	if filter.Platform != "" {
+		conditions = append(conditions, ph()+" = ANY(platform)")
+		args = append(args, filter.Platform)
+	}
+	if filter.SharedOnly {
+		conditions = append(conditions, "tenant_id IS NULL")
+	}
+	if filter.VisibleTenant != "" {
+		conditions = append(conditions, "(tenant_id IS NULL OR tenant_id::text = "+ph()+")")
+		args = append(args, strings.ToLower(filter.VisibleTenant))
+	}
 	if filter.Search != "" {
 		p := ph() // 2か所で同じ番号を使うので、append の前に取ります。
 		conditions = append(conditions, fmt.Sprintf("(name ILIKE %s OR description ILIKE %s)", p, p))
@@ -95,7 +133,8 @@ func (s *RuleStore) ListEnabled(ctx context.Context) ([]*RuleRow, error) {
 		SELECT id, name, type, platform, severity, content,
 			   enabled, source, mitre_tags,
 			   auto_isolate, auto_kill, auto_quarantine,
-			   description, false_positive_rate, created_at, updated_at
+			   description, false_positive_rate, created_at, updated_at,
+			   tenant_id::text
 		FROM rules
 		WHERE enabled = true
 		ORDER BY severity DESC, name`)
@@ -112,6 +151,7 @@ func (s *RuleStore) ListEnabled(ctx context.Context) ([]*RuleRow, error) {
 			&r.Enabled, &r.Source, &r.MITRETags,
 			&r.AutoIsolate, &r.AutoKill, &r.AutoQuarantine,
 			&r.Description, &r.FalsePositiveRate, &r.CreatedAt, &r.UpdatedAt,
+			&r.TenantID,
 		); err != nil {
 			continue
 		}
@@ -143,9 +183,10 @@ func (s *RuleStore) List(ctx context.Context, filter RuleFilter) ([]*RuleRow, in
 		SELECT id, name, type, platform, severity, content,
 			   enabled, source, mitre_tags,
 			   auto_isolate, auto_kill, auto_quarantine,
-			   description, false_positive_rate, created_at, updated_at
+			   description, false_positive_rate, created_at, updated_at,
+			   tenant_id::text
 		FROM rules ` + where + `
-		ORDER BY severity DESC, name
+		ORDER BY severity DESC, name, id
 		LIMIT $` + fmt.Sprintf("%d", i) + ` OFFSET $` + fmt.Sprintf("%d", i+1)
 
 	args = append(args, limit, filter.Offset)
@@ -163,6 +204,7 @@ func (s *RuleStore) List(ctx context.Context, filter RuleFilter) ([]*RuleRow, in
 			&r.Enabled, &r.Source, &r.MITRETags,
 			&r.AutoIsolate, &r.AutoKill, &r.AutoQuarantine,
 			&r.Description, &r.FalsePositiveRate, &r.CreatedAt, &r.UpdatedAt,
+			&r.TenantID,
 		); err != nil {
 			continue
 		}
@@ -181,7 +223,8 @@ func (s *RuleStore) Get(ctx context.Context, id string) (*RuleRow, error) {
 		SELECT id, name, type, platform, severity, content,
 			   enabled, source, mitre_tags,
 			   auto_isolate, auto_kill, auto_quarantine,
-			   description, false_positive_rate, created_at, updated_at
+			   description, false_positive_rate, created_at, updated_at,
+			   tenant_id::text
 		FROM rules WHERE id = $1`, id)
 
 	var r RuleRow
@@ -190,6 +233,7 @@ func (s *RuleStore) Get(ctx context.Context, id string) (*RuleRow, error) {
 		&r.Enabled, &r.Source, &r.MITRETags,
 		&r.AutoIsolate, &r.AutoKill, &r.AutoQuarantine,
 		&r.Description, &r.FalsePositiveRate, &r.CreatedAt, &r.UpdatedAt,
+		&r.TenantID,
 	)
 	if err != nil {
 		return nil, err
@@ -251,12 +295,14 @@ func (s *RuleStore) Create(ctx context.Context, r *RuleRow) error {
 			id, name, type, platform, severity, content,
 			enabled, source, mitre_tags,
 			auto_isolate, auto_kill, auto_quarantine,
-			description, false_positive_rate, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW(), NOW())`,
+			description, false_positive_rate, created_at, updated_at,
+			tenant_id
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW(), NOW(), $15::uuid)`,
 		r.ID, r.Name, r.Type, r.Platform, r.Severity, r.Content,
 		r.Enabled, r.Source, r.MITRETags,
 		r.AutoIsolate, r.AutoKill, r.AutoQuarantine,
 		r.Description, r.FalsePositiveRate,
+		r.TenantID, // nil は共有（運用者）。テナントの管理者は自テナント（段階 2）
 	)
 	return err
 }
@@ -364,12 +410,13 @@ type NotifChannelRow struct {
 	Config      map[string]string `json:"config"`
 	Enabled     bool              `json:"enabled"`
 	MinSeverity int               `json:"min_severity"`
+	TenantID    string            `json:"tenant_id"`
 }
 
 // ListChannels returns all notification channels.
 func (s *NotificationStore) ListChannels(ctx context.Context) ([]*NotifChannelRow, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, name, type, config, enabled, min_severity
+		SELECT id, name, type, config, enabled, min_severity, COALESCE(tenant_id::text, '')
 		FROM notification_channels
 		ORDER BY name`)
 	if err != nil {
@@ -382,7 +429,7 @@ func (s *NotificationStore) ListChannels(ctx context.Context) ([]*NotifChannelRo
 		var ch NotifChannelRow
 		var configJSON []byte
 		if err := rows.Scan(
-			&ch.ID, &ch.Name, &ch.Type, &configJSON, &ch.Enabled, &ch.MinSeverity,
+			&ch.ID, &ch.Name, &ch.Type, &configJSON, &ch.Enabled, &ch.MinSeverity, &ch.TenantID,
 		); err != nil {
 			continue
 		}
@@ -492,22 +539,20 @@ func (s *CommandStore) RestoreFile(ctx context.Context, agentID, quarantineID, r
 	return s.nc.Publish("commands."+agentID+".restore_file", data)
 }
 
-// DeleteFile sends a file-delete command — used by rollback to remove an
-// incident-created artefact (the inverse of a create). Distinct from quarantine
-// (which preserves the file); delete permanently removes it.
-func (s *CommandStore) DeleteFile(ctx context.Context, agentID, path, reason, commandID string) error {
-	type deleteCmd struct {
-		AgentID   string `json:"agent_id"`
-		CommandID string `json:"command_id"`
-		Path      string `json:"path"`
-		Reason    string `json:"reason"`
-	}
-	data, err := json.Marshal(deleteCmd{AgentID: agentID, CommandID: commandID, Path: path, Reason: reason})
-	if err != nil {
-		return fmt.Errorf("marshal delete command: %w", err)
-	}
-	return s.nc.Publish("commands."+agentID+".delete_file", data)
-}
+// DeleteFile は削除しました（2026-10-20）。
+//
+// `commands.<id>.delete_file` へ publish していましたが、**1 件も端末に
+// 届いていませんでした** —— relay に case が無く、購読対象にも無く、
+// commandToProto にも case が無く、そもそも**エージェントにファイル削除の
+// 受け口がありません**（proto の ServerCommand にその命令が無い）。
+//
+// それでも publish 自体は成功するので、唯一の呼び出し元（rollback）は
+// 「成功」と記録していました。**実機にはファイルが残ったまま、台帳だけが
+// 「復元済み」になる**形です。
+//
+// 取り除く目的は QuarantineFile で果たします（元の場所から移動し、控えが
+// 残る。経路は端末まで通っている）。**届かない口を残すより、無い方が安全**
+// です —— 残すと次に誰かが使い、また同じ嘘をつきます。
 
 // UnisolateEndpoint removes network isolation from an agent.
 func (s *CommandStore) UnisolateEndpoint(ctx context.Context, agentID, reason, commandID string) error {
@@ -531,12 +576,40 @@ func (s *CommandStore) UnisolateEndpoint(ctx context.Context, agentID, reason, c
 }
 
 // ApplyPolicyPayload is the payload for an apply_policy command.
+//
+// ★cpu_limit_pct is NOT here any more (order 31, 2026-11-18). It used to ride
+// along and the agent logged it as 未対応(受信のみ) on arrival, because there is
+// nothing on the endpoint that can honour it: the declared 5% ceiling was
+// removed in order 28 after measuring the agent at 5.5-5.6% of one core while
+// idle and 31.8-33.0% during a file burst, and order 29 measured that making an
+// ETW consumer yield loses events (116,698 across 3 windows) rather than saving
+// work. Sending a number the endpoint cannot act on only makes the gap harder
+// to see. Measurements: docs/results/live-20261008-windows-file-actor-shelf-overflow.md
+// sections 24, 27 and 29; debt ledger P5-38.
+//
+// ★mem_limit_mb IS here, from order 33 (2026-11-22), and it is the only limit
+// on the policy screen that reaches the endpoint. The difference from
+// cpu_limit_pct is a mechanism: resource.Throttle forces a GC above the memory
+// ceiling, and the endpoint record shows that working — 140 transitions in
+// 2 days on ENDPOINT-01, every trip on a real resident size (151-246MB) and every
+// recovery inside one 10s tick. The endpoint refuses a value at or below its
+// own resident size, because that would not cap anything, it would only force a
+// stop-the-world GC every 10 seconds for as long as the policy stands (87 hours
+// of exactly that is what #1994 fixed). Section 31; debt ledger P5-39.
 type ApplyPolicyPayload struct {
 	AgentID         string   `json:"agent_id"`
 	PolicyID        string   `json:"policy_id"`
 	ScanIntervalMin int      `json:"scan_interval_min"`
-	CPULimitPct     int      `json:"cpu_limit_pct"`
 	EnabledModules  []string `json:"enabled_modules"`
+	// ★**ManagedModules は「このサーバが面倒を見る切り替えの名前」。**
+	// EnabledModules は「入っているもの」しか運べないので、受け手は
+	// 「入っていない」と「このサーバは知らない」を区別できない。古い端末
+	// （この欄を読まない）は EnabledModules だけを見るので挙動は変わらず、
+	// 古いサーバ（この欄を送らない）に対して端末は network/dns だけを
+	// 面倒を見る集合として扱う —— どちらの向きでも、知らない切り替えを
+	// 「切れ」と読んでセンサーを止めることがない（台帳 P5-43）。
+	ManagedModules []string `json:"managed_modules,omitempty"`
+	MemLimitMB     int      `json:"mem_limit_mb"`
 }
 
 // EnqueueApplyPolicy sends an apply_policy command to an agent via NATS.
@@ -547,6 +620,27 @@ func (s *CommandStore) EnqueueApplyPolicy(agentID string, payload ApplyPolicyPay
 		return fmt.Errorf("marshal apply_policy command: %w", err)
 	}
 	return s.nc.Publish("commands."+agentID+".apply_policy", data)
+}
+
+// EnqueueRulesAvailable tells one endpoint that a new rule bundle is published.
+//
+// 運ぶのは**版だけ**。本文は載せません（量に上限が無く、増えた日に
+// コマンドストリームが壊れる。docs/design/ルール配布設計.md 3-1）。
+// 端末はこれを受けて `GET /api/v1/agents/:id/rules` を引きに行きます。
+//
+// **apply_policy に相乗りしません。** エージェントは policy_id が空でない
+// 物だけを apply_policy と見なすので落ち、仮に届いても enabled_modules が
+// 空だと network/DNS の監視が全台で false になります。
+func (s *CommandStore) EnqueueRulesAvailable(agentID, version string) error {
+	data, err := json.Marshal(map[string]string{
+		"type":                "rules_available",
+		"agent_id":            agentID,
+		"rule_bundle_version": version,
+	})
+	if err != nil {
+		return fmt.Errorf("marshal rules_available command: %w", err)
+	}
+	return s.nc.Publish("commands."+agentID+".rules_available", data)
 }
 
 // Scan sends a scan command to an agent.
@@ -576,7 +670,7 @@ func (s *CommandStore) ScanCancel(ctx context.Context, agentID, triggeredBy, com
 		TriggeredBy string `json:"triggered_by"`
 	}
 	data, err := json.Marshal(scanCmd{
-		AgentID: agentID, ScanType: "full", Target: "__cancel__", TriggeredBy: triggeredBy,
+		AgentID: agentID, CommandID: commandID, ScanType: "full", Target: "__cancel__", TriggeredBy: triggeredBy,
 	})
 	if err != nil {
 		return fmt.Errorf("marshal scan-cancel command: %w", err)

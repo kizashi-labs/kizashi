@@ -1,3 +1,9 @@
+# ingestion（端末の gRPC の受け口。インターネットに面する）。
+#
+# ★**所有者（スーパーユーザ edr）の資格は渡さない。** 以前はここに DATABASE_URL と
+# PGPASSWORD（所有者）があった（見直し B15）。compose と同じく最小権限のロール
+# edr_ingest（migration 560）で繋ぎ、パスワードは Secret のファイルから読む
+# （cmd/ingestion/dburl.go）。CA の秘密鍵も持たず、証明書は api の署名口に頼む。
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -13,26 +19,70 @@ spec:
       labels:
         app: server-ingest
     spec:
+      automountServiceAccountToken: false
+      # イメージの既定（nobody, 65534。server/Dockerfile の USER）。compose も同じ。
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: server-ingest
-          image: ghcr.io/YOUR_ORG/edr-platform-server-ingest:latest
+          image: ghcr.io/kizashi-labs/kizashi-server-ingest:main
           ports:
-            - containerPort: 9090
+            # 端末が繋ぐ口。compose・helm と同じ 9091（以前は 9090 で、GRPC_PORT を
+            # 渡さず cmd/ingestion の既定 9090 に頼っていた）。
+            - containerPort: 9091
               name: grpc
+            - containerPort: 8082
+              name: metrics
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           env:
-            - name: DATABASE_URL
-              valueFrom:
-                secretKeyRef:
-                  name: edr-platform-secrets
-                  key: DATABASE_URL
+            - name: INGEST_DATABASE_URL
+              value: postgres://edr_ingest@postgres:5432/edrplatform
+            - name: INGEST_DB_PASSWORD_FILE
+              value: /run/edr-signer/ingest-db-password
+            - name: CA_SIGNER_URL
+              value: http://server-api-ca-signer:8092
+            - name: CA_SIGNER_TOKEN_FILE
+              value: /run/edr-signer/token
+            # エージェントとの mTLS（台帳 P1-13）。INGESTION_TLS_HOSTS には端末が繋ぐ
+            # 名前/IP を入れる（server-api.yaml にも同じ値）。
+            - name: TLS_ENABLED
+              value: "true"
+            # ★CHANGE_ME: 空のままだと ingestion は起動時に TLS の設定を断る
+            # （server/cmd/ingestion/tls.go）。server-api.yaml / server-ingest.yaml で同じ値に。
+            - name: INGESTION_TLS_HOSTS
+              value: "edr.example.com"
+            - name: GRPC_PORT
+              value: "9091"
+            # ingestion は commands.> を購読して中継するだけで、出せない（nats.yaml）。
+            - name: NATS_USER
+              value: ingestion
+            - name: NATS_PASSWORD_FILE
+              value: /run/secrets/nats/password
           envFrom:
             - configMapRef:
                 name: edr-platform-config
+          # /readyz は DB と NATS に届くかを見る（gRPC の口が開いているだけでは
+          # DB を失った受け口にも端末を繋ぎ続ける）。
           readinessProbe:
-            grpc:
-              port: 9090
+            httpGet:
+              path: /readyz
+              port: 8082
             initialDelaySeconds: 10
             periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 9091
+            initialDelaySeconds: 15
+            periodSeconds: 20
           resources:
             requests:
               cpu: 200m
@@ -40,6 +90,37 @@ spec:
             limits:
               cpu: 2000m
               memory: 1Gi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: tls
+              mountPath: /tls
+            - name: signer
+              mountPath: /run/edr-signer
+              readOnly: true
+            - name: nats
+              mountPath: /run/secrets/nats
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: tls
+          emptyDir: {}
+        # 署名口の共有鍵と edr_ingest のパスワードだけ（CA の鍵・所有者の資格は無い）。
+        - name: signer
+          secret:
+            secretName: edr-platform-secrets
+            items:
+              - key: ca-signer-token
+                path: token
+              - key: ingest-db-password
+                path: ingest-db-password
+        - name: nats
+          secret:
+            secretName: edr-platform-secrets
+            items:
+              - key: NATS_INGESTION_PASSWORD
+                path: password
 ---
 apiVersion: v1
 kind: Service
@@ -50,7 +131,8 @@ spec:
   selector:
     app: server-ingest
   ports:
-    - port: 9090
+    - port: 9091
+      targetPort: 9091
       name: grpc
 ---
 apiVersion: autoscaling/v2

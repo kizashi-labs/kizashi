@@ -66,7 +66,8 @@ less:
 | Variable | Default | Turns off |
 |---|---|---|
 | `THREAT_FEED_SYNC_ENABLED` | `true` | All public IOC blocklist fetching (abuse.ch, AlienVault, CINS, blocklist.de, IPsum). To drop a single feed instead, set `is_active = FALSE` on its `threat_feeds` row |
-| `NVD_LOOKUP_ENABLED` | `true` | CVE lookups against `services.nvd.nist.gov`. Falls back to a small built-in CVE table, so vulnerability detection keeps working with far less data |
+| `NVD_LOOKUP_ENABLED` | `true` | CVE lookups against `services.nvd.nist.gov`. Covers both software lookups (only the product name is sent; the installed version is judged locally against the CVE's version ranges) and CVE catalog enrichment. Turn it off and the vulnerability intelligence page is back to CVE IDs and scores only |
+| `KEV_SYNC_ENABLED` | `true` | The CISA Known Exploited Vulnerabilities catalog. Turn it off and "exploited in the wild" reads zero — **indistinguishable from no exploitation** |
 
 Only `false` disables them — any other value (including `0` and `no`) leaves them
 on, so a typo cannot silently switch off your detection input.
@@ -80,11 +81,13 @@ Everything below is off until you configure it:
 | `DARKWEB_ALERT_SLACK_WEBHOOK_URL`, `DARKWEB_ALERT_WEBHOOK_URL`, `DARKWEB_ALERT_EMAIL_TO` | empty | Immediate notification on a dark-web hit |
 | `VIRUSTOTAL_API_KEY` | empty | File/hash reputation lookups |
 | `ABUSEIPDB_API_KEY`, `OTX_API_KEY` | empty | IP and IOC reputation lookups |
-| `NVD_API_KEY` | empty | Raises the NVD CVE API rate limit from 5 to 50 requests / 30 s |
+| `NVD_API_KEY` | empty | Raises the NVD CVE API rate limit from 5 to 50 requests / 30 s. Without it, CVE catalog enrichment does 40 CVEs per cycle and CPE version matching makes 20 requests (one per product, plus one per extra 200 CVEs) — with a 775-package inventory that is ~10 days to a full pass. With a key: 400 and 200. Free from https://nvd.nist.gov/developers/request-an-api-key |
 | `SIGMAHQ_SYNC_ENABLED` | `false` | SigmaHQ community rule sync (also enabled by setting `GITHUB_TOKEN`) |
 | `ES_URL`, `ES_USERNAME`, `ES_PASSWORD`, `ES_INDEX` | empty | Elasticsearch log shipping |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | example values | Mail delivery. `DIGEST_RECIPIENTS` for the alert digest |
-| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME`, `OTEL_SAMPLE_RATIO` | empty / `edr-api` | Tracing |
+| `SUPPORT_EMAIL`, `SALES_EMAIL` | empty | Contact addresses shown on the help and signup screens. Empty (or a reserved `example.com`-style domain) shows no address |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SAMPLE_RATIO` | empty | Tracing |
+| ~~`OTEL_SERVICE_NAME`~~ | — | **No effect.** The service name is set in code (`InitTracer(ctx, "edr-api")`) via `semconv.ServiceName()`, which overrides the SDK's environment fallback (measured 2026-11-11) |
 
 To turn the ransomware leak-site monitor on, layer the overlay rather than
 setting the variable by hand — it also brings up the Tor container the
@@ -96,16 +99,18 @@ docker compose -f docker-compose.yml -f docker-compose.darkweb.yml up -d
 
 ## Detection scaling
 
-The detection consumers scale horizontally. Every replica binds the **same**
-JetStream durable, so NATS load-balances events across them.
+Run the number of detection replicas that `docker-compose.yml` ships with. All
+replicas bind the **same** JetStream durable, so NATS splits events between them,
+including events from the same endpoint. Detectors that keep state (thresholds,
+event sequences, beaconing) then see only part of each endpoint's activity and
+miss detections, so an edition that includes them must run a **single** replica.
+Raise `DETECTION_CONCURRENCY` first when it falls behind.
 
 | Variable | Notes |
 |---|---|
 | `DETECTION_CONCURRENCY` | Must be identical on every replica |
 | `DETECTION_MAX_ACK_PENDING` | Total in-flight cap **across all replicas**, not per replica |
 | `DETECTION_ACK_WAIT_SEC` | Redelivery timeout |
-
-`docker-compose.scale.yml` is the worked example.
 
 ## Agent distribution
 

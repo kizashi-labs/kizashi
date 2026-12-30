@@ -48,15 +48,20 @@ CASES = [
     (C, '\t\tif f.isBlocked(p) {\n\t\t\tcontinue\n\t\t}\n', '',
      '見に行けなかった配下を「削除された」として報告する'
      '（/usr/bin の1回の失敗で 1065 件）'),
-    (C, '\t\t\t\tif !os.IsNotExist(err) || ancestorIsNotADirectory(base) {\n\t\t\t\t\tf.blocked = append(f.blocked, base)',
-        '\t\t\t\tif false {\n\t\t\t\t\tf.blocked = append(f.blocked, base)',
+    (C, '\t\t\t\tif !os.IsNotExist(err) || ancestorIsNotADirectory(base) {\n\t\t\t\t\tf.markBlocked(base)',
+        '\t\t\t\tif false {\n\t\t\t\t\tf.markBlocked(base)',
      '「無い」と「見に行けない」をまた同じ扱いにする'),
-    (C, '\t\t\t\tif !os.IsNotExist(err) || ancestorIsNotADirectory(base) {\n\t\t\t\t\tf.blocked = append(f.blocked, base)',
-        '\t\t\t\tif true {\n\t\t\t\t\tf.blocked = append(f.blocked, base)',
+    (C, '\t\t\t\tif !os.IsNotExist(err) || ancestorIsNotADirectory(base) {\n\t\t\t\t\tf.markBlocked(base)',
+        '\t\t\t\tif true {\n\t\t\t\t\tf.markBlocked(base)',
      '存在しないだけのパスまで失敗に数える（ほぼ全端末が赤くなります）'),
     (C, '\tf.blocked = nil\n', '',
      '見に行けなかった記録を持ち越す（そのあと本当に消されたものが'
      '永久に報告されません）'),
+    (C, '\tif r := resolveExistingPrefix(base); r != base {\n\t\tf.blocked = append(f.blocked, r)',
+        '\tif r := resolveExistingPrefix(base); false && r != base {\n\t\tf.blocked = append(f.blocked, r)',
+     '見に行けない根を設定どおりの形でしか控えない（配下は実体側のパスで'
+     '記録されているので抑制が外れ、symlink・8.3 短縮名の下で全部が削除に'
+     'なります。#1388）'),
     (C, '\t\tif p == base || strings.HasPrefix(p, base+string(filepath.Separator)) {',
         '\t\tif p == base {',
      '抑制が対象そのものにしか効かず、配下のファイルに届かない'),
@@ -68,7 +73,7 @@ CASES = [
      '（Aggregate は off を無視します）'),
     (C, '\t\ttelemetry.Forget(fimSensor)\n\t\treturn', '\t\treturn',
      '直っても赤いまま（直らない赤は、赤でないのと同じです）'),
-    (C, '\tf.reportCoverage()\n}\n\n// isBlocked', '}\n\n// isBlocked',
+    (C, '\tf.reportCoverage()\n}\n\n// markBlocked', '}\n\n// markBlocked',
      'スキャンのたびの報告をやめる（最初の1回だけになります）'),
 
     # ── 差し替え口 ─────────────────────────────────────────────────────────
@@ -90,6 +95,7 @@ RUN = ('TestAnUnreadableSpellDoesNotInventAChange|'
        'TestAnUnreachableTargetIsNotAMassDeletion|'
        'TestAConfirmedAbsenceIsStillADeletion|'
        'TestTheSuppressionDoesNotOutliveTheBlock|'
+       'TestUnreachableTargetUnderSymlinkIsNotAMassDeletion|'
        'TestTheDefaultFIMHashReaderIsTheRealOne|'
        'TestTheCaptureActuallySeesFIMEvents|TestFIM_')
 

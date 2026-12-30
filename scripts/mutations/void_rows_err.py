@@ -4,7 +4,6 @@
 対象:
   server/internal/store/rows_err_returnable_test.go
   server/internal/scheduler/insider_threat_detector.go
-  server/internal/scheduler/network_anomaly_detector.go
   server/internal/dedup/alert_dedup.go
   server/internal/threatintel/feed.go
 
@@ -45,7 +44,6 @@ from mutate import Harness  # noqa: E402
 
 T = 'server/internal/store/rows_err_returnable_test.go'
 ITD = 'server/internal/scheduler/insider_threat_detector.go'
-NAD = 'server/internal/scheduler/network_anomaly_detector.go'
 DD = 'server/internal/dedup/alert_dedup.go'
 TI = 'server/internal/threatintel/feed.go'
 
@@ -55,10 +53,6 @@ CASES = [
           '\t\tslog.Warn("時間外アクセスの走査が途中で終わりました。検出漏れがあります", "error", err)',
      '内部脅威の検出が、取りこぼしを `slog.Warn` で済ませる（**元の実装。'
      '「回っているが何もできていない」が外から見えません**）'),
-    (NAD, '\t\tfail(ctx, err, "トラフィック急増の走査が途中で終わりました。検出漏れがあります")',
-          '\t\tslog.Warn("トラフィック急増の走査が途中で終わりました。検出漏れがあります", "error", err)',
-     'ネットワーク異常の検出が、取りこぼしを `slog.Warn` で済ませる'
-     '（**元の実装**）'),
     (DD, '\t\ttick.Fail(ctx, err, "重複アラート群の走査が途中で終わりました。今回のパスでまとめられない重複が残ります")',
          '\t\tslog.Warn("重複アラート群の走査が途中で終わりました。今回のパスでまとめられない重複が残ります", "error", err)',
      '重複アラートの整理が、取りこぼしを `slog.Warn` で済ませる（**元の実装**）'),

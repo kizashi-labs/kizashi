@@ -19,6 +19,12 @@ enum EventType {
   EVENT_TYPE_AUTH        = 7;
   EVENT_TYPE_IMAGE_LOAD  = 8; // module/DLL load (sideloading detection)
   EVENT_TYPE_SCRIPT      = 9; // script content (PowerShell ScriptBlock / AMSI)
+  // 接続の終わり（payload は NetworkEvent）。bytes_sent / bytes_recv にその接続の
+  // 合計が 1 回だけ入る。接続の始まり（EVENT_TYPE_NETWORK）とは**別の種別**にして
+  // いるのは、network を 1 接続 1 件として数える検知（RDP ブルートフォースの
+  // 件数ルール・ビーコンの間隔・画面の COUNT(*)）を二重に数えさせないため。
+  // この値を知らない古いサーバは種別を解けずに捨てる（二重計上にはならない）。
+  EVENT_TYPE_NETWORK_CLOSE = 10;
 }
 
 enum Platform {
@@ -103,9 +109,35 @@ message ProcessEvent {
   // bookkeeping rather than kernel state — the cgroup path encodes them only
   // sometimes, and differently per runtime — so they are left uncollected
   // rather than guessed at.
+  // 祖先の系統（親、その親、…）。**深さ 1 の親では区別できない誤検知が
+  // あるため**に足した。
+  //
+  // 2026-09-08 に検証環境で実測した例: AWS SSM Patch Manager
+  // (AWS-RunPatchBaseline) が毎日インスタンスロールを取りに行く。
+  //
+  //	ssm-document-wo → sh -c .../PatchLinux/_script.sh
+  //	  → python3 -u ./main_entrance_cross_account.py
+  //	    → sh -c curl .../latest/meta-data/iam/security-credentials
+  //
+  // curl の親は sh、その親が python3 で、**SSM が見えるのは 3 段上**。
+  // parent_image しか無い状態では「攻撃者の curl」と区別できず、IMDS
+  // 認証情報アクセスの検知が毎日 1 件の誤検知を出し続けていた。
+  //
+  // 先頭が親、以降が上流。エージェントが名前を引けた範囲までで、
+  // 引けなければそこで止まる（推測はしない）。長さは上限で切る。
+  repeated string ancestor_images = 22; // Sigma AncestorImages
+
   string container_id            = 19; // 64-hex container ID, "" outside a container
   bool   container_privileged    = 20; // full capability set — `--privileged`
   bool   container_host_network  = 21; // shares PID 1's netns — `--network=host`
+
+  // 作業ディレクトリ（Windows）。PEB の RTL_USER_PROCESS_PARAMETERS
+  // .CurrentDirectory.DosPath を読んだ値で、末尾は `\`（例 `C:\Users\a\`）。
+  // SigmaHQ の `LOLBIN Execution From Abnormal Drive` などが、ISO などの別ドライブを
+  // 作業ディレクトリにした LOLBIN を選ぶのに使う（台帳 P4-38）。
+  // **読めなければ空**: 短命のプロセスはプロセスを開く前に終わる。空のとき
+  // サーバは欄を出さず、ルールは `CurrentDirectory: null` の除外で鳴らない。
+  string current_directory = 23; // Sigma CurrentDirectory
 
   enum ProcessAction {
     PROCESS_ACTION_UNSPECIFIED = 0;
@@ -129,6 +161,19 @@ message FileEvent {
   bool yara_matched     = 8;
   repeated string yara_rule_ids = 9;
 
+  // 操作した利用者。UEBA が「誰の振る舞いか」を数えるのに要る。
+  //
+  // これが無かった間、サーバの UEBA は file/network/dns イベントを
+  // **入口で捨てていた** —— checkUEBAAnomaly は利用者名の無いイベントを
+  // 即 return するので、file_op_count は名前を直しても発火しない。
+  // 検知が弱かったのではなく、材料が届いていなかった。
+  //
+  // 埋まるのは Linux の eBPF 経路だけ。inotify フォールバックは
+  // 「誰が触ったか」を報告しないし、Windows/macOS の現行コレクタは
+  // PID すら持たない。取れないときは空にする —— 空は「不明」であって
+  // 「誰でもない」ではない。
+  string username       = 10;
+
   enum FileAction {
     FILE_ACTION_UNSPECIFIED = 0;
     FILE_ACTION_CREATE      = 1;
@@ -136,6 +181,11 @@ message FileEvent {
     FILE_ACTION_DELETE      = 3;
     FILE_ACTION_RENAME      = 4;
     FILE_ACTION_EXECUTE     = 5;
+    // 読み取り。`file_collector_linux.go` が機微ファイル (/etc/shadow など) に
+    // 張る IN_ACCESS 監視が出す。**この値が無かったので、読み取り監査の信号は
+    // すべて UNSPECIFIED としてサーバに届いていた** —— 書き込みとも、対応表に
+    // 無いだけの操作とも区別が付かない状態だった。
+    FILE_ACTION_ACCESS      = 6;
   }
 }
 
@@ -157,6 +207,22 @@ message NetworkEvent {
   string country_code   = 13; // GeoIP enriched server-side
   ThreatIntelHit threat_intel = 14;
 
+  // 接続した利用者。FileEvent.username と同じ理由で要る。
+  // Linux は eBPF の net_event が uid を持つ。Windows / macOS は PID から
+  // 解決する。取れないときは空。
+  string username       = 15;
+
+  // 接続したプロセスの実体のパス。process_name は Linux では 16 バイトで切れた comm、
+  // Windows の ETW 経路では空のことがあり、**だれでも名乗れる名前**でしかない。
+  // 宛先の振る舞い（C2 ビーコン等）をプロセスで除外するにはパスが要る（2026-10-23）。
+  // 取れないときは空。
+  string image_path     = 16;
+
+  // 接続の長さ（ミリ秒）。EVENT_TYPE_NETWORK_CLOSE のときだけ入る。
+  // bytes_sent / bytes_recv はこの間の合計なので、時間の窓で数える検知
+  // （持ち出しの 10 分窓）は、これで窓に入る分を見積もる。0 は「不明」。
+  uint64 duration_ms    = 17;
+
   enum NetworkDirection {
     NETWORK_DIRECTION_UNSPECIFIED = 0;
     NETWORK_DIRECTION_INBOUND     = 1;
@@ -173,6 +239,14 @@ message DnsEvent {
   uint32 pid            = 4;
   string process_name   = 5;
   bool is_suspicious    = 6; // DGA detection, homograph, etc.
+
+  // 問い合わせた利用者。
+  //
+  // **Linux では原理的に埋まらない。** dns_collector.go は AF_PACKET で
+  // ワイヤ上のフレームを読むので、PID も uid も観測できない（DNSEvent.pid
+  // すら 0 のまま）。プロセスに紐付けるには eBPF か nf_conntrack 経由の
+  // 別センサーが要る。Windows / macOS は PID を持つので解決できる。
+  string username       = 7;
 }
 
 // ─── Registry Event (Windows) ─────────────────────────────────
@@ -184,6 +258,15 @@ message RegistryEvent {
   RegistryAction action = 4;
   uint32 pid            = 5;
   string process_name   = 6;
+  // 書いた利用者（DOMAIN\user）。FileEvent.username と同じ扱い —— 取れない
+  // ときは空で、空は「不明」であって「誰でもない」ではない。
+  //
+  // 1.4.57 までは pid も利用者名も送っていなかった（P4-14）。ETW の
+  // Kernel-Registry は「ヘッダが 0 で来るので書き手が分からない」とされて
+  // いたが、それは GPL の golang-etw を使っていた頃の制約で、自前の受信層
+  // （internal/platform/windows/etw）は EVENT_HEADER.ProcessId を全プロバイダで
+  // 埋めている。RegNotifyChangeKeyValue の経路は書き手を報告しないので空のまま。
+  string username       = 7;
 
   enum RegistryAction {
     REGISTRY_ACTION_UNSPECIFIED = 0;
@@ -256,6 +339,14 @@ message ImageLoadEvent {
   string signature_status = 5; // valid|invalid|unsigned|expired|unknown
   string signer         = 6; // signing subject, when available
   FileHashes hashes     = 7;
+  // process_image_path is the full path of the process that loaded the module
+  // (Sysmon EID7 `Image`). Empty = unknown (agents before 1.4.52, or the process
+  // could not be resolved); the server then falls back to process_name.
+  string process_image_path = 8;
+  // 読み込んだ側のプロセスの利用者（Windows は DOMAIN\user、Linux は
+  // /etc/passwd の名前）。FileEvent.username と同じ扱い —— 空は「不明」。
+  // 1.4.57 までは送っていなかった（P4-14）。
+  string username           = 9;
 }
 
 // ─── Script Content Event (PowerShell ScriptBlock / AMSI) ─────
@@ -308,7 +399,15 @@ message Event {
 message EventBatch {
   string agent_id       = 1;
   repeated Event events = 2;
-  uint64 sequence_id    = 3; // monotonic, for dedup
+  // sequence_id は通の ID（B13）。新しい agent の transport は送る直前に
+  // 通ごとの乱数 ID を入れ、退避に戻しても同じ値のまま送り直す:
+  //   bit 63  transport が付けた ID の印（これが無い値は古い agent の番号で、
+  //           プロセスごとに 0 から数え、割った通どうしで同じになる。照合に使わない）
+  //   bit 62  受領数が届く前にストリームが切れて送り直した通の印。サーバは
+  //           この通だけを既に保存した ID と照合し、保存済みなら数えるだけにする
+  // 新しい欄にしなかったのは、退避（protojson）を古い agent が読めるように
+  // するため（知らない欄があると古い agent は退避を捨てる）。
+  uint64 sequence_id    = 3;
   Platform platform     = 4;
 
   // acks は、直前に実行したサーバコマンドの結果。イベント送信に相乗りさせる。

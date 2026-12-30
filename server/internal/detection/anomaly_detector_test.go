@@ -30,8 +30,22 @@ func TestStatAnomaly_WelfordBaseline(t *testing.T) {
 	}
 }
 
+// ★**2026-11-17 に意味が変わった。** z の段階（2/3/4σ）はそのままだが、
+// その前に方向と跳ね幅の門を通る（`deviationIsWorthReporting`）。
+//
+// この基準値（平均 4・標準偏差 2）では跳ね幅の下限が
+// `max(3×4, 4+10) = 14` なので、**4σ の点（12）より上にある。** つまりこの
+// 基準値では段階を踏み分けられない —— 段階そのものは
+// `anomaly_direction_and_jump_test.go` の
+// `TestTheZScoreTiersAreUnchangedOnceThroughTheGate`（平均 10・標準偏差 10）で
+// 固定している。ここで測るのは **z は今までどおり計算されること**と、
+// **門に落ちたら異常にならないこと**。
+//
+// 以前この表は `{-4, -4.0, true, "critical"}` を期待していた（負方向で critical）。
+// 実測で、それが UEBA 異常の 58.6% を占め、「毎分 6 回の利用者が 5 回になった」を
+// critical と呼んでいたので、期待を変えた。
 func TestStatAnomaly_ZScoreThresholds(t *testing.T) {
-	// baseline [2,4,6] → mean=4, stddev=2
+	// baseline [2,4,6] → mean=4, stddev=2。跳ね幅の下限は 14。
 	cases := []struct {
 		value     float64
 		wantZ     float64
@@ -39,10 +53,11 @@ func TestStatAnomaly_ZScoreThresholds(t *testing.T) {
 		wantSever string
 	}{
 		{4, 0, false, "low"},
-		{8, 2.0, true, "medium"}, // (8-4)/2
-		{10, 3.0, true, "high"},  // (10-4)/2
-		{12, 4.0, true, "critical"},
-		{-4, -4.0, true, "critical"}, // negative direction, |z|=4
+		{8, 2.0, false, "low"},      // z=2 だが 3 倍（12）に届かない
+		{10, 3.0, false, "low"},     // z=3 だが 3 倍に届かない
+		{12, 4.0, false, "low"},     // 3 倍は満たすが +10 に届かない（+8）
+		{14, 5.0, true, "critical"}, // 3 倍かつ +10 を満たす
+		{-4, -4.0, false, "low"},    // 下向きは異常としない
 	}
 	for _, tc := range cases {
 		d := NewStatAnomalyDetector()
@@ -84,23 +99,39 @@ func TestStatAnomaly_UnknownKey(t *testing.T) {
 }
 
 // TestStatAnomaly_ZeroVariance documents the behaviour when all samples are
-// identical: a higher value is capped at z=5 (critical), an equal or LOWER
-// value is not flagged.
+// identical: a higher value is capped at z=5, an equal or LOWER value is not
+// flagged.
+//
+// ★**2026-11-17**: 分散 0 でも跳ね幅の下限は通す。以前は `6`（+1 件）で
+// critical になっていた —— 分散 0 の指標はこの艦隊に実在し
+// （`ec2-user` の `dns_query_count` は毎分ちょうど 6 回）、+1 件で critical を
+// 出すとそれだけで週 100 件規模になる。
 func TestStatAnomaly_ZeroVariance(t *testing.T) {
 	d := NewStatAnomalyDetector()
 	feed(d, "u", "m", 5, 5, 5) // stddev 0
 
-	high := d.CheckAnomaly("u", "m", 6)
+	// +1 件では 3 倍（15）に届かない。z は 5 に当たるが異常にはしない。
+	plus1 := d.CheckAnomaly("u", "m", 6)
+	if plus1.IsAnomaly {
+		t.Errorf("分散 0 の基準値に +1 件で異常としている: %+v", plus1)
+	}
+	if plus1.ZScore != 5.0 {
+		t.Errorf("分散 0 のときの z の当て方が変わっている: %+v", plus1)
+	}
+
+	// 3 倍かつ +10 を満たせば、今までどおり critical。
+	high := d.CheckAnomaly("u", "m", 50)
 	if !high.IsAnomaly || high.Severity != "critical" || high.ZScore != 5.0 {
 		t.Errorf("higher value over zero-variance baseline should be critical z=5: %+v", high)
 	}
+
 	eq := d.CheckAnomaly("u", "m", 5)
 	if eq.IsAnomaly {
 		t.Errorf("equal value should not be anomalous: %+v", eq)
 	}
 	low := d.CheckAnomaly("u", "m", 4)
 	if low.IsAnomaly {
-		t.Errorf("lower value over zero-variance baseline is not flagged (documented quirk): %+v", low)
+		t.Errorf("lower value over zero-variance baseline is not flagged: %+v", low)
 	}
 }
 
@@ -138,15 +169,31 @@ func TestAnomalyDetector_CalcZScore(t *testing.T) {
 	if z := d.calcZScore(0, 4, 2); math.Abs(z-(-2.0)) > floatEps {
 		t.Errorf("(0-4)/2 should be -2.0, got %v", z)
 	}
-	// Zero stddev, higher value → flagged above the threshold.
-	if z := d.calcZScore(9, 5, 0); z <= zScoreThreshold {
-		t.Errorf("zero-variance higher value should exceed threshold, got %v", z)
+	// Zero stddev, slightly higher value → NOT flagged.
+	//
+	// **この期待は反転させました。** 以前はゼロ分散で actual > avg なら無条件に
+	// zScoreThreshold+1 を返していたので、5 回が 9 回になっただけで発報しました。
+	// ばらつきが観測されていないのは「揺れない」ではなく「まだ揺れが出ていない」
+	// ことが多く、実機では通常プロセスを毎時 異常として報告し続けていました
+	// （sh / ps / pgrep が 24 時間で 920 件）。いまは標準偏差に √平均 を下限として
+	// 敷くので、5 → 9 は z≈1.8 に収まります。
+	if z := d.calcZScore(9, 5, 0); z > zScoreThreshold {
+		t.Errorf("zero-variance で少し増えただけでは発報しないこと: got %v", z)
 	}
-	// Zero stddev, equal/lower value → 0.
+	// ただし桁違いに増えたら、ゼロ分散でも捕まえること。
+	if z := d.calcZScore(50, 5, 0); z <= zScoreThreshold {
+		t.Errorf("zero-variance でも大きな急増は発報すること: got %v", z)
+	}
+	// Zero stddev, equal value → 0.
 	if z := d.calcZScore(5, 5, 0); z != 0 {
 		t.Errorf("zero-variance equal value should be 0, got %v", z)
 	}
-	if z := d.calcZScore(3, 5, 0); z != 0 {
-		t.Errorf("zero-variance lower value should be 0, got %v", z)
+	// 下振れは発報しないこと。
+	//
+	// 以前はここを「ちょうど 0」で見ていました。いまは実測が平均を下回った分だけ
+	// 負の z が出ます（統計的にはそちらが正しく、呼び出し側は z > 閾値 でしか
+	// 発報しないので挙動は変わりません）。**見るべきは「発報しないこと」**です。
+	if z := d.calcZScore(3, 5, 0); z > zScoreThreshold {
+		t.Errorf("zero-variance lower value should not fire, got %v", z)
 	}
 }

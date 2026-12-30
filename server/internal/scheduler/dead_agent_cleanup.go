@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/edr-platform/server/internal/store"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
 )
@@ -76,13 +77,26 @@ func (d *DeadAgentCleanup) cleanup(ctx context.Context) {
 		}
 	}
 
-	// 3. For extended-offline agents (>24h but <30 days), create dedup alerts
+	// 3. For extended-offline agents (>24h but <30 days), alert once per outage.
+	//
+	// **1 回の停止につき 1 件。** 最後の連絡（last_seen）より後に作った通知が
+	// あれば、状態を問わず（人が閉じた後も）作り直さない。端末が戻れば last_seen が
+	// 進むので、次に止まったときはまた 1 件出る。
+	//
+	// ★**件名では照合しない。** 以前は英語の件名（agent offline）で探していたが、
+	// 作る件名は日本語なので一度も当たらず、api の起動のたびに台数分が増えた
+	// （検証 EC2 で 14 日に 144 件、2026-12-26 実測）。
 	rows, err := d.pool.Query(ctx,
-		`SELECT id::text, hostname
-		 FROM agents
-		 WHERE status = 'offline'
-		   AND last_seen < NOW() - INTERVAL '24 hours'
-		   AND last_seen > NOW() - INTERVAL '30 days'
+		`SELECT ag.id::text, ag.hostname
+		 FROM agents ag
+		 WHERE ag.status = 'offline'
+		   AND ag.last_seen < NOW() - INTERVAL '24 hours'
+		   AND ag.last_seen > NOW() - INTERVAL '30 days'
+		   AND NOT EXISTS (
+		       SELECT 1 FROM alerts al
+		        WHERE al.agent_id = ag.id
+		          AND al.source = 'dead_agent_cleanup'
+		          AND al.created_at > ag.last_seen)
 		 LIMIT 50`,
 	)
 	if err != nil {
@@ -99,34 +113,14 @@ func (d *DeadAgentCleanup) cleanup(ctx context.Context) {
 			continue
 		}
 
-		// Check for existing dedup alert in last 24h
-		var existingCount int
-		err := d.pool.QueryRow(ctx,
-			`SELECT COUNT(*) FROM alerts
-			 WHERE title LIKE '%agent offline%'
-			   AND description LIKE '%' || $1 || '%'
-			   AND created_at > NOW() - INTERVAL '24 hours'`,
-			hostname,
-		).Scan(&existingCount)
-		if err != nil {
-			fail(ctx, err, "デッドエージェントクリーンアップ: 既存アラート確認失敗",
-				"hostname", hostname)
-			continue
-		}
-
-		if existingCount > 0 {
-			// Alert already exists within 24h, skip
-			continue
-		}
-
 		// Insert new alert
 		title := fmt.Sprintf("エージェント長時間オフライン: %s", hostname)
 		desc := fmt.Sprintf("エージェント %s が24時間以上オフラインです。確認が必要です。", hostname)
 
 		var alertID string
 		err = d.pool.QueryRow(ctx,
-			`INSERT INTO alerts (agent_id, title, description, severity, status)
-			 VALUES ($1, $2, $3, 5, 'open')
+			`INSERT INTO alerts (rule_key, agent_id, title, description, severity, status, source, tenant_id)
+			 VALUES ('detector:dead_agent_cleanup', $1::uuid, $2, $3, 5, 'open', 'dead_agent_cleanup', `+store.AlertTenantFromAgentSQL("$1::uuid")+`)
 			 RETURNING id::text`,
 			agentID, title, desc,
 		).Scan(&alertID)

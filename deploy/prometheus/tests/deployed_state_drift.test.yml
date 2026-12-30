@@ -1,0 +1,195 @@
+# EDRDeployedStateDrift / EDRDriftCheckStale の検査。
+#
+# **鳴る側と鳴らない側の両方**を固定する。実測 (2026-11-12、検証 EC2): 1 日で
+# 3 つの層（作業ツリー・Prometheus のファイル・api のルールパック）がずれ、
+# どれも人が道具を走らせたときにだけ見つかった。
+rule_files:
+  - ../rules/edr-infra-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ── 反映の作業中に一時的にずれる（2 時間）→ 鳴らない ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_ok{check="config", job="node", instance="node-exporter:9100"}'
+        values: '1 0x120 1x420'
+    alert_rule_test:
+      - eval_time: 8h
+        alertname: EDRDeployedStateDrift
+        exp_alerts: []
+
+  # ── ずれたまま（6 時間を超える）→ 鳴る ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_ok{check="config", job="node", instance="node-exporter:9100"}'
+        values: '1 0x540'
+    alert_rule_test:
+      - eval_time: 5h
+        alertname: EDRDeployedStateDrift
+        exp_alerts: []
+      - eval_time: 8h
+        alertname: EDRDeployedStateDrift
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              check: config
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "反映状態が main とずれています（config）"
+              description: "config の検査が 6 時間以上ずれを報告しています。 config = 作業ツリーの設定・api が読むルールパック・Prometheus が読むファイル、 build = api / ingestion / detection のイメージの世代、 bindmount = ファイル単体の bind mount がホストとずれていないか（台帳 P4-25）、 agentauth = 端末向け REST（heartbeat）の認証が enforce で効いているか （`scripts/agent-rest-auth-drift.sh`。migrate や認証無しに戻ると鳴る）。 中身は `journalctl -u edr-drift-check -n 50`、手で測るなら `scripts/config-drift.sh` / `scripts/service-build-drift.sh`。 **main で直した警報ルール・検知ルールが、ここでは効いていません。**"
+
+  # ── 検査が毎時走っている → Stale は鳴らない ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_last_run_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '0+60x480'
+    alert_rule_test:
+      - eval_time: 8h
+        alertname: EDRDriftCheckStale
+        exp_alerts: []
+
+  # ── 検査が止まった（時刻が進まない）→ 3 時間＋15 分で鳴る ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_last_run_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '0x300'
+    alert_rule_test:
+      - eval_time: 3h10m
+        alertname: EDRDriftCheckStale
+        exp_alerts: []
+      - eval_time: 3h30m
+        alertname: EDRDriftCheckStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "反映状態のずれの検査が 3 時間以上走っていません"
+              description: "edr-drift-check.timer が 1 時間ごとに書くはずの textfile が 3h 30m 0s 更新されていません。この間、 EDRDeployedStateDrift は**鳴りません**。 `systemctl status edr-drift-check.timer edr-drift-check.service` と `journalctl -u edr-drift-check -n 50` を見てください。"
+
+  # ── textfile ごと消えた（系列が途中で無くなる）→ Missing が鳴る。Stale は黙る ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_last_run_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '0+60x60 _x120'
+    alert_rule_test:
+      - eval_time: 1h10m
+        alertname: EDRDriftCheckMetricsMissing
+        exp_alerts: []
+      - eval_time: 1h40m
+        alertname: EDRDriftCheckStale
+        exp_alerts: []
+      - eval_time: 1h40m
+        alertname: EDRDriftCheckMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "反映状態のずれの検査の指標が消えました（textfile が無い・読めない）"
+              description: "以前は取れていた kizashi_drift_* が今は取れていません。この間、 EDRDeployedStateDrift と EDRDriftCheckStale は**どちらも鳴りません**。 /var/lib/edr-drift/edr_drift.prom があるか、node-exporter の node_textfile_scrape_error、`journalctl -u edr-drift-check -n 50` を見てください。 意図して外したなら、この警報は 30 日で消えます。"
+
+  # ── 一度も書かれていない（タイマーを入れていないホスト）→ Missing は鳴らない ──
+  - interval: 1m
+    input_series:
+      - series: 'up{job="node", instance="node-exporter:9100"}'
+        values: '1x120'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: EDRDriftCheckMetricsMissing
+        exp_alerts: []
+
+  # ── 反映の遅れ: 6 日 → 鳴らない／8 日のまま 1 時間 → 鳴る ──
+  - interval: 1h
+    input_series:
+      - series: 'kizashi_drift_deploy_lag_seconds{service="api", job="node", instance="node-exporter:9100"}'
+        values: '518400x3'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: EDRDeployLagging
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_deploy_lag_seconds{service="api", job="node", instance="node-exporter:9100"}'
+        values: '691200x90'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: EDRDeployLagging
+        exp_alerts: []
+      - eval_time: 75m
+        alertname: EDRDeployLagging
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: api
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "api が main から 7 日以上遅れています"
+              description: "api の動いている版には、main に入って 8d 0h 0m 0s たつ server/ の変更が入っていません。 同じ SHA で api / ingestion / detection を焼き直して入れ替え、 `scripts/service-build-drift.sh --expect <SHA>` で確かめてください。"
+
+
+  # ── EDRDeployedStateDriftProblem: 問題ごとの見分け ─────────────────────
+  # ★**これが 2026-12-09 に測れなかったもの。** 集約の警報は 12-03 から firing の
+  # ままで、#2347 が未読込になっても値が動かなかった（NG の文面の時刻だけが
+  # 差し替わった）。id ごとに出れば、入れ替わりは**別の系列**として鳴る。
+
+  # 反映の作業中に一時的に出た id（2 時間）→ 鳴らない
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_problem{check="config", id="38fb1416", job="node", instance="node-exporter:9100"}'
+        values: '1x120 _x420'
+    alert_rule_test:
+      - eval_time: 8h
+        alertname: EDRDeployedStateDriftProblem
+        exp_alerts: []
+
+  # ★問題が入れ替わる: 古い id が 7 時間続いた後に別の id に替わる。
+  # **替わった直後は新しい id の for がまだ満ちていない**ので、鳴っているのは
+  # 古い id の分だけではなく「0 件」になる —— これが「新しく壊れた」を
+  # 取り逃がさない形である（集約の警報なら値が動かず、何も起きない）。
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_problem{check="config", id="38fb1416", job="node", instance="node-exporter:9100"}'
+        values: '1x420 _x400'
+      - series: 'kizashi_drift_problem{check="config", id="9a0b1c2d", job="node", instance="node-exporter:9100"}'
+        values: '_x420 1x400'
+    alert_rule_test:
+      # 7 時間目: 古い id だけが鳴っている
+      - eval_time: 7h
+        alertname: EDRDeployedStateDriftProblem
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              check: config
+              id: 38fb1416
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "ずれが 6 時間続いています（config / 問題 38fb1416）"
+              description: >-
+                config の検査が同じ NG を 6 時間以上出し続けています。 id は NG の文面から作った目印で、**問題が入れ替わればこの警報が 新しく鳴ります**（EDRDeployedStateDrift は鳴り続けたままで動きません）。 文面は `journalctl -u edr-drift-check -n 80 | grep 問題の id=` に id ごと出ています。手で測るなら `scripts/config-drift.sh`。
+              runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrdeployedstatedriftproblem"
+      # 入れ替わって 2 時間: 古い id は消え、新しい id はまだ for を満たさない
+      - eval_time: 9h
+        alertname: EDRDeployedStateDriftProblem
+        exp_alerts: []
+      # 新しい id が 6 時間続いたら、**別の警報として**鳴る
+      - eval_time: 13h
+        alertname: EDRDeployedStateDriftProblem
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              check: config
+              id: 9a0b1c2d
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "ずれが 6 時間続いています（config / 問題 9a0b1c2d）"
+              description: >-
+                config の検査が同じ NG を 6 時間以上出し続けています。 id は NG の文面から作った目印で、**問題が入れ替わればこの警報が 新しく鳴ります**（EDRDeployedStateDrift は鳴り続けたままで動きません）。 文面は `journalctl -u edr-drift-check -n 80 | grep 問題の id=` に id ごと出ています。手で測るなら `scripts/config-drift.sh`。
+              runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrdeployedstatedriftproblem"

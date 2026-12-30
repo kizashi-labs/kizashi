@@ -23,3 +23,12 @@ export function m<T>(mock: T): T {
   if (!USE_MOCK) return (Array.isArray(mock) ? [] : {}) as T
   return mock
 }
+
+/**
+ * A fixed display value that has no data source yet: shown as-is only when
+ * USE_MOCK is true, otherwise `fallback` (default '—', i.e. 未計測).
+ * Use for stat cards on backend-pending pages whose numbers were hardcoded.
+ */
+export function mockValue(value: string, fallback = '—'): string {
+  return USE_MOCK ? value : fallback
+}

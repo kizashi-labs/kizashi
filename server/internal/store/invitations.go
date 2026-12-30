@@ -113,15 +113,17 @@ func (s *InvitationStore) Accept(ctx context.Context, invitationID string) error
 	return err
 }
 
-// ListPending returns all pending (non-accepted, non-expired) invitations.
-func (s *InvitationStore) ListPending(ctx context.Context) ([]Invitation, error) {
+// ListPending returns pending (non-accepted, non-expired) invitations of one
+// tenant. tenantID が空なら全テナント（運用者だけが使う。呼び手が決める）。
+func (s *InvitationStore) ListPending(ctx context.Context, tenantID string) ([]Invitation, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, email, role, COALESCE(tenant_id::text, ''),
 		       COALESCE(invited_by::text, ''),
 		       expires_at, accepted_at, created_at
 		FROM user_invitations
 		WHERE accepted_at IS NULL AND expires_at > NOW()
-		ORDER BY created_at DESC`)
+		  AND ($1 = '' OR tenant_id = NULLIF($1, '')::uuid)
+		ORDER BY created_at DESC`, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -148,8 +150,13 @@ func (s *InvitationStore) ListPending(ctx context.Context) ([]Invitation, error)
 	return invitations, nil
 }
 
-// Delete removes an invitation by ID (revoke).
-func (s *InvitationStore) Delete(ctx context.Context, id string) error {
-	_, err := s.pool.Exec(ctx, "DELETE FROM user_invitations WHERE id = $1", id)
-	return err
+// Delete removes an invitation by ID (revoke). tenantID が空でなければ、その
+// テナントの招待だけに届きます（別テナントの招待は found=false）。
+func (s *InvitationStore) Delete(ctx context.Context, tenantID, id string) (found bool, err error) {
+	tag, err := s.pool.Exec(ctx,
+		"DELETE FROM user_invitations WHERE id::text = $1 AND ($2 = '' OR tenant_id = NULLIF($2, '')::uuid)", id, tenantID)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }

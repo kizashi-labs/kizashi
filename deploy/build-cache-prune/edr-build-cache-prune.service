@@ -1,0 +1,41 @@
+# docker のビルドキャッシュを決まった基準で片付け、結果を node-exporter の
+# textfile に書く。edr-build-cache-prune.timer が 1 日 1 回起こす。
+# 警報は edr-infra-alerts.yml の edr_build_cache。
+#
+# これは **crontab に手で入っていた日次の剪定を置き換えるもの**である
+# （`0 4 * * * docker builder prune -af --filter until=48h`、記録は
+# ~/docker-prune.log）。前のものと違うのは 3 つ:
+#   1. 量の上限（第 2 段）がある —— 年齢だけでは配布の焼き込みに追いつかなかった
+#   2. 実機確認の印を見る（印があれば第 1 段を見送る）
+#   3. 指標を出すので、止まっていたら警報が鳴る（ログファイルは誰も読まなかった）
+#
+# 持ち主・作業ツリー・出力先は install.sh が drop-in（…service.d/repo.conf）に書く。
+[Unit]
+Description=EDR ビルドキャッシュの剪定（1 日 1 回）
+Documentation=file:///usr/local/lib/edr/build-cache-prune.sh
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+Environment=EDR_BUILD_CACHE_OUT=/var/lib/edr-drift/edr_build_cache.prom
+# 第 1 段。最後に使われてから 48 時間たったものだけ（前の cron と同じ下限）。
+Environment=MIN_AGE_HOURS=48
+# 第 2 段の歯止め。★これが今までに無かったもの。年齢を見ないので、配布で
+# 一気に焼いた直後でも効く（2026-11-20〜22 は 48 時間以内に 20GB 以上できた）。
+#
+# ★**20GB → 12GB に下げた（2026-12-08）。** 上限は第 2 段の引き金なので、20GB だと
+# 第 1 段（48h 以上）の後に下回ってしまい、そこで止まっていた —— 実測では 22.02 GB の
+# うち 4.45 GB しか減らず、ディスクが 69% で張り付いていた。12GB にしたら実際に
+# 11.23 GB 減り、70% → 64% になった（同日 12:52Z）。**ただし止まった段は 24h では
+# なく 3h** —— 床の 1 つ上なので余裕は見込みより小さい。根拠と、これ以上下げられない
+# 理由（床の 1 時間に焼きたてが 6.55 GB 載る）は本体の冒頭。
+Environment=MAX_USED_SPACE=12GB
+# 印があって全部見送ったときは 3 で抜ける。失敗ではないので systemd には成功として
+# 見せる（見送りは指標の側で出す）。それ以外の失敗は失敗として残す。
+SuccessExitStatus=3
+ExecStart=/bin/bash /usr/local/lib/edr/build-cache-prune.sh apply edr-build-cache-prune.timer
+UMask=0022
+NoNewPrivileges=yes
+PrivateTmp=yes
+TimeoutStartSec=30min

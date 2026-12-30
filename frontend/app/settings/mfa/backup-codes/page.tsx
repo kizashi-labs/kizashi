@@ -118,7 +118,7 @@ export default function MFABackupCodesPage() {
   }
 
   return (
-    <div className="min-h-screen bg-gray-900 p-6">
+    <div className="print-light min-h-screen bg-gray-900 p-6">
       <div className="max-w-2xl mx-auto space-y-6">
 
         {/* Header */}
@@ -126,7 +126,7 @@ export default function MFABackupCodesPage() {
           <div className="flex items-center gap-3">
             <Link
               href="/settings"
-              className="text-gray-400 hover:text-white text-sm transition-colors"
+              className="print:hidden text-gray-400 hover:text-white text-sm transition-colors"
             >
               &larr; 設定に戻る
             </Link>

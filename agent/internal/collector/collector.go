@@ -40,6 +40,10 @@ type ProcessEvent struct {
 	IntegrityLevel string // Sigma IntegrityLevel
 	// Windows logon session ID as the Sysmon hex LUID (e.g. "0x3e7" = SYSTEM).
 	LogonID string // Sigma LogonId
+	// Windows の作業ディレクトリ（PEB から読む。末尾は `\`）。ISO などの別ドライブを
+	// 作業ディレクトリにした LOLBIN を選ぶ SigmaHQ ルールが使う（台帳 P4-38）。
+	// プロセスを開く前に終わったときは空。
+	CurrentDirectory string // Sigma CurrentDirectory
 	// The parent process, resolved on the endpoint by ParentResolver (parent.go)
 	// while the parent is still alive, and filled centrally from PPID. A sensor
 	// that gets the parent from the kernel alongside the child may set these
@@ -47,6 +51,10 @@ type ProcessEvent struct {
 	// child was observed. See parent.go for why ppid alone was never enough.
 	ParentName  string // Sigma ParentImage (basename)
 	ParentImage string // Sigma ParentImage (full path)
+	// 祖先の系統（先頭が親、以降が上流）。**深さ 1 の親では区別できない
+	// 誤検知があるために足した** —— AWS SSM Patch Manager の IMDS アクセスは
+	// curl の 3 段上にしか SSM が出てこない。parent.go の Ancestry を参照。
+	AncestorImages []string // Sigma AncestorImages
 	// Container containment, derived from /proc on Linux (container.go). Zero
 	// when the process is not in a container, or on a platform where the agent
 	// cannot tell. container_name / image_name are not here: they are runtime
@@ -64,6 +72,12 @@ type FileEvent struct {
 	PID         uint32
 	ProcessName string
 	FileSize    int64
+	// Username は操作した利用者。取れないときは空。
+	//
+	// **空は「不明」であって「誰でもない」ではない。** 埋まるのは eBPF 経路
+	// だけで、inotify フォールバックは「誰が触ったか」を報告しない。
+	// サーバの UEBA はこれが空だとイベントを入口で捨てる。
+	Username string
 }
 
 type NetworkEvent struct {
@@ -80,6 +94,20 @@ type NetworkEvent struct {
 	PID         uint32
 	ProcessName string
 	Hostname    string
+	// Closed は接続の終わりを表す。BytesSent / BytesRecv にはその接続の合計が
+	// 入る。サーバへは EVENT_TYPE_NETWORK_CLOSE（network とは別の種別）で送る ——
+	// network を 1 接続 1 件で数える検知を二重に数えさせないため。
+	// false は接続の始まり（Linux の eBPF 経路では SYN の瞬間で、通信量は 0）。
+	Closed bool
+	// Duration は接続の長さ（Closed のときだけ）。BytesSent / BytesRecv はこの間の
+	// 合計なので、サーバが時間の窓で数えるときに要る。
+	Duration time.Duration
+	// Username は接続した利用者。取れないときは空。
+	Username string
+	// ImagePath は接続したプロセスの実体のパス。ProcessName は Linux では 16 バイトで
+	// 切れた comm、Windows の ETW 経路では空で、**だれでも名乗れる名前**でしかない。
+	// 振る舞い（C2 ビーコン等）をプロセスで除外するにはパスが要る。取れないときは空。
+	ImagePath string
 }
 
 type DNSEvent struct {
@@ -90,6 +118,13 @@ type DNSEvent struct {
 	Answers     []string
 	PID         uint32
 	ProcessName string
+	// Username は問い合わせた利用者。
+	//
+	// Linux の dns_collector.go は AF_PACKET でワイヤ上のフレームを読むため、
+	// パケットには PID も uid も載っていない。拾った直後に送信元ポートの
+	// ソケットの持ち主をカーネルに聞いて埋める（dns_owner.go）。ソケットが
+	// 既に閉じていれば空のまま。
+	Username string
 }
 
 type RegistryEvent struct {
@@ -101,6 +136,9 @@ type RegistryEvent struct {
 	Action      string // create|modify|delete|query
 	PID         uint32
 	ProcessName string
+	// Username は書いた利用者。取れないときは空（FileEvent.Username と同じ）。
+	// ETW の経路だけが埋まる。RegNotifyChangeKeyValue は書き手を報告しない。
+	Username string
 }
 
 type AuthEvent struct {
@@ -131,15 +169,20 @@ type AuthEvent struct {
 
 // ImageLoadEvent records a module/DLL load (for DLL side-loading detection).
 type ImageLoadEvent struct {
-	ID              string
-	Timestamp       time.Time
-	ImagePath       string // loaded module/DLL
-	PID             uint32
-	ProcessName     string
-	Signed          bool
-	SignatureStatus string // valid|invalid|unsigned|expired|unknown
-	Signer          string
-	Hashes          FileHashes
+	ID          string
+	Timestamp   time.Time
+	ImagePath   string // loaded module/DLL
+	PID         uint32
+	ProcessName string
+	// ProcessImagePath は読み込んだ側のプロセスの実体（フルパス）。空 = 不明。
+	// Sigma の image_load ルールは Image（読み込んだ側）で除外を書く（FillLoaderImage）。
+	ProcessImagePath string
+	Signed           bool
+	SignatureStatus  string // valid|invalid|unsigned|expired|unknown
+	Signer           string
+	Hashes           FileHashes
+	// Username は読み込んだ側のプロセスの利用者。取れないときは空。
+	Username string
 }
 
 // ScriptContentEvent records deobfuscated script content (PowerShell

@@ -35,6 +35,23 @@ type MemoryFinding struct {
 	// "low entropy"**, and nothing downstream may read it as such.
 	Entropy float64 `json:"entropy"`
 	Reason  string  `json:"reason"`
+	// Module names the file behind a file-backed region (an image or mapping):
+	// the lower-cased base name ("clr.dll"), the path as the OS reports it, and,
+	// on Windows, the region's offset from the image base. Empty for unbacked
+	// regions and when the OS would not say. The server tells a runtime's own
+	// writable code (.NET Framework's clr.dll makes a page of itself RWX) from a
+	// patched security DLL (amsi.dll, ntdll.dll) by this — without it both are
+	// the same anonymous "RWX, file-backed" shape.
+	Module       string `json:"module,omitempty"`
+	ModulePath   string `json:"module_path,omitempty"`
+	ModuleOffset string `json:"module_offset,omitempty"` // "0x3000"
+
+	// jitShaped marks a region that has the V8 JIT's own shape: a private
+	// anonymous RWX mapping ("rwxp", no pathname) in a process whose
+	// executable — read from /proc/<pid>/exe, which the process cannot rename —
+	// is the node runtime. It is not sent; shouldEmitMemoryFinding drops it
+	// unless the content scan matched (see isJITRuntimeImage).
+	jitShaped bool
 }
 
 // maxRegionScanBytes caps how much of a suspicious memory region is read and
@@ -146,7 +163,18 @@ type MemoryScanStats struct {
 
 	// SkippedGone — 走査するまでに終了していた PID の数。
 	// **正常です。** 見えていないことではありません。
-	SkippedGone        int
+	SkippedGone int
+
+	// SkippedProtected — 断られたが OS の保護プロセス（PPL）だった PID の数
+	// （Windows のみ）。**数えはするが、failed にはしない。**
+	//
+	// 実測（2026-11-16、ENDPOINT-01 に SYSTEM で問い合わせ）: 開けなかった 12 件は
+	// **12 件すべて保護プロセス**だった —— csrss×3・smss・services・wininit
+	// (0x61)、System・Registry (0x72)、SecurityHealthService・svchost 1 本
+	// (0x51)、MsMpEng・MpDefenderCoreService (0x31)。これを SkippedUnreadable に
+	// 入れていたので、**Windows の端末は全台が恒常的に telemetry_mode=failed**
+	// だった。
+	SkippedProtected   int
 	RegionsExamined    int // memory regions inspected across all processes
 	RegionsYARAScanned int // regions whose bytes were read and YARA-scanned
 	BytesYARAScanned   int64
@@ -198,8 +226,13 @@ func (s MemoryScanStats) report() {
 		telemetry.Set(memScanSensor, telemetry.ModeFailed,
 			"プロセスを1件も列挙できませんでした")
 	case s.SkippedUnreadable > 0:
+		// ★**文言を変えた（2026-11-16）。** 旧版は保護プロセスまで数えて
+		// 「開けなかったプロセス N 件 / 列挙 M 件」と送っていた。サーバの
+		// 劣化アラートはその旧い文言を「保護プロセス込みの数」として
+		// 読み飛ばすので、**この文言を旧い形に戻さないこと**
+		// （server/internal/scheduler/agent_health_alerter.go）。
 		telemetry.Set(memScanSensor, telemetry.ModeFailed,
-			fmt.Sprintf("開けなかったプロセス %d 件 / 列挙 %d 件",
+			fmt.Sprintf("保護されていないのに開けなかったプロセス %d 件 / 列挙 %d 件",
 				s.SkippedUnreadable, s.ProcessesEnumerated))
 	default:
 		// 直ったら赤も消します。**直らない赤は、赤でないのと同じです。**
@@ -216,6 +249,7 @@ func (s MemoryScanStats) LogArgs() []any {
 		"skipped_allowlisted", s.SkippedAllowlisted,
 		"skipped_unreadable", s.SkippedUnreadable,
 		"skipped_gone", s.SkippedGone,
+		"skipped_protected", s.SkippedProtected,
 		"regions_examined", s.RegionsExamined,
 		"regions_yara_scanned", s.RegionsYARAScanned,
 		"yara_bytes", s.BytesYARAScanned,
@@ -251,6 +285,12 @@ func shouldEmitMemoryFinding(f MemoryFinding) bool {
 	if f.YARAMatched {
 		return true
 	}
+	// The V8 JIT's code space, in a process whose executable is node but whose
+	// name is not (see isJITRuntimeImage). Dropped only here, after the
+	// content scan: a curated YARA hit in the same region still reports above.
+	if f.jitShaped {
+		return false
+	}
 	if f.RWX {
 		return f.Size >= minRWXAlertBytes
 	}
@@ -262,6 +302,11 @@ func shouldEmitMemoryFinding(f MemoryFinding) bool {
 // unbacked-executable memory (JIT compilers / managed runtimes), to limit false
 // positives. Holds both Linux /proc/comm names and lowercased Windows image
 // names so both scanners can share it.
+//
+// On Linux a comm match is not enough on its own: the comm is self-reported,
+// so the executable must also be one of memoryScanAllowlistImages. On Windows
+// the name is the image file name from the process snapshot, which the
+// process cannot rename after creation.
 var memoryScanAllowlist = map[string]bool{
 	"chrome": true, "chromium": true, "firefox": true, "msedge": true,
 	"node": true, "java": true, "mono": true, "wine": true, "wineserver": true,
@@ -291,6 +336,100 @@ func isMemoryScanAllowlisted(name string) bool {
 	return false
 }
 
+// memoryScanAllowlistImages are the executable base names (from
+// /proc/<pid>/exe) of the runtimes memoryScanAllowlist names on Linux. The
+// Linux scanner skips a process only when its comm is on memoryScanAllowlist
+// AND its executable is one of these (see isMemoryScanAllowlistedImage).
+//
+// The base name differs from the comm for some of them: mono runs as
+// mono-sgen, Firefox ships firefox-bin next to the firefox wrapper, Discord's
+// binary is capitalised, a distro chromium may be chromium-browser, and
+// Next.js's "next-server" is node. Measured on the verification EC2
+// (2026-12-18): the only allowlisted processes there were "node" and
+// "next-server (v", both /usr/local/bin/node. The others are the runtimes'
+// install layouts, not measured on an endpoint.
+var memoryScanAllowlistImages = map[string]bool{
+	"chrome": true, "chromium": true, "chromium-browser": true,
+	"firefox": true, "firefox-bin": true, "msedge": true,
+	"node": true, "nodejs": true, "java": true, "mono": true, "mono-sgen": true,
+	"wine": true, "wine64": true, "wineserver": true, "dotnet": true,
+	"code": true, "discord": true, "Discord": true, "slack": true,
+}
+
+// isMemoryScanAllowlistedImage reports whether exe — the target of
+// /proc/<pid>/exe — is one of the allowlisted runtimes.
+//
+// Why the executable: the comm that isMemoryScanAllowlisted reads is
+// self-reported. Any process can call prctl(PR_SET_NAME, "node") or write
+// /proc/self/comm, and before this check that alone exempted it from the whole
+// memory scan — RWX and unbacked regions and the YARA content scan. The kernel
+// sets exe at execve and the process cannot change it afterwards.
+//
+// The path must be absolute and outside the world-writable directories, and
+// not a memfd, so dropping /tmp/node or exec'ing a memfd named node does not
+// buy the exemption. Unlike isJITRuntimeImage, a "(deleted)" executable is
+// accepted: a package upgrade (openjdk, Chrome's .deb) unlinks the binary
+// under every running JVM or browser, and refusing it would bring their JIT
+// regions back as findings until restart. Deleting the file gains an attacker
+// nothing they would not get by leaving it in place. A binary named like a
+// runtime elsewhere still passes: that is the residual gap, the same one
+// isJITRuntimeImage has.
+func isMemoryScanAllowlistedImage(exe string) bool {
+	exe = strings.TrimSuffix(exe, " (deleted)")
+	if !strings.HasPrefix(exe, "/") || strings.HasPrefix(exe, "/memfd:") {
+		return false
+	}
+	for _, d := range worldWritableDirs {
+		if strings.HasPrefix(exe, d) {
+			return false
+		}
+	}
+	i := strings.LastIndexByte(exe, '/')
+	return memoryScanAllowlistImages[exe[i+1:]]
+}
+
+// jitRuntimeImages are executable base names (from /proc/<pid>/exe) of runtimes
+// whose JIT keeps its code space in private anonymous RWX memory. Only node is
+// here, because only node was measured to need it — see isJITRuntimeImage.
+var jitRuntimeImages = map[string]bool{"node": true, "nodejs": true}
+
+// worldWritableDirs are directories any local user can drop a file into. An
+// executable there that merely calls itself "node" is not the runtime.
+var worldWritableDirs = []string{"/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/"}
+
+// isJITRuntimeImage reports whether exe — the target of /proc/<pid>/exe — is the
+// node runtime, for the purpose of telling V8's JIT code space from injected
+// code.
+//
+// Why the executable and not the name: node renames itself. /proc/<pid>/comm,
+// which isMemoryScanAllowlisted reads, is whatever the program last set with
+// process.title / prctl(PR_SET_NAME), truncated to 15 bytes. Measured on the
+// verification EC2 (2026-11-19〜12-18, all /usr/local/bin/node in docker
+// builds of the frontend): "npm install", "npm install @ne", "npm install esl",
+// "npm run build", "next-build (v16" and "MainThread" (tsc's type-check
+// process) — 936 RWX findings and 296 sev-7 alerts, all the same two
+// regions, every one private anonymous "rwxp": 0x3b000 bytes (241,664) and
+// about 509 MiB (534,249,472 / 534,511,616, V8's code range), zero YARA hits.
+// The kernel sets exe at execve; the process cannot change it afterwards.
+//
+// The path must be absolute, still present (not "(deleted)") and outside the
+// world-writable directories, so dropping /tmp/node does not buy the
+// exemption. A binary elsewhere named node still would: that is the residual
+// gap, narrower than the comm-based allowlist, which any process can join by
+// renaming itself.
+func isJITRuntimeImage(exe string) bool {
+	if !strings.HasPrefix(exe, "/") || strings.HasSuffix(exe, " (deleted)") {
+		return false
+	}
+	for _, d := range worldWritableDirs {
+		if strings.HasPrefix(exe, d) {
+			return false
+		}
+	}
+	i := strings.LastIndexByte(exe, '/')
+	return jitRuntimeImages[exe[i+1:]]
+}
+
 // classifyRegion returns the reason string for a suspicious executable region.
 func classifyRegion(rwx, unbacked bool) string {
 	switch {
@@ -299,7 +438,11 @@ func classifyRegion(rwx, unbacked bool) string {
 	case unbacked:
 		return "非バック実行領域（反射型DLL/floating codeの可能性）"
 	default:
-		return "RWX private実行領域（インジェクションの可能性）"
+		// Writable + executable but file-backed: an image (DLL) or a mapped file
+		// whose code page was made writable at run time — a hook, a patch, or a
+		// runtime that rewrites its own code. It used to read "RWX private", which
+		// is the opposite of what it is (private memory is the unbacked case above).
+		return "RWXのファイル裏付けあり実行領域（DLL/マップのコード書き換えの可能性）"
 	}
 }
 
@@ -336,7 +479,31 @@ const (
 	skipGone
 	// skipDenied — 開こうとして断られました。**この中は見ていません。**
 	skipDenied
+	// skipProtected — 断られたが、OS の保護プロセス（PPL）でした。
+	// **SYSTEM でも開けないのが OS の設計で、どの Windows でも同じです。**
+	// skipDenied に入れると、全 Windows 端末が恒常的に failed になり、
+	// 本当に見えていない端末がその中に埋もれます（P1-22 項目 6）。
+	skipProtected
 )
+
+// countSkip は走査できなかった理由を数え、飛ばしたなら true を返す。
+// OS ごとの走査ループで同じ振り分けを書き写さないため、ここに 1 つだけ置く。
+func (s *MemoryScanStats) countSkip(r skipReason) bool {
+	switch r {
+	case skipDenied:
+		// **開こうとして断られました。** この中は見ていません。
+		s.SkippedUnreadable++
+	case skipGone:
+		// 走査するまでに終了していました。**正常です。**
+		s.SkippedGone++
+	case skipProtected:
+		// OS の保護プロセス。数えるが、見えていない端末の印にはしない。
+		s.SkippedProtected++
+	default:
+		return false
+	}
+	return true
+}
 
 // classifySkip maps an open error to the reason.
 //

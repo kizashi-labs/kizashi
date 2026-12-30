@@ -18,7 +18,8 @@
  * 使い方: node scripts/check-mock-guards.mjs
  */
 import { readdirSync, readFileSync, statSync } from 'node:fs'
-import { join, relative } from 'node:path'
+import { join, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const ROOT = new URL('..', import.meta.url).pathname
 const SCAN_DIRS = ['app', 'components', 'lib', 'hooks']
@@ -74,55 +75,93 @@ function unguardedRefs(line) {
   return (rest.match(MOCK_REF) ?? []).filter(n => !ALLOWLIST.has(n))
 }
 
-const problems = []
+/**
+ * 1 ファイル分のソースを調べ、ガードされていない参照を返す。
+ *
+ * **行は /\r?\n/ で割る。** 以前は '\n' で割っていたので、CRLF のファイルでは
+ * 各行の末尾に '\r' が残った。JS の `.` は '\r' に一致せず、`$` は（m フラグ
+ * 無しでは）文字列の末尾にしか一致しないので、`//.*$` は '\r' の手前で止まって
+ * **一度も一致しなかった** —— CRLF のファイルではコメントがまるごと検査対象に
+ * なり、モックを消した理由を書いた註が「ガードされていない参照」として出ていた
+ * (#1201。app/threat-intelligence/fusion/page.tsx は index 上で CRLF)。
+ *
+ * ブロックコメント（`/* ... *\/`、複数行にまたがるものを含む）も落とす。
+ */
+export function scanSource(text, name = '<source>') {
+  const out = []
+  const lines = text.split(/\r?\n/)
+  // MOCK_X の宣言ブロックの中は「モックを組み立てている」ので参照を許す。
+  // ブレース/角括弧の収支で宣言の終わりを判定する。
+  let declDepth = 0
+  let inDecl = false
+  let inBlockComment = false
 
-for (const dir of SCAN_DIRS) {
-  let files
-  try {
-    files = walk(join(ROOT, dir))
-  } catch {
-    continue // 存在しないディレクトリは黙って飛ばす
-  }
-  for (const file of files) {
-    const lines = readFileSync(file, 'utf8').split('\n')
-    // MOCK_X の宣言ブロックの中は「モックを組み立てている」 so 参照を許す。
-    // ブレース/角括弧の収支で宣言の終わりを判定する。
-    let declDepth = 0
-    let inDecl = false
+  lines.forEach((line, i) => {
+    let code = line
+    if (inBlockComment) {
+      const end = code.indexOf('*/')
+      if (end === -1) return
+      code = code.slice(end + 2)
+      inBlockComment = false
+    }
+    code = code.replace(/\/\*.*?\*\//g, '')
+    const open = code.indexOf('/*')
+    if (open !== -1) {
+      code = code.slice(0, open)
+      inBlockComment = true
+    }
+    code = code.replace(/\/\/.*$/, '')
 
-    lines.forEach((line, i) => {
-      const code = line.replace(/\/\/.*$/, '')
+    if (!inDecl && DECL_START.test(code)) {
+      inDecl = true
+      declDepth = 0
+    }
 
-      if (!inDecl && DECL_START.test(code)) {
-        inDecl = true
-        declDepth = 0
+    if (!inDecl && !/^\s*(import|export)\b/.test(code)) {
+      for (const ref of unguardedRefs(code)) {
+        out.push(`${name}:${i + 1}: ${ref} — ${line.trim()}`)
       }
+    }
 
-      if (!inDecl && !/^\s*(import|export)\b/.test(code)) {
-        for (const name of unguardedRefs(code)) {
-          problems.push(`${relative(ROOT, file)}:${i + 1}: ${name} — ${line.trim()}`)
-        }
+    if (inDecl) {
+      for (const ch of code) {
+        if (ch === '{' || ch === '[' || ch === '(') declDepth++
+        else if (ch === '}' || ch === ']' || ch === ')') declDepth--
       }
-
-      if (inDecl) {
-        for (const ch of code) {
-          if (ch === '{' || ch === '[' || ch === '(') declDepth++
-          else if (ch === '}' || ch === ']' || ch === ')') declDepth--
-        }
-        if (declDepth <= 0) inDecl = false
-      }
-    })
-  }
+      if (declDepth <= 0) inDecl = false
+    }
+  })
+  return out
 }
 
-if (problems.length > 0) {
-  console.error(
-    `\nガードされていない MOCK_* 参照が ${problems.length} 件あります。\n` +
-    `本番ビルド (NEXT_PUBLIC_USE_MOCK != 'true') でモックが描画されます。\n` +
-    `lib/mock.ts の m() / mockOr() を通すか、USE_MOCK で明示的に分岐してください。\n\n` +
-    problems.map(p => '  ' + p).join('\n') + '\n'
-  )
-  process.exit(1)
+function main() {
+  const problems = []
+  for (const dir of SCAN_DIRS) {
+    let files
+    try {
+      files = walk(join(ROOT, dir))
+    } catch {
+      continue // 存在しないディレクトリは黙って飛ばす
+    }
+    for (const file of files) {
+      problems.push(...scanSource(readFileSync(file, 'utf8'), relative(ROOT, file)))
+    }
+  }
+
+  if (problems.length > 0) {
+    console.error(
+      `\nガードされていない MOCK_* 参照が ${problems.length} 件あります。\n` +
+      `本番ビルド (NEXT_PUBLIC_USE_MOCK != 'true') でモックが描画されます。\n` +
+      `lib/mock.ts の m() / mockOr() を通すか、USE_MOCK で明示的に分岐してください。\n\n` +
+      problems.map(p => '  ' + p).join('\n') + '\n'
+    )
+    process.exit(1)
+  }
+
+  console.log('MOCK_* はすべてガードされています')
 }
 
-console.log('MOCK_* はすべてガードされています')
+// テストから import されたときは走らせない。
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+  main()
+}

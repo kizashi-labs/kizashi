@@ -1,0 +1,166 @@
+name: Agent Windows Build (kernel prevention/tamper)
+
+# Builds the Windows kernel-driver agent variant
+# (edr-agent-windows-amd64-prevention.exe) with `-tags prevention` and ships it
+# to downloads/. The Linux counterpart is agent-ebpf.yml; this is the same shape
+# for the same reason.
+#
+# ★ **この版は、KizashiPrevention ドライバがロードされていなければ既定ビルドと
+# 同じ挙動になる。** prevention / tamper / credential-access のどのサービスも、
+# ドライバの制御デバイスを開けなければログを出して戻るだけで、実行はブロックしない。
+# 現時点でドライバをロードできるのは testsigning を有効にしたホストだけで、本番署名は
+# EV 証明書と Partner Center の Attestation 待ちである
+# （docs/ops/Windowsドライバ本番署名 調達ランブック.md）。
+#
+# **したがって、このワークフローが緑になっても「Windows で実行前防御が効いている」
+# ことにはならない。** 効いているかは端末側のハートビートで見る:
+# protection.Detect() が Reason に "KizashiPrevention driver not loaded" を載せて
+# observe を返すので、防御版が入っているのにドライバが無い端末は既定ビルドの端末と
+# 区別できる（agent/internal/protection/detect_windows_prevention.go）。
+#
+# それでも今この経路を作るのは、Linux 側で学んだことがあるため:
+#
+#   1. **dispatch 専用の配布は静かに陳腐化する。** agent-ebpf.yml は手動実行だけ
+#      だった時期に downloads/ のバイナリが3週間止まり、外形からは分からなかった。
+#      配布物が「存在してインストールもできる」ことと「最新である」ことは別。
+#   2. **署名が来た日に経路を作り始めると、最も圧力の高い瞬間に未検証の配線を
+#      投入することになる。** 経路を先に通しておけば、そのとき新しいのはドライバだけ。
+#   3. variant を持つ配布物が無いと、防御版を入れた端末が自己更新で既定ビルドへ
+#      静かに落ちる（#681 が塞いだ穴）。名前が先に要る。
+#
+# ci.yml から分けてあるのは agent-ebpf.yml と同じ理由（重い E2E/Trivy を巻き込まない）。
+# ただし eBPF 版と違い、これは ubuntu からのクロスコンパイルで済む（prevention の
+# Windows 実装は純 Go + syscall で、WDK もドライバのビルドも要らない）。ドライバ自体の
+# ビルドは agent-driver-windows.yml が別に持つ。
+
+# ここは **打ち切らない**（cancel-in-progress: false）。
+#
+# このワークフローはビルドしたバイナリを downloads/ に git add / commit / push する。
+# 途中で切ると、コミット済みだが push 前、あるいは push のリトライ中といった中途半端な
+# 状態で終わる。同時に 2 本走れば同じブランチへの push が競合する。直列化だけして、
+# 始まった実行は最後まで走らせる（agent-ebpf.yml と同じ）。
+# ── 2026-12-15 から、ここは「焼けること」を確かめるだけで、配らない ──────────
+#
+# 以前はここで焼いた物を main の downloads/ にコミットし、リリースの組み立て
+# （scripts/release/prepare-remote.sh）はそれを取り出して配っていた。いまは
+# prepare が同じ SHA から scripts/release/build-forced.sh で焼く。理由は 2 つ:
+#
+#   1. main のコミットが太る（強制版 2 本で 2 週間 84 コミット。リポジトリ 5.2 GB）
+#   2. このジョブはホストのランナーでしか動かないので、Actions の予算が切れている
+#      間は強制版が焼かれず、**次の版を組めなかった**（2026-12-14〜。1.4.59 が最後）
+#
+# ★**焼く手順は build-forced.sh と同じにしてある。片方だけ変えないこと。**
+#   配る物を焼くのはあちら。ここが落ちたら、あちらも落ちる。
+
+on:
+  workflow_dispatch: {}
+
+  push:
+    branches: [main]
+    paths:
+      - 'agent/**'
+      - 'proto/**'
+      # 版は server/VERSION から焼く（下の「版の出どころ」）。版上げの PR は agent/ を
+      # 触らないので、これが無いと強制版だけ前の版の名前のまま残り、次の版の
+      # 一覧に載せられない（実測 2026-11-04: 1.4.37 の版上げ #1733 で走らず、
+      # downloads/ の強制版は main.version=1.4.36 のままだった）。
+      - 'server/VERSION'
+      - '.github/workflows/agent-windows-prevention.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows-prevention:
+    name: Build edr-agent-windows-amd64-prevention.exe
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read # 2026-12-15 から配らない（コミットしない）
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: agent/go.mod
+          cache-dependency-path: agent/go.sum
+
+      # vet を build の前に置く。コンパイルは通るが明らかに壊れているコードを
+      # 配布物にしないため。`-tags prevention` の windows パッケージは
+      # ci.yml のクロスビルド行列（tags: ""）には入っていないので、ここと
+      # verify-prevention-build.yml 以外に検査する場所が無い。
+      - name: Vet the prevention variant
+        working-directory: agent
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: go vet -tags prevention ./...
+
+      - name: Build the prevention variant
+        working-directory: agent
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: |
+          # ★**版を焼き込む。** #1656 が `agent-ebpf.yml` に入れたのと同じ理由だが、
+          # **`-prevention` はさらに直接的**：この名前は `server/Dockerfile` が
+          # 焼かないので（実測 2026-10-27: イメージが作る 13 名に含まれない）、
+          # Seed に上書きされることがなく、**ここで commit した実体がそのまま
+          # 端末へ配られる**。
+          #
+          # 版が無いと端末は `0.1.0`（agent/cmd/agent/main.go の既定値）を名乗り、
+          # api は配っている版を提示するので update-check が毎回同じ実体を提示する。
+          # 端末側は同じ実体を 3 回試して `attempts_exhausted` で中止し、**以後
+          # その端末には更新が入らない**（agent/internal/updater の maxApplyAttempts。
+          # 2026-10-01 に RHEL 機が 4 日間これで止まった形）。
+          #
+          # 版の出どころは `agent-ebpf.yml` と同じ `server/VERSION`。ずれると
+          # 提示する版と配る中身がずれる。
+          VERSION="$(tr -d '[:space:]' < ../server/VERSION)"
+          [ -n "$VERSION" ] || { echo "::error::server/VERSION が空です"; exit 1; }
+          echo "焼き込む版: $VERSION"
+          go build -tags prevention -ldflags="-s -w -X main.version=${VERSION}" \
+            -o edr-agent-windows-amd64-prevention.exe ./cmd/agent/...
+          ls -la edr-agent-windows-amd64-prevention.exe
+          # 焼けたことを確かめる。**`-X` は存在しないシンボルへ渡しても黙って通る**
+          # ので、読み返すまで分からない（`release.yml` が大文字の `main.Version`
+          # で実際に踏んでいた。#1656）。`go version -m` は buildinfo を読むだけで
+          # **実行しない** —— Windows のバイナリをランナーで起動せずに確かめられる。
+          info="$(go version -m edr-agent-windows-amd64-prevention.exe)"
+          case "$info" in
+            *"-X main.version=${VERSION}"*) echo "版が焼けています: ${VERSION}" ;;
+            *) echo "::error::版が焼けていません。この実体はそのまま端末へ配られるので、端末は 0.1.0 を名乗り続けます"
+               echo "$info"
+               exit 1 ;;
+          esac
+          go version -m edr-agent-windows-amd64-prevention.exe | grep -- '-ldflags'
+
+      # 「防御版として焼いたつもりが既定ビルドだった」を配る前に落とす。
+      #
+      # buildvariant.Name はビルドタグで選ばれる定数なので、タグの指定を取り違えると
+      # 静かに "" になる（そして自己更新は既定ビルドを引き、防御は永久に入らない）。
+      # 実行ファイルは windows 用でここでは動かせないので、同じタグ構成で
+      # 定数だけを linux 向けにビルドして読み出す……ことはできない
+      # （名前は GOOS で決まる）。代わりに、焼いたバイナリの中にその文字列が
+      # 実在することを見る。-ldflags="-s -w" はシンボルを落とすが文字列は残る。
+      - name: Assert the binary really is the prevention variant
+        working-directory: agent
+        run: |
+          if ! grep -qa 'KizashiPrevention' edr-agent-windows-amd64-prevention.exe; then
+            echo "::error title=防御版になっていません::焼いたバイナリに KizashiPrevention の参照がありません。-tags prevention が効いていない可能性があります（既定ビルドを prevention 版として配ると、防御が入っていないことが外形から分かりません）。"
+            exit 1
+          fi
+          echo "OK: prevention 版のシンボル参照を確認しました"
+
+      # ★**落ちても job を止めない**（理由は agent-ebpf.yml の同じ段。artifact は
+      # 便宜で、2026-12-15 からは配る経路でもない）。
+      - name: Upload artifact
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: agent-windows-amd64-prevention
+          path: agent/edr-agent-windows-amd64-prevention.exe

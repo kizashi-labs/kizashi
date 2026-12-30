@@ -1,0 +1,12 @@
+-- 605: ingestion（edr_ingest）に license_info の読み取りを許す。
+--
+-- ingestion の Enroll は Free プランの台数の上限を見る（license/free_seats.go）。
+-- そのために license_info の plan と agent_limit を読むが、560 で作った
+-- edr_ingest にはこの表の権限が無かった。本番の compose は ingestion を
+-- edr_ingest で繋ぐので、**読めずに 42501 になり、fail-open で全部通していた**
+-- —— 上限は手元の所有者の接続でだけ効いて、本番では効かない形だった
+-- （#2516 のレビュー指摘）。
+--
+-- 読むのは 3 列だけなので列で許す。organization_name・license_key・features
+-- などは ingestion に要らない。
+GRANT SELECT (id, plan, agent_limit, user_limit) ON license_info TO edr_ingest;

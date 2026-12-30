@@ -61,6 +61,19 @@ import os
 import subprocess
 import sys
 
+# **手元（Windows の cp932）でも読める形で出す。** 既定のままだと日本語の
+# 書き出しで UnicodeEncodeError になり、**検査の中身ではなく環境のせいで落ちる**
+# （通ったのに非ゼロで終わるので「手元で回したら赤だった」と読めてしまう）。
+#
+# ★**共通モジュールに出せない。** CI は `python3 -I` で流すので、兄弟モジュールの
+#   import が通らない（`-I` は `-P` を含む。実測 2026-11-16: ModuleNotFoundError）。
+#   この 6 行の重複はそのための形である。まとめないこと。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):
+        pass
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # (名前, スクリプト, 適用するときの引数, 見るだけのときの引数)

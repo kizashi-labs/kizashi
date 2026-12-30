@@ -5,6 +5,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/edr-platform/server/internal/srcscan"
 )
 
 // 出すと決めたアラートが出なかった分は、背景処理の失敗と混ぜないこと。
@@ -64,7 +66,7 @@ func TestAlertDroppedRecordsWhatItWasGoingToRaise(t *testing.T) {
 	if at < 0 {
 		t.Fatal("AlertDropped の定義が見つかりません")
 	}
-	body := string(src)[at:]
+	body := srcscan.Code(src[at:])
 	if end := strings.Index(body, "\n}\n"); end > 0 {
 		body = body[:end]
 	}

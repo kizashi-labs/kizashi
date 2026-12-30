@@ -53,7 +53,7 @@ export function MobileBottomNav({ onSearchOpen }: { onSearchOpen: () => void }) 
   return (
     <>
       {/* ── Bottom tab bar ─────────────────────────────────── */}
-      <nav className="md:hidden fixed bottom-0 inset-x-0 z-50 bg-[#0a1628] border-t border-[#1e2d42] flex items-stretch safe-bottom">
+      <nav className="md:hidden print:hidden fixed bottom-0 inset-x-0 z-50 bg-[#0a1628] border-t border-[#1e2d42] flex items-stretch safe-bottom">
 
         {BOTTOM_ITEMS.map(({ href, label, icon: Icon }) => {
           const active = isActive(href)

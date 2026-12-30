@@ -9,6 +9,8 @@ package api
 import (
 	"context"
 
+	"github.com/edr-platform/server/internal/api/handlers"
+	"github.com/edr-platform/server/internal/auth"
 	tenantcrypto "github.com/edr-platform/server/internal/crypto"
 	"github.com/edr-platform/server/internal/detection"
 	"github.com/edr-platform/server/internal/email"
@@ -32,6 +34,8 @@ type NoncoreDeps struct {
 	Commit                 string
 	Version                string
 	UpdateLatestVersion    string
+	AgentBinDir            string
+	AgentRules             *handlers.AgentRulesHandler
 	Dispatcher             *notification.Dispatcher
 	UserPrefsStore         *store.UserPreferencesStore
 	DbURL                  string
@@ -41,6 +45,7 @@ type NoncoreDeps struct {
 	FrontendURL            string
 	ApiKeyStore            *store.APIKeyStore
 	NotifPrefStore         *store.NotificationPrefStore
+	EmailNotifier          handlers.TestSender
 	BaseURL                string
 	SuppressionStore       *store.SuppressionStore
 	QuarantineStore        *store.QuarantineStore
@@ -52,7 +57,12 @@ type NoncoreDeps struct {
 	AnthropicKey           string
 	Nc                     *nats.Conn
 	Pool                   *pgxpool.Pool
+	UserCache              *auth.UserStatusCache
+	AuditStore             *store.AuditStore
+	IssueToken             func(userID, role, tenantID string) (string, error)
 }
 
-// WireNoncore はこの版では何もしない。
-func (h *Handlers) WireNoncore(_ context.Context, _ NoncoreDeps) {}
+// WireNoncore がこの版で繋ぐのは、署名済みルールバンドルの配布だけ。
+func (h *Handlers) WireNoncore(_ context.Context, d NoncoreDeps) {
+	h.setAgentRules(d.AgentRules)
+}

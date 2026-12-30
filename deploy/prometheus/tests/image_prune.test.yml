@@ -1,0 +1,219 @@
+# edr_image_prune の 5 本の検査（EDRImagePruneStale / Skipped / Untracked /
+# NotKeepingUp / MetricsMissing）。
+#
+# **鳴る側と鳴らない側の両方**を固定する。閾値だけ書いた試験は、式を
+# 「常に真」に壊しても緑のままになる。
+#
+# 背景: 道具（scripts/ec2-image-prune.sh）は 2026-11 からあったのに、**起こす人が
+# 居なかった**。手で打った実績は 11-05 に 78 タグ/24GB、11-25 に 63 タグ/9GB、
+# 12-02 に 133 タグ/18GB で、最後の回はディスクが 74% で DiskSpaceLow が鳴っていた
+# （片付けて 65%）。deploy/image-prune/ のタイマーで日次にしたので、この 4 本は
+# 「タイマーが効いているか」を見る。ディスクそのものは DiskSpaceLow（70%）/
+# EDRDiskSpaceLow（80%）が別に見ている。
+#
+# ★**発火を期待する試験では interval を 1m にすること。** サンプルの間隔を 5 分より
+# 広げると系列が失効して途切れ、`for:` の計時がそのたびにリセットされるので、
+# **閾値を超えていても永久に鳴らない**（2026-11-23 に build_cache 側で 2 件空振りした）。
+# `for:` の長い Skipped（24h）だけ 4m にしてサンプル数を抑えている —— 失効幅 5m の
+# 内側なら計時は途切れる。**5m 以上に広げないこと。**
+rule_files:
+  - ../rules/edr-infra-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ── Stale: 毎日走っている（遅れが 1 日で一定）→ 鳴らない ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_image_prune_last_run_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '-86400+60x400'
+    alert_rule_test:
+      - eval_time: 6h
+        alertname: EDRImagePruneStale
+        exp_alerts: []
+
+  # ── Stale: 止まった（時刻が進まない）→ 3 日を超えてから 1 時間で鳴る ──
+  # 閾値をまたいだ直後は for: 1h が残っているのでまだ鳴らない。そこを押さえる。
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_image_prune_last_run_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '-259200x90'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: EDRImagePruneStale
+        exp_alerts: []
+      - eval_time: 1h30m
+        alertname: EDRImagePruneStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "イメージの片付けが 3 日以上走っていません"
+              description: "日次で書くはずの /var/lib/edr-drift/edr_image_prune.prom が 3d 1h 30m 0s 更新されていません。この間イメージは 積もり続けます（配布のある週は 1 週間で 133 タグ・18GB、2026-12-02 実測）。 `systemctl status edr-image-prune.timer edr-image-prune.service` と `journalctl -u edr-image-prune -n 50` を見てください。"
+
+  # ── Skipped: ★1 回だけ見送った（指標はラッチ）→ 鳴らない ──
+  # **この指標は次の走行まで 1 のまま残る。** 書き換えるのは日次の走行だけなので、
+  # 「半日で 0 に戻る」系列は実際の生産者を模していない（最初はそう書いていて、
+  # Codex に指摘された。2026-12-02）。タイマーは 05:41 ＋ 最大 10 分の揺れなので、
+  # **1 回の見送りでも 1 が 24h10m 続きうる** —— そこを `for: 24h` で鳴らすと誤報に
+  # なるので 36h にしてある。この事例はその境界を押さえる。
+  # 24h10m（＝1451 分）まで 1 を続け、そこで次の走行が 0 を書く。
+  - interval: 4m
+    input_series:
+      - series: 'kizashi_image_prune_skipped{job="node", instance="node-exporter:9100"}'
+        values: '1x363 0x60'
+    alert_rule_test:
+      # 24 時間を超えても鳴らない（ここが `for: 24h` だと鳴ってしまう）
+      - eval_time: 24h5m
+        alertname: EDRImagePruneSkipped
+        exp_alerts: []
+      - eval_time: 30h
+        alertname: EDRImagePruneSkipped
+        exp_alerts: []
+
+  # ── Skipped: 2 回続けて見送った（48 時間 1 のまま）→ 36h で鳴る ──
+  - interval: 4m
+    input_series:
+      - series: 'kizashi_image_prune_skipped{job="node", instance="node-exporter:9100"}'
+        values: '1x800'
+    alert_rule_test:
+      - eval_time: 35h
+        alertname: EDRImagePruneSkipped
+        exp_alerts: []
+      - eval_time: 37h
+        alertname: EDRImagePruneSkipped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "イメージの片付けが 2 日続けて、印のせいで見送られています"
+              description: "実機確認の印（~/edr-platform/.verify-in-progress）があるため apply を 2 回続けて見送っています（指標は次の走行まで 1 のまま残るので、36 時間 続いたということは 2 回以上見送られたということです）。作業が終わって いるなら `scripts/verify-marker.sh show` で期限を見て、切れていれば `expire` を通してください。**印は rm しないこと**（CLAUDE.md）。"
+
+  # ── NotKeepingUp: 日次が効いていて候補が数タグ → 鳴らない ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_image_prune_candidates{job="node", instance="node-exporter:9100"}'
+        values: '6x500'
+    alert_rule_test:
+      - eval_time: 7h
+        alertname: EDRImagePruneNotKeepingUp
+        exp_alerts: []
+
+  # ── NotKeepingUp: 閾値ちょうど（100）では鳴らない（> なので） ──
+  # 境界を押さえる。>= に壊すとここが赤になる。
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_image_prune_candidates{job="node", instance="node-exporter:9100"}'
+        values: '100x500'
+    alert_rule_test:
+      - eval_time: 7h
+        alertname: EDRImagePruneNotKeepingUp
+        exp_alerts: []
+
+  # ── NotKeepingUp: 12-02 に実際に見た 133 タグが 6 時間続く → 鳴る ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_image_prune_candidates{job="node", instance="node-exporter:9100"}'
+        values: '133x500'
+    alert_rule_test:
+      - eval_time: 5h
+        alertname: EDRImagePruneNotKeepingUp
+        exp_alerts: []
+      - eval_time: 6h30m
+        alertname: EDRImagePruneNotKeepingUp
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "消せるイメージが 133 タグ溜まっています"
+              description: "日次の片付けが効いていれば候補は数タグずつにしかなりません。100 を超えて 6 時間続くのは、走っていないか、走っても消せていないということです。 `journalctl -u edr-image-prune -n 50` と `scripts/ec2-image-prune.sh list` を見てください。目安として 133 タグで 18GB でした（2026-12-02 実測）。"
+
+  # ── MetricsMissing: 取れていた系列が消えた → 15 分で鳴る ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_image_prune_last_run_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '-86400+60x120 _x60'
+    alert_rule_test:
+      - eval_time: 2h5m
+        alertname: EDRImagePruneMetricsMissing
+        exp_alerts: []
+      # 系列は 120 分で止まる。失効幅 5m を足して 125 分から「無い」になり、
+      # for: 15m で 140 分が最短。**ちょうど 140 分では取りこぼす**ので余裕を見る
+      # （既存の build_cache 側も同じ理由で 20 分の余裕を置いている）。
+      - eval_time: 2h35m
+        alertname: EDRImagePruneMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              job: node
+              instance: node-exporter:9100
+              severity: warning
+            exp_annotations:
+              summary: "イメージの片付けの指標が取れなくなりました"
+              description: "以前は取れていた kizashi_image_prune_* が今は取れていません。この間、 EDRImagePruneStale も EDRImagePruneNotKeepingUp も**鳴りません**。 /var/lib/edr-drift/edr_image_prune.prom があるか、node-exporter の node_textfile_scrape_error を見てください。 意図して外したなら、この警報は 30 日で消えます。"
+
+  # ── MetricsMissing: 一度も取れていなければ鳴らない（新規導入の直後） ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_image_prune_candidates{job="node", instance="node-exporter:9100"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: EDRImagePruneMetricsMissing
+        exp_alerts: []
+
+  # ── Untracked: 対象外が無い（0）→ 鳴らない ──
+  # これが通らないと、「常に真」に壊した式を捕まえられない。
+  - interval: 4m
+    input_series:
+      - series: 'kizashi_image_prune_untracked_tags{job="node", instance="node-exporter:9100"}'
+        values: '0x700'
+    alert_rule_test:
+      - eval_time: 40h
+        alertname: EDRImagePruneUntracked
+        exp_alerts: []
+
+  # ── Untracked: 1 タグでも鳴る（有無の問題）。ただし **1 回の観測では鳴らない** ──
+  # ★`for: 36h` の境界。**24h10m（1 回の観測がラッチで残る最長）では鳴らない**こと
+  # を押さえる —— ここが通らないなら `for:` が日次の揺れより短く、焼いた直後の
+  # 一時的なタグで誤報する（Codex の指摘、2026-12-09）。
+  - interval: 4m
+    input_series:
+      - series: 'kizashi_image_prune_untracked_tags{job="node", instance="node-exporter:9100"}'
+        values: '1x700'
+    alert_rule_test:
+      - eval_time: 24h10m
+        alertname: EDRImagePruneUntracked
+        exp_alerts: []
+      - eval_time: 37h
+        alertname: EDRImagePruneUntracked
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "片付けの基準の外に edr-platform のイメージが 1 タグあります"
+              description: "scripts/ec2-image-prune.sh の REPO_PREFIXES のどれにも当たらない edr-platform 系のタグがあります。**その分は何世代でも溜まり続け、 候補 0 として見えません**（2026-12-09 に updater が 94 タグ溜まって いたのがこの形）。`scripts/ec2-image-prune.sh list` が接頭辞の一覧を 出すので、足りない接頭辞を REPO_PREFIXES に加えてください。"
+
+  # ── Untracked: 実際に見た 94 タグ（updater、2026-12-09） ──
+  - interval: 4m
+    input_series:
+      - series: 'kizashi_image_prune_untracked_tags{job="node", instance="node-exporter:9100"}'
+        values: '94x700'
+    alert_rule_test:
+      - eval_time: 37h
+        alertname: EDRImagePruneUntracked
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "片付けの基準の外に edr-platform のイメージが 94 タグあります"
+              description: "scripts/ec2-image-prune.sh の REPO_PREFIXES のどれにも当たらない edr-platform 系のタグがあります。**その分は何世代でも溜まり続け、 候補 0 として見えません**（2026-12-09 に updater が 94 タグ溜まって いたのがこの形）。`scripts/ec2-image-prune.sh list` が接頭辞の一覧を 出すので、足りない接頭辞を REPO_PREFIXES に加えてください。"

@@ -20,21 +20,30 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from mutate import Harness  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _anchors import raise_ceiling  # noqa: E402
+
 GATE = 'server/internal/api/handlers/answered_with_a_value_test.go'
 SKIP = 'server/internal/api/handlers/skipped_row_test.go'
 
 CASES = [
     # ── 上限そのもの ───────────────────────────────────────────────────────
-    (GATE, '\tanswerAssignCeiling = 4', '\tanswerAssignCeiling = 10',
-     'assign の上限を 0 から上げる'),
-    (GATE, '\tanswerReturnCeiling = 13', '\tanswerReturnCeiling = 20',
-     'return の上限を 0 から上げる'),
-    (GATE, '\tanswerContinueCeiling = 75', '\tanswerContinueCeiling = 400',
-     'continue の上限を実測から上げる'),
-    (GATE, '\tanswerNilErrCeiling = 0', '\tanswerNilErrCeiling = 5',
-     'nil を error の位置に置く箇所の上限を上げる'),
-    (SKIP, 'const silentSkipCeiling = 0', 'const silentSkipCeiling = 30',
-     '黙って飛ばす行の上限を上げる'),
+    #
+    # 錨は値ではなく変数名（_anchors.raise_ceiling が現在値を木から読む）。
+    # 値をリテラルで書く形は上限が動くたびに静かに壊れる（#945 と同じ理由）。
+    raise_ceiling(GATE, 'answerAssignCeiling', 10)
+    + ('assign の上限を黙って上げる',),
+    # 変異先は現在値から**遠く**取る。20 は 2026-09-06 に実測値が到達して
+    # しまい、変異が無意味になって Mutation Harness が落ちた（設計どおり、
+    # 静かにではなく大きな音で）。continue 側が 400 なのと同じ考え方。
+    raise_ceiling(GATE, 'answerReturnCeiling', 200)
+    + ('return の上限を黙って上げる',),
+    raise_ceiling(GATE, 'answerContinueCeiling', 400)
+    + ('continue の上限を実測から上げる',),
+    raise_ceiling(GATE, 'answerNilErrCeiling', 5)
+    + ('nil を error の位置に置く箇所の上限を上げる',),
+    raise_ceiling(SKIP, 'silentSkipCeiling', 30)
+    + ('黙って飛ばす行の上限を上げる',),
 
     # ── ラチェット（下回っても落ちること）─────────────────────────────
     (GATE, '\tif actual < ceiling {', '\tif false {',
@@ -47,8 +56,11 @@ CASES = [
     (GATE, '\t\tif s.kind == "assign" {\n\t\t\tif _, ok := assignExceptions[s.file+":"+s.fn]; ok {\n\t\t\t\tcontinue\n\t\t\t}\n\t\t}',
            '',
      'assign の理由リストが何も外さなくなる'),
-    (GATE, '\t"yara/engine.go:matchString": "(c) 読めない16進文字列・壊れた正規表現は" +',
-           '\t"yara/engine.go:matchStringx": "(c) 読めない16進文字列・壊れた正規表現は" +',
+    # 2026-10-15: もとは yara/engine.go:matchString を指していたが、
+    # server/internal/yara ごと消えた（台帳 P4-21）。狙いは変えていない——
+    # **存在しない関数を指す理由が残っていたら落ちること**。
+    (GATE, '\t"detection/engine.go:ptraceModeIsAttach": "(c) 解釈できない ptrace 引数は " +',
+           '\t"detection/engine.go:ptraceModeIsAttachx": "(c) 解釈できない ptrace 引数は " +',
      'return の理由が、実在しない関数を指している'),
     (SKIP, '\t\tif _, ok := skipExceptions[s.file+":"+s.fn]; ok {\n\t\t\tcontinue\n\t\t}',
            '',
@@ -75,9 +87,8 @@ CASES = [
     # ── 二重計上を避ける側（ここが緩むと continue が丸ごと数から消えます）─
     (GATE, '\t\tif !sk.viaRows {\n\t\t\tcontinue\n\t\t}', '',
      'rows.Err() が拾わない continue まで、行スキャン扱いで外す'),
-    (GATE, '\tconst continueOutsideRowsErr = 88',
-           '\tconst continueOutsideRowsErr = 380',
-     'rows.Err() の外にある continue の総数を、実測から引き上げる'),
+    raise_ceiling(GATE, 'continueOutsideRowsErr', 380)
+    + ('rows.Err() の外にある continue の総数を、実測から引き上げる',),
     (GATE, '\t\tif _, ok := skipExceptions[s.file+":"+s.fn]; ok {\n\t\t\t\tcontinue\n\t\t\t}',
            '',
      'continue の理由リストが何も外さなくなる'),

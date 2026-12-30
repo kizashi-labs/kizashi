@@ -2,8 +2,19 @@ package store_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,7 +48,7 @@ func TestMaintenanceWindowStore_CRUD(t *testing.T) {
 
 	start := time.Now().Add(-1 * time.Hour)
 	end := time.Now().Add(1 * time.Hour)
-	created, err := s.Create(ctx, &store.MaintenanceWindow{
+	created, err := s.Create(ctx, store.DefaultTenantID, &store.MaintenanceWindow{
 		Name:           "cov-mw",
 		Description:    "coverage window",
 		StartTime:      start,
@@ -52,14 +63,14 @@ func TestMaintenanceWindowStore_CRUD(t *testing.T) {
 	if created.ID == "" || created.Name != "cov-mw" {
 		t.Fatalf("unexpected created window: %+v", created)
 	}
-	t.Cleanup(func() { _ = s.Delete(ctx, created.ID) })
+	t.Cleanup(func() { _ = s.Delete(ctx, store.DefaultTenantID, created.ID) })
 
-	got, err := s.Get(ctx, created.ID)
+	got, err := s.Get(ctx, store.DefaultTenantID, created.ID)
 	if err != nil || got.ID != created.ID {
 		t.Fatalf("Get: %v (got %+v)", err, got)
 	}
 
-	list, err := s.List(ctx)
+	list, err := s.List(ctx, store.DefaultTenantID)
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -68,14 +79,14 @@ func TestMaintenanceWindowStore_CRUD(t *testing.T) {
 	}
 
 	// The window spans now, so it should be reported active.
-	active, err := s.IsActive(ctx)
+	active, err := s.IsActive(ctx, store.DefaultTenantID)
 	if err != nil {
 		t.Fatalf("IsActive: %v", err)
 	}
 	if !active {
 		t.Errorf("IsActive = false, want true for a window spanning now")
 	}
-	if la, err := s.ListActive(ctx); err != nil {
+	if la, err := s.ListActive(ctx, store.DefaultTenantID); err != nil {
 		t.Fatalf("ListActive: %v", err)
 	} else if !containsMW(la, created.ID) {
 		t.Errorf("ListActive did not contain the active window")
@@ -83,7 +94,7 @@ func TestMaintenanceWindowStore_CRUD(t *testing.T) {
 
 	created.Name = "cov-mw-updated"
 	created.Enabled = false
-	updated, err := s.Update(ctx, created.ID, created)
+	updated, err := s.Update(ctx, store.DefaultTenantID, created.ID, created)
 	if err != nil {
 		t.Fatalf("Update: %v", err)
 	}
@@ -91,10 +102,10 @@ func TestMaintenanceWindowStore_CRUD(t *testing.T) {
 		t.Errorf("Update not applied: %+v", updated)
 	}
 
-	if err := s.Delete(ctx, created.ID); err != nil {
+	if err := s.Delete(ctx, store.DefaultTenantID, created.ID); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	if _, err := s.Get(ctx, created.ID); err == nil {
+	if _, err := s.Get(ctx, store.DefaultTenantID, created.ID); err == nil {
 		t.Errorf("Get after Delete should error")
 	}
 }
@@ -114,6 +125,7 @@ func TestProcessBlockRuleStore_CRUD(t *testing.T) {
 	ctx := context.Background()
 
 	created, err := s.Create(ctx, store.CreateProcessBlockRuleInput{
+		TenantID:    store.DefaultTenantID,
 		Name:        "cov-block",
 		ProcessName: "mimikatz.exe",
 		Enabled:     true,
@@ -125,13 +137,13 @@ func TestProcessBlockRuleStore_CRUD(t *testing.T) {
 	if created.RuleType != "deny" || created.Scope != "all" || created.Action != "alert" || created.Severity != "high" {
 		t.Errorf("defaults not applied: %+v", created)
 	}
-	t.Cleanup(func() { _ = s.Delete(ctx, created.ID) })
+	t.Cleanup(func() { _ = s.Delete(ctx, store.DefaultTenantID, created.ID) })
 
-	if got, err := s.Get(ctx, created.ID); err != nil || got.ProcessName != "mimikatz.exe" {
+	if got, err := s.Get(ctx, store.DefaultTenantID, created.ID); err != nil || got.ProcessName != "mimikatz.exe" {
 		t.Fatalf("Get: %v (%+v)", err, got)
 	}
 
-	rules, total, err := s.List(ctx, store.ProcessBlockRuleFilter{})
+	rules, total, err := s.List(ctx, store.ProcessBlockRuleFilter{TenantID: store.DefaultTenantID})
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -140,7 +152,7 @@ func TestProcessBlockRuleStore_CRUD(t *testing.T) {
 	}
 
 	// Toggle flips enabled true -> false.
-	toggled, err := s.Toggle(ctx, created.ID)
+	toggled, err := s.Toggle(ctx, store.DefaultTenantID, created.ID)
 	if err != nil {
 		t.Fatalf("Toggle: %v", err)
 	}
@@ -148,7 +160,7 @@ func TestProcessBlockRuleStore_CRUD(t *testing.T) {
 		t.Errorf("Toggle should have disabled the rule")
 	}
 
-	updated, err := s.Update(ctx, created.ID, store.UpdateProcessBlockRuleInput{
+	updated, err := s.Update(ctx, store.DefaultTenantID, created.ID, store.UpdateProcessBlockRuleInput{
 		Name:        "cov-block-2",
 		ProcessName: "psexec.exe",
 		RuleType:    "deny",
@@ -164,17 +176,24 @@ func TestProcessBlockRuleStore_CRUD(t *testing.T) {
 		t.Errorf("Update not applied: %+v", updated)
 	}
 
-	// ListForAgent should include the scope='all' enabled rule.
-	if forAgent, err := s.ListForAgent(ctx, "any-agent"); err != nil {
+	// ListForAgent should include the scope='all' enabled rule for an agent of
+	// the rule's tenant (seedAgentStore registers it in the default tenant) …
+	if forAgent, err := s.ListForAgent(ctx, seedAgentStore(t, db)); err != nil {
 		t.Fatalf("ListForAgent: %v", err)
 	} else if !containsPBR(forAgent, created.ID) {
 		t.Errorf("ListForAgent missing scope=all rule")
 	}
+	// … and nothing for an agent that is not registered (migration 507).
+	if forAgent, err := s.ListForAgent(ctx, "any-agent"); err != nil {
+		t.Fatalf("ListForAgent: %v", err)
+	} else if containsPBR(forAgent, created.ID) {
+		t.Errorf("ListForAgent returned a rule to an unregistered agent")
+	}
 
-	if err := s.Delete(ctx, created.ID); err != nil {
+	if err := s.Delete(ctx, store.DefaultTenantID, created.ID); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	if err := s.Delete(ctx, created.ID); err == nil {
+	if err := s.Delete(ctx, store.DefaultTenantID, created.ID); err == nil {
 		t.Errorf("Delete of missing rule should error")
 	}
 }
@@ -192,9 +211,10 @@ func TestCustomAlertRuleStore_CRUD(t *testing.T) {
 	db := covTestDB(t)
 	s := store.NewCustomAlertRuleStore(db.Pool())
 	ctx := context.Background()
+	tn := store.DefaultTenantID // migration 609 からルールはテナントのもの
 
 	conds := json.RawMessage(`[{"field":"process_name","operator":"eq","value":"nc.exe"}]`)
-	created, err := s.Create(ctx, store.CreateCustomAlertRuleInput{
+	created, err := s.Create(ctx, tn, store.CreateCustomAlertRuleInput{
 		Name:              "cov-rule",
 		Description:       "coverage rule",
 		Enabled:           true,
@@ -213,26 +233,26 @@ func TestCustomAlertRuleStore_CRUD(t *testing.T) {
 	if created.ID == "" || created.Name != "cov-rule" {
 		t.Fatalf("unexpected created rule: %+v", created)
 	}
-	t.Cleanup(func() { _ = s.Delete(ctx, created.ID) })
+	t.Cleanup(func() { _ = s.Delete(ctx, tn, created.ID) })
 
-	if got, err := s.Get(ctx, created.ID); err != nil || got.EventType != "process" {
+	if got, err := s.Get(ctx, tn, created.ID); err != nil || got.EventType != "process" {
 		t.Fatalf("Get: %v (%+v)", err, got)
 	}
 
-	if list, err := s.List(ctx); err != nil {
+	if list, err := s.List(ctx, tn); err != nil {
 		t.Fatalf("List: %v", err)
 	} else if !containsCAR(list, created.ID) {
 		t.Errorf("List missing created rule")
 	}
 
 	// Enabled rule appears in ListEnabled.
-	if en, err := s.ListEnabled(ctx); err != nil {
+	if en, err := s.ListEnabled(ctx, tn); err != nil {
 		t.Fatalf("ListEnabled: %v", err)
 	} else if !containsCAR(en, created.ID) {
 		t.Errorf("ListEnabled missing enabled rule")
 	}
 
-	updated, err := s.Update(ctx, created.ID, store.UpdateCustomAlertRuleInput{
+	updated, err := s.Update(ctx, tn, created.ID, store.UpdateCustomAlertRuleInput{
 		Name:              "cov-rule-2",
 		Description:       "updated",
 		Enabled:           true,
@@ -253,13 +273,13 @@ func TestCustomAlertRuleStore_CRUD(t *testing.T) {
 	}
 
 	// Toggle disables it → drops out of ListEnabled.
-	if toggled, err := s.Toggle(ctx, created.ID); err != nil {
+	if toggled, err := s.Toggle(ctx, tn, created.ID); err != nil {
 		t.Fatalf("Toggle: %v", err)
 	} else if toggled.Enabled {
 		t.Errorf("Toggle should have disabled the rule")
 	}
 
-	if err := s.Delete(ctx, created.ID); err != nil {
+	if err := s.Delete(ctx, tn, created.ID); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 }
@@ -290,7 +310,7 @@ func TestIncidentStore_CRUD(t *testing.T) {
 	if id == "" {
 		t.Fatal("Insert returned empty id")
 	}
-	t.Cleanup(func() { _ = s.Delete(ctx, id) })
+	t.Cleanup(func() { _ = s.Delete(ctx, id, "00000000-0000-0000-0000-000000000001") })
 
 	got, err := s.Get(ctx, id)
 	if err != nil || got.Title != "cov-incident" {
@@ -317,7 +337,7 @@ func TestIncidentStore_CRUD(t *testing.T) {
 		t.Errorf("expected no linked alerts, got %d", len(alerts))
 	}
 
-	if err := s.Delete(ctx, id); err != nil {
+	if err := s.Delete(ctx, id, "00000000-0000-0000-0000-000000000001"); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	if _, err := s.Get(ctx, id); err == nil {
@@ -361,21 +381,21 @@ func TestFIMRuleStore_CRUD(t *testing.T) {
 	db := covTestDB(t)
 	s := store.NewFIMRuleStore(db.Pool())
 	ctx := context.Background()
-	created, err := s.Create(ctx, store.CreateFIMRuleInput{Name: "cov-fim", Path: "/etc", Recursive: true, Severity: "high", Enabled: true, ExcludePatterns: []string{"*.tmp"}})
+	created, err := s.Create(ctx, store.CreateFIMRuleInput{TenantID: store.DefaultTenantID, Name: "cov-fim", Path: "/etc", Recursive: true, Severity: "high", Enabled: true, ExcludePatterns: []string{"*.tmp"}})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	t.Cleanup(func() { _ = s.Delete(ctx, created.ID) })
-	if _, err := s.Get(ctx, created.ID); err != nil {
+	t.Cleanup(func() { _ = s.Delete(ctx, store.DefaultTenantID, created.ID) })
+	if _, err := s.Get(ctx, store.DefaultTenantID, created.ID); err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	if _, _, err := s.List(ctx, store.FIMRuleFilter{}); err != nil {
+	if _, _, err := s.List(ctx, store.FIMRuleFilter{TenantID: store.DefaultTenantID}); err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	if _, err := s.Update(ctx, created.ID, store.UpdateFIMRuleInput{Name: "cov-fim-2", Path: "/var", Severity: "low", Enabled: false}); err != nil {
+	if _, err := s.Update(ctx, store.DefaultTenantID, created.ID, store.UpdateFIMRuleInput{Name: "cov-fim-2", Path: "/var", Severity: "low", Enabled: false}); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	if err := s.Delete(ctx, created.ID); err != nil {
+	if err := s.Delete(ctx, store.DefaultTenantID, created.ID); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 }
@@ -407,21 +427,22 @@ func TestReportTemplateStore_CRUD(t *testing.T) {
 	db := covTestDB(t)
 	s := store.NewReportTemplateStore(db.Pool())
 	ctx := context.Background()
-	id, err := s.Create(ctx, &store.ReportTemplate{Name: "cov-tpl", Description: "d", Format: "pdf", Enabled: true, Sections: []store.ReportTemplateSection{{Type: "summary", Title: "S"}}})
+	tenant := "00000000-0000-0000-0000-000000000001"
+	id, err := s.Create(ctx, &store.ReportTemplate{TenantID: &tenant, Name: "cov-tpl", Description: "d", Format: "pdf", Enabled: true, Sections: []store.ReportTemplateSection{{Type: "summary", Title: "S"}}})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	t.Cleanup(func() { _ = s.Delete(ctx, id) })
-	if _, err := s.Get(ctx, id); err != nil {
+	t.Cleanup(func() { _ = s.Delete(ctx, id, tenant) })
+	if _, err := s.Get(ctx, id, tenant); err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	if _, err := s.List(ctx); err != nil {
+	if _, err := s.List(ctx, tenant); err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	if err := s.Update(ctx, id, &store.ReportTemplate{Name: "cov-tpl-2", Format: "html", Enabled: false, Sections: []store.ReportTemplateSection{}}); err != nil {
+	if err := s.Update(ctx, id, tenant, &store.ReportTemplate{Name: "cov-tpl-2", Format: "html", Enabled: false, Sections: []store.ReportTemplateSection{}}); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	if err := s.Delete(ctx, id); err != nil {
+	if err := s.Delete(ctx, id, tenant); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 }
@@ -559,24 +580,24 @@ func TestAutoResponseStore_CRUD(t *testing.T) {
 	db := covTestDB(t)
 	s := store.NewAutoResponseStore(db.Pool())
 	ctx := context.Background()
-	created, err := s.CreateRule(ctx, store.CreateAutoResponseRuleInput{Name: "cov-ar", Description: "d", Enabled: true, TriggerSeverityMin: 7, TriggerStatus: "open", ActionType: "isolate_agent", ActionParams: json.RawMessage(`{}`), CooldownSeconds: 300})
+	created, err := s.CreateRule(ctx, store.CreateAutoResponseRuleInput{TenantID: store.DefaultTenantID, Name: "cov-ar", Description: "d", Enabled: true, TriggerSeverityMin: 7, TriggerStatus: "open", ActionType: "isolate_agent", ActionParams: json.RawMessage(`{}`), CooldownSeconds: 300})
 	if err != nil {
 		t.Fatalf("CreateRule: %v", err)
 	}
-	t.Cleanup(func() { _ = s.DeleteRule(ctx, created.ID) })
-	if _, err := s.GetRule(ctx, created.ID); err != nil {
+	t.Cleanup(func() { _ = s.DeleteRule(ctx, store.DefaultTenantID, created.ID) })
+	if _, err := s.GetRule(ctx, store.DefaultTenantID, created.ID); err != nil {
 		t.Fatalf("GetRule: %v", err)
 	}
-	if _, err := s.ListRules(ctx); err != nil {
+	if _, err := s.ListRules(ctx, store.DefaultTenantID); err != nil {
 		t.Fatalf("ListRules: %v", err)
 	}
 	if _, err := s.ListEnabled(ctx); err != nil {
 		t.Fatalf("ListEnabled: %v", err)
 	}
-	if _, err := s.UpdateRule(ctx, created.ID, store.UpdateAutoResponseRuleInput{Name: "cov-ar-2", Description: "d2", Enabled: false, TriggerSeverityMin: 9, TriggerStatus: "open", ActionType: "isolate_agent", ActionParams: json.RawMessage(`{}`), CooldownSeconds: 600}); err != nil {
+	if _, err := s.UpdateRule(ctx, store.DefaultTenantID, created.ID, store.UpdateAutoResponseRuleInput{Name: "cov-ar-2", Description: "d2", Enabled: false, TriggerSeverityMin: 9, TriggerStatus: "open", ActionType: "isolate_agent", ActionParams: json.RawMessage(`{}`), CooldownSeconds: 600}); err != nil {
 		t.Fatalf("UpdateRule: %v", err)
 	}
-	if err := s.DeleteRule(ctx, created.ID); err != nil {
+	if err := s.DeleteRule(ctx, store.DefaultTenantID, created.ID); err != nil {
 		t.Fatalf("DeleteRule: %v", err)
 	}
 }
@@ -664,7 +685,7 @@ func TestAlertCommentStore_CRUD(t *testing.T) {
 	if _, err := s.List(ctx, alertID); err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	if err := s.Delete(ctx, c.ID, uid, false); err != nil {
+	if err := s.Delete(ctx, alertID, c.ID, uid, false); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 }
@@ -725,16 +746,60 @@ func TestAgentStore_Groups(t *testing.T) {
 	db := covTestDB(t)
 	s := store.NewAgentStore(db)
 	ctx := context.Background()
-	g, err := s.CreateGroup(ctx, "cov-group-"+uuidNewStr()[:8], "desc")
+	const tenant = "00000000-0000-0000-0000-000000000001" // 既定テナント
+	g, err := s.CreateGroup(ctx, tenant, "cov-group-"+uuidNewStr()[:8], "desc")
 	if err != nil {
 		t.Fatalf("CreateGroup: %v", err)
 	}
 	t.Cleanup(func() { _ = s.DeleteGroup(ctx, g.ID) })
-	if _, err := s.ListGroups(ctx); err != nil {
+	groups, err := s.ListGroups(ctx, tenant)
+	if err != nil {
 		t.Fatalf("ListGroups: %v", err)
+	}
+	found := false
+	for _, x := range groups {
+		found = found || x.ID == g.ID
+	}
+	if !found {
+		t.Error("作ったグループが自テナントの一覧にありません")
+	}
+	if others, _ := s.ListGroups(ctx, "00000000-0000-0000-0000-0000000000ff"); len(others) != 0 {
+		for _, x := range others {
+			if x.ID == g.ID {
+				t.Error("他テナントの一覧に出ています")
+			}
+		}
+	}
+	if owner, ok, err := s.GroupTenant(ctx, g.ID); err != nil || !ok || owner != tenant {
+		t.Errorf("GroupTenant = %q, %v, %v", owner, ok, err)
 	}
 	if err := s.UpdateGroup(ctx, g.ID, "cov-group-2", "desc2"); err != nil {
 		t.Fatalf("UpdateGroup: %v", err)
+	}
+	// 色は保存されて一覧に戻る（migration 547。以前は列が無く捨てられた）
+	colorOf := func() string {
+		gs, err := s.ListGroups(ctx, tenant)
+		if err != nil {
+			t.Fatalf("ListGroups: %v", err)
+		}
+		for _, x := range gs {
+			if x.ID == g.ID {
+				return x.Color
+			}
+		}
+		return "?"
+	}
+	if err := s.SetGroupColor(ctx, g.ID, "#10b981"); err != nil {
+		t.Fatalf("SetGroupColor: %v", err)
+	}
+	if got := colorOf(); got != "#10b981" {
+		t.Errorf("色 = %q, want #10b981", got)
+	}
+	if err := s.SetGroupColor(ctx, g.ID, "red"); err == nil {
+		t.Error("#rrggbb でない色を保存できました（列の CHECK が効いていない）")
+	}
+	if err := s.SetGroupColor(ctx, g.ID, ""); err != nil || colorOf() != "" {
+		t.Errorf("空で色を戻せません: %v", err)
 	}
 	if err := s.DeleteGroup(ctx, g.ID); err != nil {
 		t.Fatalf("DeleteGroup: %v", err)
@@ -940,12 +1005,12 @@ func TestIOCStore_CRUD(t *testing.T) {
 	if entry == nil {
 		t.Fatalf("Check returned nil for inserted IOC")
 	}
-	t.Cleanup(func() { _ = s.Delete(ctx, entry.ID) })
+	t.Cleanup(func() { _ = s.Delete(ctx, entry.ID, "") })
 
 	if _, _, err := s.List(ctx, "ip", "10.9", true, 10, 0); err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	if err := s.SetActive(ctx, entry.ID, false); err != nil {
+	if err := s.SetActive(ctx, entry.ID, false, ""); err != nil {
 		t.Fatalf("SetActive: %v", err)
 	}
 	if _, err := s.Stats(ctx); err != nil {
@@ -956,7 +1021,7 @@ func TestIOCStore_CRUD(t *testing.T) {
 		t.Fatalf("BulkInsert: %v", err)
 	}
 	_, _ = db.Pool().Exec(ctx, "DELETE FROM ioc_entries WHERE value=$1", bulk[0].Value)
-	if err := s.Delete(ctx, entry.ID); err != nil {
+	if err := s.Delete(ctx, entry.ID, ""); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 }
@@ -994,24 +1059,24 @@ func TestAlertNotifStore_CRUD(t *testing.T) {
 	db := covTestDB(t)
 	s := store.NewAlertNotifStore(db.Pool())
 	ctx := context.Background()
-	ch, err := s.Create(ctx, store.CreateAlertNotifChannelInput{Name: "cov-chan", Type: "webhook_generic", Config: json.RawMessage(`{"url":"https://hook"}`), Enabled: true})
+	ch, err := s.Create(ctx, "00000000-0000-0000-0000-000000000001", store.CreateAlertNotifChannelInput{Name: "cov-chan", Type: "webhook_generic", Config: json.RawMessage(`{"url":"https://hook"}`), Enabled: true})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	t.Cleanup(func() { _ = s.Delete(ctx, ch.ID) })
-	if _, err := s.Get(ctx, ch.ID); err != nil {
+	t.Cleanup(func() { _ = s.Delete(ctx, "00000000-0000-0000-0000-000000000001", ch.ID) })
+	if _, err := s.Get(ctx, "00000000-0000-0000-0000-000000000001", ch.ID); err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	if _, err := s.List(ctx); err != nil {
+	if _, err := s.List(ctx, "00000000-0000-0000-0000-000000000001"); err != nil {
 		t.Fatalf("List: %v", err)
 	}
 	if _, err := s.ListEnabled(ctx); err != nil {
 		t.Fatalf("ListEnabled: %v", err)
 	}
-	if _, err := s.Update(ctx, ch.ID, store.CreateAlertNotifChannelInput{Name: "cov-chan-2", Type: "webhook_slack", Config: json.RawMessage(`{}`), Enabled: false}); err != nil {
+	if _, err := s.Update(ctx, "00000000-0000-0000-0000-000000000001", ch.ID, store.CreateAlertNotifChannelInput{Name: "cov-chan-2", Type: "webhook_slack", Config: json.RawMessage(`{}`), Enabled: false}); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	if err := s.Delete(ctx, ch.ID); err != nil {
+	if err := s.Delete(ctx, "00000000-0000-0000-0000-000000000001", ch.ID); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 }
@@ -1193,8 +1258,13 @@ func TestPlaybookStore_CRUD(t *testing.T) {
 	if err := s.RecordRun(ctx, &store.PlaybookRun{PlaybookID: id, AlertID: alertID, ActionsRun: p.Actions, Success: true}); err != nil {
 		t.Fatalf("RecordRun: %v", err)
 	}
-	if _, err := s.ListRuns(ctx, id, 10); err != nil {
+	// alerts.tenant_id は既定テナントに落ちる。
+	runs, err := s.ListRuns(ctx, "00000000-0000-0000-0000-000000000001", id, 10)
+	if err != nil {
 		t.Fatalf("ListRuns: %v", err)
+	}
+	if len(runs) != 1 {
+		t.Fatalf("ListRuns: 自テナントのアラートに対する実行が %d 件（want 1）", len(runs))
 	}
 	if err := s.Delete(ctx, id); err != nil {
 		t.Fatalf("Delete: %v", err)
@@ -1246,6 +1316,38 @@ func TestSystemUpdatesStore_CRUD(t *testing.T) {
 	}
 	if _, err := s.Cancel(ctx, u4.ID); err != nil {
 		t.Fatalf("Cancel: %v", err)
+	}
+
+	// Discard path —— available を終端 'cancelled' に落とす。
+	//
+	// Cancel（approved → available）と取り違えると候補が片付きません。
+	// 検証機では検出だけされた 1.2.1 → 1.3.x が 4 ヶ月残り、稼働版が 1.4.2 に
+	// なった後も画面に「更新あり」と出続けていました。承認するとダウングレード
+	// する候補なので、終端に落とす口が要ります。
+	u5 := mk("1.5." + uuidNewStr()[:4])
+	discarded, err := s.Discard(ctx, u5.ID)
+	if err != nil {
+		t.Fatalf("Discard: %v", err)
+	}
+	if discarded.Status != "cancelled" {
+		t.Fatalf("Discard 後の status = %q, want cancelled", discarded.Status)
+	}
+	// 破棄済みをもう一度破棄はできない（available 限定）。
+	if _, err := s.Discard(ctx, u5.ID); !errors.Is(err, store.ErrUpdateNotAvailable) {
+		t.Fatalf("2 度目の Discard は ErrUpdateNotAvailable を期待, got %v", err)
+	}
+	// approved は破棄できない —— まず Cancel で available に戻す必要がある。
+	// ここが通ってしまうと、適用待ちの承認を黙って消せることになる。
+	u6 := mk("1.6." + uuidNewStr()[:4])
+	if _, err := s.Approve(ctx, u6.ID, adminID); err != nil {
+		t.Fatalf("Approve(u6): %v", err)
+	}
+	if _, err := s.Discard(ctx, u6.ID); !errors.Is(err, store.ErrUpdateNotAvailable) {
+		t.Fatalf("approved の Discard は ErrUpdateNotAvailable を期待, got %v", err)
+	}
+	// 存在しない id も同じ扱い（行が返らない）。
+	if _, err := s.Discard(ctx, "dd0dd0dd-0000-4000-8000-0000000000fe"); !errors.Is(err, store.ErrUpdateNotAvailable) {
+		t.Fatalf("未知 id の Discard は ErrUpdateNotAvailable を期待, got %v", err)
 	}
 
 	if _, err := s.List(ctx); err != nil {
@@ -1313,28 +1415,73 @@ func TestReportScheduleStore_CRUD(t *testing.T) {
 	db := covTestDB(t)
 	s := store.NewReportScheduleStore(db)
 	ctx := context.Background()
+	const tenantA = "00000000-0000-0000-0000-000000000001"
+	tenantB := "5c4e0a1e-0000-4000-8000-0000000000b5"
+	if _, err := db.Pool().Exec(ctx,
+		`INSERT INTO tenants (id, name, slug) VALUES ($1, 'rs-other', 'rs-other') ON CONFLICT (id) DO NOTHING`, tenantB); err != nil {
+		t.Fatalf("seed tenant: %v", err)
+	}
+	t.Cleanup(func() { _, _ = db.Pool().Exec(context.Background(), `DELETE FROM tenants WHERE id = $1`, tenantB) })
+
 	dow := 1
-	id, err := s.Insert(ctx, &store.ReportSchedule{Name: "cov-sched", ReportType: "alert_summary", Frequency: "weekly", DayOfWeek: &dow, Hour: 9, Recipients: []string{"cov@example.com"}, IsActive: true, NextRunAt: time.Now().Add(time.Hour)})
+	if _, err := s.Insert(ctx, &store.ReportSchedule{Name: "no-tenant", ReportType: "alert_summary", Frequency: "daily", NextRunAt: time.Now()}); err == nil {
+		t.Fatal("テナント無しの予定を作れてしまいました")
+	}
+	id, err := s.Insert(ctx, &store.ReportSchedule{TenantID: tenantA, Name: "cov-sched", ReportType: "alert_summary", Frequency: "weekly", DayOfWeek: &dow, Hour: 9, Recipients: []string{"cov@example.com"}, IsActive: true, NextRunAt: time.Now().Add(time.Hour)})
 	if err != nil {
 		t.Fatalf("Insert: %v", err)
 	}
-	t.Cleanup(func() { _ = s.Delete(ctx, id) })
-	if _, err := s.List(ctx); err != nil {
-		t.Fatalf("List: %v", err)
+	t.Cleanup(func() { _ = s.Delete(ctx, tenantA, id) })
+
+	// ★別テナントからは見えず、変えられず、消せない（migration 545 より前は全部届いた）
+	if got, err := s.List(ctx, tenantB); err != nil {
+		t.Fatalf("List B: %v", err)
+	} else {
+		for _, sc := range got {
+			if sc.ID == id {
+				t.Fatal("別テナントの一覧に予定が出ています")
+			}
+		}
 	}
-	if err := s.Update(ctx, &store.ReportSchedule{ID: id, Name: "cov-sched-2", ReportType: "alert_summary", Frequency: "daily", Hour: 10, Recipients: []string{"cov2@example.com"}, IsActive: true, NextRunAt: time.Now().Add(2 * time.Hour)}); err != nil {
+	if err := s.Update(ctx, &store.ReportSchedule{ID: id, TenantID: tenantB, Name: "x", ReportType: "alert_summary", Frequency: "daily", NextRunAt: time.Now()}); !errors.Is(err, store.ErrReportScheduleNotFound) {
+		t.Fatalf("別テナントの Update: %v", err)
+	}
+	if err := s.SetActive(ctx, tenantB, id, false); !errors.Is(err, store.ErrReportScheduleNotFound) {
+		t.Fatalf("別テナントの SetActive: %v", err)
+	}
+	if err := s.Delete(ctx, tenantB, id); !errors.Is(err, store.ErrReportScheduleNotFound) {
+		t.Fatalf("別テナントの Delete: %v", err)
+	}
+	if got, err := s.List(ctx, ""); err != nil || len(got) != 0 {
+		t.Fatalf("テナント無しの List は空であること: %v %d", err, len(got))
+	}
+
+	found := false
+	if got, err := s.List(ctx, tenantA); err != nil {
+		t.Fatalf("List: %v", err)
+	} else {
+		for _, sc := range got {
+			if sc.ID == id {
+				found = sc.TenantID == tenantA
+			}
+		}
+	}
+	if !found {
+		t.Fatal("自テナントの一覧に予定が（テナント付きで）出ていません")
+	}
+	if err := s.Update(ctx, &store.ReportSchedule{ID: id, TenantID: tenantA, Name: "cov-sched-2", ReportType: "alert_summary", Frequency: "daily", Hour: 10, Recipients: []string{"cov2@example.com"}, IsActive: true, NextRunAt: time.Now().Add(2 * time.Hour)}); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	if err := s.SetActive(ctx, id, false); err != nil {
+	if err := s.SetActive(ctx, tenantA, id, false); err != nil {
 		t.Fatalf("SetActive: %v", err)
 	}
 	if _, err := s.GetDue(ctx); err != nil {
 		t.Fatalf("GetDue: %v", err)
 	}
-	if err := s.MarkRun(ctx, id, time.Now().Add(24*time.Hour)); err != nil {
+	if err := s.MarkRun(ctx, id, time.Now().Add(24*time.Hour), true); err != nil {
 		t.Fatalf("MarkRun: %v", err)
 	}
-	if err := s.Delete(ctx, id); err != nil {
+	if err := s.Delete(ctx, tenantA, id); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 }
@@ -1408,15 +1555,29 @@ func TestInvitationStore_CRUD(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FindByToken: %v", err)
 	}
-	t.Cleanup(func() { _ = s.Delete(ctx, inv.ID) })
-	if _, err := s.ListPending(ctx); err != nil {
+	t.Cleanup(func() { _, _ = s.Delete(ctx, "", inv.ID) })
+	if _, err := s.ListPending(ctx, tenantID); err != nil {
 		t.Fatalf("ListPending: %v", err)
+	}
+	// 別テナントからは見えず、消せない
+	const other = "5c4e0a1e-0000-4000-8000-0000000000d7"
+	if got, err := s.ListPending(ctx, other); err != nil {
+		t.Fatalf("ListPending other: %v", err)
+	} else {
+		for _, x := range got {
+			if x.ID == inv.ID {
+				t.Fatal("別テナントの一覧に招待が出ています")
+			}
+		}
+	}
+	if found, err := s.Delete(ctx, other, inv.ID); err != nil || found {
+		t.Fatalf("別テナントから消せました: found=%v err=%v", found, err)
 	}
 	if err := s.Accept(ctx, inv.ID); err != nil {
 		t.Fatalf("Accept: %v", err)
 	}
-	if err := s.Delete(ctx, inv.ID); err != nil {
-		t.Fatalf("Delete: %v", err)
+	if found, err := s.Delete(ctx, tenantID, inv.ID); err != nil || !found {
+		t.Fatalf("Delete: found=%v err=%v", found, err)
 	}
 }
 
@@ -1523,6 +1684,14 @@ func TestPasswordResetStore_CRUD(t *testing.T) {
 	if err := s.MarkUsed(ctx, tok); err != nil {
 		t.Fatalf("MarkUsed: %v", err)
 	}
+	// **2 回目は断る。** 以前は一致するトークンが無くても nil を返していたので、
+	// 呼び出し側は「使い切った」と読んでいた（再設定リンクの使い回し）。
+	if err := s.MarkUsed(ctx, tok); !errors.Is(err, store.ErrInvalidResetToken) {
+		t.Fatalf("使用済みのトークンを 2 回目も使い切れたことになっています: %v", err)
+	}
+	if _, err := s.Verify(ctx, tok); err == nil {
+		t.Fatal("使い切ったトークンが Verify を通ります")
+	}
 	if err := s.CleanupExpired(ctx); err != nil {
 		t.Fatalf("CleanupExpired: %v", err)
 	}
@@ -1590,8 +1759,29 @@ func TestComplianceScoreStore_CRUD(t *testing.T) {
 	if _, err := s.GetByAgent(ctx, aid, "CIS"); err != nil {
 		t.Fatalf("GetByAgent: %v", err)
 	}
-	if _, err := s.ListAll(ctx); err != nil {
-		t.Fatalf("ListAll: %v", err)
+	// 一覧は端末の持ち主のテナントで絞る（compliance_scores_tenant_test.go）。
+	var tenant string
+	if err := db.Pool().QueryRow(ctx, "SELECT COALESCE(tenant_id::text,'') FROM agents WHERE id=$1", aid).Scan(&tenant); err != nil {
+		t.Fatalf("端末のテナント: %v", err)
+	}
+	// 行にテナントの無い端末はどのテナントの一覧にも出る（分割の無い配備の端末）。
+	// 黙って飛ばさないよう、その場合は既定のテナントで引く。
+	if tenant == "" {
+		tenant = "00000000-0000-0000-0000-000000000001"
+	}
+	list, err := s.ListForTenant(ctx, tenant)
+	if err != nil {
+		t.Fatalf("ListForTenant: %v", err)
+	}
+	found := false
+	for _, sc := range list {
+		found = found || sc.AgentID == aid
+	}
+	if !found {
+		t.Errorf("ListForTenant に端末 %s のスコアがありません（テナント %s）", aid, tenant)
+	}
+	if _, err := s.ListForTenant(ctx, ""); err == nil {
+		t.Error("ListForTenant がテナント無しで通りました")
 	}
 }
 
@@ -1604,7 +1794,7 @@ func TestIncidentCommentStore_CRUD(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed incident: %v", err)
 	}
-	t.Cleanup(func() { _ = is.Delete(ctx, incID) })
+	t.Cleanup(func() { _ = is.Delete(ctx, incID, "00000000-0000-0000-0000-000000000001") })
 	s := store.NewIncidentCommentStore(db.Pool())
 	c, err := s.Add(ctx, incID, uid, "cov comment")
 	if err != nil {
@@ -1613,7 +1803,7 @@ func TestIncidentCommentStore_CRUD(t *testing.T) {
 	if _, err := s.List(ctx, incID); err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	if err := s.Delete(ctx, c.ID, uid); err != nil {
+	if err := s.Delete(ctx, incID, c.ID, uid); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 }
@@ -1644,7 +1834,7 @@ func TestIncidentStore_Alerts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Insert: %v", err)
 	}
-	t.Cleanup(func() { _ = is.Delete(ctx, incID) })
+	t.Cleanup(func() { _ = is.Delete(ctx, incID, "00000000-0000-0000-0000-000000000001") })
 	var alertID string
 	if err := db.Pool().QueryRow(ctx,
 		`INSERT INTO alerts (agent_id, severity, title, description, status)
@@ -1690,20 +1880,20 @@ func TestNotificationHistoryStore_CRUD(t *testing.T) {
 	db := covTestDB(t)
 	ns := store.NewAlertNotifStore(db.Pool())
 	ctx := context.Background()
-	ch, err := ns.Create(ctx, store.CreateAlertNotifChannelInput{Name: "cov-nh", Type: "webhook_generic", Config: json.RawMessage(`{}`), Enabled: true})
+	ch, err := ns.Create(ctx, "00000000-0000-0000-0000-000000000001", store.CreateAlertNotifChannelInput{Name: "cov-nh", Type: "webhook_generic", Config: json.RawMessage(`{}`), Enabled: true})
 	if err != nil {
 		t.Fatalf("seed channel: %v", err)
 	}
-	t.Cleanup(func() { _ = ns.Delete(ctx, ch.ID) })
+	t.Cleanup(func() { _ = ns.Delete(ctx, "00000000-0000-0000-0000-000000000001", ch.ID) })
 	s := store.NewNotificationHistoryStore(db)
-	if err := s.Insert(ctx, &store.NotificationHistoryEntry{ChannelID: ch.ID, ChannelName: "cov-nh", ChannelType: "webhook_generic", Subject: "s", Body: "b", Status: "sent"}); err != nil {
+	if err := s.Insert(ctx, &store.NotificationHistoryEntry{ChannelID: ch.ID, ChannelName: "cov-nh", ChannelType: "webhook_generic", Subject: "s", Body: "b", Status: "sent", TenantID: "00000000-0000-0000-0000-000000000001"}); err != nil {
 		t.Fatalf("Insert: %v", err)
 	}
 	t.Cleanup(func() { _, _ = db.Pool().Exec(ctx, "DELETE FROM notification_history WHERE channel_id=$1", ch.ID) })
-	if _, _, err := s.List(ctx, 10, 0); err != nil {
+	if _, _, err := s.List(ctx, "00000000-0000-0000-0000-000000000001", 10, 0); err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	if _, err := s.Stats(ctx, 7); err != nil {
+	if _, err := s.Stats(ctx, "00000000-0000-0000-0000-000000000001", 7); err != nil {
 		t.Fatalf("Stats: %v", err)
 	}
 }
@@ -1782,11 +1972,11 @@ func TestAutoResponseStore_Executions(t *testing.T) {
 	aid := seedAgentStore(t, db)
 	s := store.NewAutoResponseStore(db.Pool())
 	ctx := context.Background()
-	rule, err := s.CreateRule(ctx, store.CreateAutoResponseRuleInput{Name: "cov-arx", Description: "d", Enabled: true, TriggerSeverityMin: 7, TriggerStatus: "open", ActionType: "isolate_agent", ActionParams: json.RawMessage(`{}`), CooldownSeconds: 60})
+	rule, err := s.CreateRule(ctx, store.CreateAutoResponseRuleInput{TenantID: store.DefaultTenantID, Name: "cov-arx", Description: "d", Enabled: true, TriggerSeverityMin: 7, TriggerStatus: "open", ActionType: "isolate_agent", ActionParams: json.RawMessage(`{}`), CooldownSeconds: 60})
 	if err != nil {
 		t.Fatalf("CreateRule: %v", err)
 	}
-	t.Cleanup(func() { _ = s.DeleteRule(ctx, rule.ID) })
+	t.Cleanup(func() { _ = s.DeleteRule(ctx, store.DefaultTenantID, rule.ID) })
 	var alertID string
 	if err := db.Pool().QueryRow(ctx,
 		`INSERT INTO alerts (agent_id, severity, title, description, status)
@@ -1939,7 +2129,7 @@ func TestAgentPolicyStore_Groups(t *testing.T) {
 	as := store.NewAgentStore(db)
 	ps := store.NewAgentPolicyStore(db.Pool())
 	ctx := context.Background()
-	g, err := as.CreateGroup(ctx, "cov-grp-"+uuidNewStr()[:8], "d")
+	g, err := as.CreateGroup(ctx, "00000000-0000-0000-0000-000000000001", "cov-grp-"+uuidNewStr()[:8], "d")
 	if err != nil {
 		t.Fatalf("CreateGroup: %v", err)
 	}
@@ -2155,5 +2345,185 @@ func TestAgentStore_CertRenewal(t *testing.T) {
 	// ListExpiringAgents now works (int→interval fixed earlier); exercise it too.
 	if _, err := s.ListExpiringAgents(ctx, 30); err != nil {
 		t.Fatalf("ListExpiringAgents: %v", err)
+	}
+}
+
+// ClaimAgentCert's single statement against the real schema: a missing row is
+// created as issued, a heartbeat-only row (cert_issued_at NULL) is taken, the
+// same key may take it again (a retry after a lost response), another key may
+// not, and two different keys racing for one ID produce exactly one winner.
+func TestAgentStore_ClaimAgentCert(t *testing.T) {
+	db := covTestDB(t)
+	s := store.NewAgentStore(db)
+	ctx := context.Background()
+
+	newID := uuidNewStr()
+	t.Cleanup(func() { _, _ = db.Pool().Exec(ctx, "DELETE FROM agents WHERE id=$1", newID) })
+	if ok, err := s.ClaimAgentCert(ctx, newID, "key-a", "", "windows"); err != nil || !ok {
+		t.Fatalf("no row: ok=%v err=%v, want the ID created and claimed", ok, err)
+	}
+	var issued bool
+	if err := db.Pool().QueryRow(ctx,
+		`SELECT cert_issued_at IS NOT NULL AND cert_pubkey_sha256 = 'key-a' FROM agents WHERE id=$1`, newID,
+	).Scan(&issued); err != nil || !issued {
+		t.Fatalf("claimed row not recorded as issued to key-a: %v %v", issued, err)
+	}
+	if ok, err := s.ClaimAgentCert(ctx, newID, "key-a", "", "windows"); err != nil || !ok {
+		t.Errorf("same key again: ok=%v err=%v, want true", ok, err)
+	}
+	if ok, err := s.ClaimAgentCert(ctx, newID, "key-b", "", "windows"); err != nil || ok {
+		t.Errorf("other key: ok=%v err=%v, want false", ok, err)
+	}
+
+	hb := seedAgentStore(t, db) // heartbeat-created: never issued
+	if ok, err := s.ClaimAgentCert(ctx, hb, "key-c", "", "linux"); err != nil || !ok {
+		t.Errorf("heartbeat-only row: ok=%v err=%v, want true", ok, err)
+	}
+
+	raced := uuidNewStr()
+	t.Cleanup(func() { _, _ = db.Pool().Exec(ctx, "DELETE FROM agents WHERE id=$1", raced) })
+	const n = 8
+	wins := make(chan bool, n)
+	for i := 0; i < n; i++ {
+		go func(i int) {
+			ok, err := s.ClaimAgentCert(ctx, raced, fmt.Sprintf("race-key-%d", i), "", "linux")
+			if err != nil {
+				t.Errorf("race %d: %v", i, err)
+			}
+			wins <- ok
+		}(i)
+	}
+	won := 0
+	for i := 0; i < n; i++ {
+		if <-wins {
+			won++
+		}
+	}
+	if won != 1 {
+		t.Errorf("%d different keys won the same ID, want exactly 1", won)
+	}
+
+	if err := s.VerifyEnrollmentToken(ctx, "not-the-token-"+uuidNewStr(), ""); !errors.Is(err, store.ErrInvalidEnrollmentToken) {
+		t.Errorf("wrong token: err = %v, want ErrInvalidEnrollmentToken", err)
+	}
+	if err := s.VerifyEnrollmentToken(ctx, "", ""); !errors.Is(err, store.ErrInvalidEnrollmentToken) {
+		t.Errorf("empty token: err = %v, want ErrInvalidEnrollmentToken", err)
+	}
+}
+
+// settings.enrollment_token starts as ” (migration 001). A deployment that
+// never issued a token must not let an empty token through: ConstantTimeCompare
+// treats two empty inputs as equal.
+func TestAgentStore_EmptyEnrollmentTokenNeverMatches(t *testing.T) {
+	db := covTestDB(t)
+	s := store.NewAgentStore(db)
+	ctx := context.Background()
+	var prev *string
+	_ = db.Pool().QueryRow(ctx, `SELECT value FROM settings WHERE key = 'enrollment_token'`).Scan(&prev)
+	t.Cleanup(func() {
+		if prev == nil {
+			_, _ = db.Pool().Exec(ctx, `DELETE FROM settings WHERE key = 'enrollment_token'`)
+			return
+		}
+		_, _ = db.Pool().Exec(ctx, `UPDATE settings SET value = $1 WHERE key = 'enrollment_token'`, *prev)
+	})
+	if _, err := db.Pool().Exec(ctx, `INSERT INTO settings (key, value) VALUES ('enrollment_token', '')
+		ON CONFLICT (key) DO UPDATE SET value = ''`); err != nil {
+		t.Fatalf("set empty token: %v", err)
+	}
+	if err := s.VerifyEnrollmentToken(ctx, "", ""); !errors.Is(err, store.ErrInvalidEnrollmentToken) {
+		t.Errorf("empty stored and empty sent: err = %v, want ErrInvalidEnrollmentToken", err)
+	}
+	if err := s.VerifyEnrollmentToken(ctx, "anything", ""); !errors.Is(err, store.ErrInvalidEnrollmentToken) {
+		t.Errorf("empty stored: err = %v, want ErrInvalidEnrollmentToken", err)
+	}
+}
+
+// SignCSR end to end: the certificate it returns chains to the CA file, with
+// the agent ID as CN, and signing again reuses the cached CA.
+func TestAgentStore_SignCSRChainsToTheCAFile(t *testing.T) {
+	db := covTestDB(t)
+	s := store.NewAgentStore(db)
+	ctx := context.Background()
+
+	// ★**トークンは自分で置き、終わったら戻す。**
+	//
+	// 以前は settings にあるものをそのまま使っていた。ところが
+	// settings.enrollment_token は migration 001 で **空文字**として作られ、
+	// #1288 から空のトークンは決して通らない（TestAgentStore_
+	// EmptyEnrollmentTokenNeverMatches）。つまり**新しく migration した DB では
+	// このテストは必ず落ちる**（実測 2026-09-29、CI 相当の手元実行:
+	// 「SignCSR 1: 無効な登録トークンです」）。#1288 と #1308 はどちらも Actions の
+	// 予算停止中にマージされ、CI を一度も通っていなかった。
+	//
+	// 手元でたまたま通るのは、以前の検証で本物のトークンが入った DB を使ったとき
+	// だけ —— 環境の残り物に頼る検査は、その残り物が無い CI で初めて赤くなる。
+	token := "signcsr-test-" + uuidNewStr()
+	var prev *string
+	_ = db.Pool().QueryRow(ctx, `SELECT value FROM settings WHERE key = 'enrollment_token'`).Scan(&prev)
+	t.Cleanup(func() {
+		if prev == nil {
+			_, _ = db.Pool().Exec(context.Background(), `DELETE FROM settings WHERE key = 'enrollment_token'`)
+			return
+		}
+		_, _ = db.Pool().Exec(context.Background(), `UPDATE settings SET value = $1 WHERE key = 'enrollment_token'`, *prev)
+	})
+	if _, err := db.Pool().Exec(ctx, `INSERT INTO settings (key, value) VALUES ('enrollment_token', $1)
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, token); err != nil {
+		t.Fatalf("set enrollment token: %v", err)
+	}
+	// **行が有るだけでは足りない。** migration を流しただけの DB は
+	// `enrollment_token` の行を**空の値で**作るので、行の有無だけを見ると
+	// skip せずに進み、SignCSR が ErrInvalidEnrollmentToken で落ちる
+	// （実測 2026-09-29: 素の DB で必ず落ちる「偽の赤」になっていた）。
+	if token == "" {
+		t.Skip("enrollment token in settings is empty - skipping SignCSR end to end")
+	}
+
+	dir := t.TempDir()
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "sign-ca"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, KeyUsage: x509.KeyUsageCertSign, BasicConstraintsValid: true,
+	}
+	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	caKeyDER, _ := x509.MarshalPKCS8PrivateKey(caKey)
+	certPath, keyPath := filepath.Join(dir, "ca.crt"), filepath.Join(dir, "ca.key")
+	_ = os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600)
+	_ = os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: caKeyDER}), 0o600)
+	t.Setenv("CA_CERT_FILE", certPath)
+	t.Setenv("CA_KEY_FILE", keyPath)
+	roots := x509.NewCertPool()
+	caCert, _ := x509.ParseCertificate(caDER)
+	roots.AddCert(caCert)
+
+	agentKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	csrDER, _ := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "x"}}, agentKey)
+	csr := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER}))
+
+	for i := 0; i < 2; i++ {
+		agentID := uuidNewStr()
+		certPEM, gotCA, gotID, err := s.SignCSR(ctx, token, agentID, csr, store.RenewalProof{})
+		if err != nil {
+			t.Fatalf("SignCSR %d: %v", i+1, err)
+		}
+		if gotID != agentID {
+			t.Errorf("SignCSR %d returned agent ID %q for an enrollment, want the proposed %q", i+1, gotID, agentID)
+		}
+		if !strings.Contains(gotCA, "BEGIN CERTIFICATE") {
+			t.Errorf("SignCSR %d returned no CA", i+1)
+		}
+		block, _ := pem.Decode([]byte(certPEM))
+		leaf, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if leaf.Subject.CommonName != agentID {
+			t.Errorf("CN = %q, want %q", leaf.Subject.CommonName, agentID)
+		}
+		if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+			t.Errorf("SignCSR %d: certificate does not chain to the CA file: %v", i+1, err)
+		}
 	}
 }

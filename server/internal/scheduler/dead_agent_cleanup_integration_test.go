@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/edr-platform/server/internal/store/dbtest"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -19,7 +20,7 @@ func schedulerTestPool(t *testing.T) *pgxpool.Pool {
 	if dbURL == "" {
 		t.Skip("TEST_DATABASE_URL 未設定 — DB統合テストをスキップします")
 	}
-	pool, err := pgxpool.New(context.Background(), dbURL)
+	pool, err := dbtest.NewSystemPool(context.Background(), dbURL)
 	if err != nil {
 		t.Fatalf("DB接続に失敗: %v", err)
 	}

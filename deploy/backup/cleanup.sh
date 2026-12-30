@@ -17,8 +17,12 @@ LOG_PREFIX="[$(date '+%Y-%m-%d %H:%M:%S')] [cleanup]"
 # ---------------------------------------------------------------------------
 # ヘルパー関数
 # ---------------------------------------------------------------------------
-log_info()  { echo "${LOG_PREFIX} [INFO]  $*"; }
-log_warn()  { echo "${LOG_PREFIX} [WARN]  $*"; }
+# ★ログは標準エラーへ出す。下の cleanup_* は件数を標準出力で返し、main が
+# $(…) で受け取る。ログが標準出力に出ると件数にログの行が混ざり、削除した後の
+# $(( … )) が「arithmetic syntax error」で落ちて exit 1 になっていた（消すものが
+# 1 件でもあると必ず。2026-12-22 に compose 経由で流して初めて見えた。見直し B6）。
+log_info()  { echo "${LOG_PREFIX} [INFO]  $*" >&2; }
+log_warn()  { echo "${LOG_PREFIX} [WARN]  $*" >&2; }
 log_error() { echo "${LOG_PREFIX} [ERROR] $*" >&2; }
 
 die() {
@@ -212,6 +216,7 @@ main() {
     local checksum_result
     checksum_result="$(cleanup_checksum_files)"
     local checksum_deleted="${checksum_result%%:*}"
+    local checksum_skipped="${checksum_result##*:}"
 
     # 孤立チェックサムのクリーンアップ
     local orphan_deleted
@@ -224,7 +229,7 @@ main() {
     if [[ "${DRY_RUN}" == "true" ]]; then
         log_info "ドライラン完了 (実際の削除は行われていません)"
         log_info "  削除対象ダンプファイル     : ${dump_skipped} ファイル"
-        log_info "  削除対象チェックサムファイル : ${checksum_deleted} ファイル"
+        log_info "  削除対象チェックサムファイル : ${checksum_skipped} ファイル"
     else
         local total_deleted=$(( dump_deleted + checksum_deleted + orphan_deleted ))
         log_info "クリーンアップ完了"

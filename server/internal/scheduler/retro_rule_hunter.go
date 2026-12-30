@@ -10,11 +10,15 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	detectionrules "github.com/edr-platform/server/internal/detection/rules"
+	"github.com/edr-platform/server/internal/store"
+	"github.com/edr-platform/server/internal/tick"
 )
 
 // ruleEvaluator is the subset of *detectionrules.RuleEngine the hunter needs.
 type ruleEvaluator interface {
-	Evaluate(ctx context.Context, evt interface{}) ([]*detectionrules.RuleMatch, error)
+	// EvaluateForTenant は共有のルールと tenant のルールだけを当てる（段階 2）。
+	// 過去のイベントにも、ほかのテナントのルールは当てない。
+	EvaluateForTenant(ctx context.Context, evt interface{}, tenant string) ([]*detectionrules.RuleMatch, error)
 }
 
 // RetroRuleHunter re-evaluates recent historical process events against Sigma
@@ -31,6 +35,21 @@ type RetroRuleHunter struct {
 	interval  time.Duration
 	maxEvents int
 	maxAlerts int
+
+	// notifier は通知チャンネル（台帳 P4-18）。nil なら通知しない。
+	// batch は走査 1 回分の通知を溜める（alert_notify.go）。hunt が作って送る。
+	notifier Notifier
+	batch    *alertNotifyBatch
+}
+
+// WithNotifier は作ったアラートの通知先を設定する（台帳 P4-18）。
+//
+// 新しいルール 1 本が過去 24 時間の process イベント全体に当たると、1 回で
+// maxAlerts（200）件まで作る。走査ごとにテナントあたり上位 retroNotifyPerPass 件
+// ＋まとめ 1 通に間引く。
+func (h *RetroRuleHunter) WithNotifier(n Notifier) *RetroRuleHunter {
+	h.notifier = n
+	return h
 }
 
 // NewRetroRuleHunter constructs a hunter. lookbackHours<=0 defaults to 24.
@@ -56,7 +75,7 @@ func (h *RetroRuleHunter) Run(ctx context.Context) {
 	if h.pool == nil || h.eval == nil {
 		return
 	}
-	trackRun(ctx, "retro_rule_hunter", h.hunt)
+	tick.Exclusive(ctx, h.pool, "retro_rule_hunter", h.interval, h.hunt)
 	t := time.NewTicker(h.interval)
 	defer t.Stop()
 	for {
@@ -64,7 +83,7 @@ func (h *RetroRuleHunter) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			trackRun(ctx, "retro_rule_hunter", h.hunt)
+			tick.Exclusive(ctx, h.pool, "retro_rule_hunter", h.interval, h.hunt)
 		}
 	}
 }
@@ -90,6 +109,9 @@ func (h *RetroRuleHunter) ensureState(ctx context.Context) error {
 }
 
 func (h *RetroRuleHunter) hunt(ctx context.Context) {
+	h.batch = newAlertNotifyBatch(h.notifier, "RetroRuleHunter", "遡及ルール照合", retroNotifyPerPass)
+	defer h.batch.flush()
+
 	if err := h.ensureState(ctx); err != nil {
 		fail(ctx, err, "レトロルールハンター: 状態を用意できないため今回のパスを見送ります")
 		return
@@ -139,7 +161,9 @@ func (h *RetroRuleHunter) hunt(ctx context.Context) {
 	slog.Info("レトロルールハンター: 新規ルールを履歴照合します", "rules", len(newRules))
 
 	evRows, err := h.pool.Query(ctx,
-		`SELECT event_id::text, agent_id::text, raw_data, time
+		// tenant_id の NULL は古い行で、events ビュー（migration 469）と同じく既定テナントと読む。
+		`SELECT event_id::text, agent_id::text, raw_data, time,
+		        COALESCE(tenant_id, '`+store.DefaultTenantID+`'::uuid)::text
 		   FROM events
 		  WHERE event_type = 'process' AND time > NOW() - $1::interval
 		  ORDER BY time DESC LIMIT $2`,
@@ -155,10 +179,10 @@ func (h *RetroRuleHunter) hunt(ctx context.Context) {
 		if created >= h.maxAlerts {
 			break
 		}
-		var eventID, agentID string
+		var eventID, agentID, tenant string
 		var raw []byte
 		var ts time.Time
-		if evRows.Scan(&eventID, &agentID, &raw, &ts) != nil {
+		if evRows.Scan(&eventID, &agentID, &raw, &ts, &tenant) != nil {
 			continue
 		}
 		flat := map[string]interface{}{}
@@ -168,7 +192,7 @@ func (h *RetroRuleHunter) hunt(ctx context.Context) {
 		if _, ok := flat["platform"]; !ok {
 			flat["platform"] = "linux"
 		}
-		matches, err := h.eval.Evaluate(ctx, flat)
+		matches, err := h.eval.EvaluateForTenant(ctx, flat, tenant)
 		if err != nil {
 			// このイベントは新しいルールと照合されません。飛ばすと、
 			// watermark は「照合済み」として進みます。二度と戻りません。
@@ -176,10 +200,25 @@ func (h *RetroRuleHunter) hunt(ctx context.Context) {
 			continue
 		}
 		for _, m := range matches {
+			// 相関にだけ使う Sigma の一致（RuleMatch.CorrelationOnly）は書かない。
+			// DB の Sigma は api が持つので、ここで書くと api の担当分を重ねる。
+			if m.CorrelationOnly {
+				continue
+			}
 			if _, isNew := newRules[m.RuleID]; !isNew {
 				continue // only alert for rules newer than the event
 			}
-			if h.createRetroRuleAlert(ctx, eventID, agentID, m, ts) {
+			ok, err := h.createRetroRuleAlert(ctx, eventID, agentID, m, ts)
+			if err != nil {
+				// 重複確認が読めないまま進めると、同じ（イベント, ルール）の
+				// アラートを重複して作る（P4-23）。watermark を進めずに打ち切り、
+				// 次回のパスでやり直す。
+				fail(ctx, err, "レトロルールハンター: アラートの重複確認か書き込みに失敗しました。"+
+					"watermark を進めず、次回のパスでやり直します",
+					"rules", len(newRules), "alerts", created)
+				return
+			}
+			if ok {
 				created++
 			}
 		}
@@ -208,14 +247,18 @@ func (h *RetroRuleHunter) hunt(ctx context.Context) {
 	}
 }
 
-func (h *RetroRuleHunter) createRetroRuleAlert(ctx context.Context, eventID, agentID string, m *detectionrules.RuleMatch, occurredAt time.Time) bool {
+// createRetroRuleAlert returns true when a new alert row was written; error only
+// when the dedup check itself could not be read (the caller stops the pass).
+func (h *RetroRuleHunter) createRetroRuleAlert(ctx context.Context, eventID, agentID string, m *detectionrules.RuleMatch, occurredAt time.Time) (bool, error) {
 	// Dedup: one retro alert per (event, rule).
 	var existing int
-	_ = h.pool.QueryRow(ctx,
+	if err := h.pool.QueryRow(ctx,
 		`SELECT COUNT(*) FROM alerts WHERE source='retro_rule' AND description LIKE $1`,
-		"%"+eventID+"%"+m.RuleName+"%").Scan(&existing)
+		"%"+eventID+"%"+m.RuleName+"%").Scan(&existing); err != nil {
+		return false, fmt.Errorf("重複確認を読めません: %w", err)
+	}
 	if existing > 0 {
-		return false
+		return false, nil
 	}
 	sev := m.Severity
 	if sev < 1 {
@@ -225,22 +268,30 @@ func (h *RetroRuleHunter) createRetroRuleAlert(ctx context.Context, eventID, age
 	desc := fmt.Sprintf("レトロアクティブ照合: 発生後に追加された検知ルール「%s」が過去の process イベントに一致。発生時刻: %s\n\nイベントID: %s / ルール: %s",
 		m.RuleName, occurredAt.Format("2006-01-02 15:04:05 MST"), eventID, m.RuleName)
 
-	var alertID string
+	// どの規則が過去に当たったのかを alerts.rule_key に残す（台帳 P4-28）。
+	// 遡りは rules 表の規則なので rule:<id>。rule_id 列は書かない —— この経路の
+	// 既存の数え方（source='retro_rule'）をリアルタイムの発火数へ混ぜないため。
+	ruleKey := store.ResolveAlertRuleKey(m.RuleKey, m.RuleID)
+
+	// テナントも返させる（通知の宛先とまとめの数え分けに使う。alert_notify.go）。
+	var alertID, tenantID string
 	var err error
 	if agentID != "" && agentID != "00000000-0000-0000-0000-000000000000" {
 		err = h.pool.QueryRow(ctx,
-			`INSERT INTO alerts (id, title, severity, status, agent_id, description, source, created_at)
-			 VALUES (gen_random_uuid(), $1, $2, 'open', $3::uuid, $4, 'retro_rule', NOW()) RETURNING id::text`,
-			title, sev, agentID, desc).Scan(&alertID)
+			`INSERT INTO alerts (id, title, severity, status, agent_id, description, source, created_at, tenant_id, rule_key)
+			 VALUES (gen_random_uuid(), $1, $2, 'open', $3::uuid, $4, 'retro_rule', NOW(), `+store.AlertTenantFromAgentSQL("$3::uuid")+`, NULLIF($5::text, '')) RETURNING id::text, COALESCE(tenant_id::text, '')`,
+			title, sev, agentID, desc, ruleKey).Scan(&alertID, &tenantID)
 	} else {
 		err = h.pool.QueryRow(ctx,
-			`INSERT INTO alerts (id, title, severity, status, description, source, created_at)
-			 VALUES (gen_random_uuid(), $1, $2, 'open', $3, 'retro_rule', NOW()) RETURNING id::text`,
-			title, sev, desc).Scan(&alertID)
+			`INSERT INTO alerts (id, title, severity, status, description, source, created_at, rule_key)
+			 VALUES (gen_random_uuid(), $1, $2, 'open', $3, 'retro_rule', NOW(), NULLIF($4::text, '')) RETURNING id::text, COALESCE(tenant_id::text, '')`,
+			title, sev, desc, ruleKey).Scan(&alertID, &tenantID)
 	}
 	if err != nil {
-		fail(ctx, err, "レトロルールハンター: アラート作成失敗")
-		return false
+		// 以前は記録だけして次へ進み、watermark が進んで二度と作られなかった。
+		// 呼び手が watermark を進めずに打ち切る。
+		return false, fmt.Errorf("レトロルールのアラートを書けません（%s）: %w", m.RuleName, err)
 	}
-	return true
+	h.batch.add(retroAlertNotification(alertID, tenantID, title, sev, "遡及ルール照合: "+m.RuleName, desc))
+	return true, nil
 }

@@ -55,7 +55,7 @@ export function PWAInstallBanner() {
   // iOS manual install guide (Safari share menu → "Add to Home Screen")
   if (iosVisible) {
     return (
-      <div className="fixed bottom-20 left-4 right-4 md:bottom-4 md:left-4 md:right-auto md:max-w-sm z-[150] safe-bottom">
+      <div className="fixed bottom-20 left-4 print:hidden right-4 md:bottom-4 md:left-4 md:right-auto md:max-w-sm z-[150] safe-bottom">
         <div className="bg-[#0a1628] border border-[#1e2d42] rounded-xl shadow-2xl p-4">
           <div className="flex items-start gap-3">
             <div className="w-10 h-10 bg-[#1a6bff]/10 rounded-lg flex items-center justify-center shrink-0">
@@ -90,7 +90,7 @@ export function PWAInstallBanner() {
   if (!visible) return null
 
   return (
-    <div className="fixed bottom-20 left-4 right-4 md:bottom-4 md:left-4 md:right-auto md:max-w-xs z-[150] safe-bottom">
+    <div className="fixed bottom-20 left-4 print:hidden right-4 md:bottom-4 md:left-4 md:right-auto md:max-w-xs z-[150] safe-bottom">
       <div className="bg-[#0a1628] border border-[#1e2d42] rounded-xl shadow-2xl p-4">
         <div className="flex items-start gap-3">
           <div className="w-10 h-10 bg-[#e8002d]/10 rounded-lg flex items-center justify-center shrink-0">

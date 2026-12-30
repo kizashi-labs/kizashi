@@ -42,11 +42,16 @@ jobs:
   linux-prevention:
     timeout-minutes: 25
     name: Linux — build & test with "ebpf prevention"
-    runs-on: ubuntu-latest
+    # ★ubuntu-latest にしない。このジョブは eBPF を**ランナーの clang/libbpf と
+    # ランナー自身のカーネルの BTF（vmlinux.h）**で生成する。ubuntu-latest は
+    # 2026-10-19 から Ubuntu 26 に移るので、そのままだとコードを 1 行も変えずに
+    # 配る eBPF の中身が変わる。上げるときは別の PR で、生成物の差分と実機ロードを
+    # 確かめてから。
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: agent/go.mod
           cache-dependency-path: agent/go.sum
@@ -102,22 +107,42 @@ jobs:
   macos-esf:
     timeout-minutes: 20
     name: macOS — native ESF compile
-    runs-on: macos-14
+    # macos-14 は 2026-11-02 に廃止（agent-macos-esf.yml の注記）。
+    runs-on: macos-15
     if: inputs.include_macos
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: agent/go.mod
           cache-dependency-path: agent/go.sum
 
+      # Probe by compiling, not by guessing a path.
+      #
+      # This step used to test for a hardcoded
+      # .../EndpointSecurity.framework/Headers/EndpointSecurity.h and failed on
+      # Xcode 15.4, where that exact path does not exist — while the framework
+      # was present and the ESF build worked fine (agent-macos-esf.yml was
+      # green on the same runner image the same day). A guard that fails when
+      # the thing it guards is healthy is worse than no guard: it costs a macOS
+      # run and sends you looking for a bug that is not there.
+      #
+      # The compile probe asks the question the build actually asks — does
+      # `#include <EndpointSecurity/EndpointSecurity.h>` resolve through the
+      # framework search paths — so it cannot drift with the SDK layout.
       - name: Verify the EndpointSecurity SDK is available
         run: |
-          sdk="$(xcrun --show-sdk-path)"
-          hdr="$sdk/System/Library/Frameworks/EndpointSecurity.framework/Headers/EndpointSecurity.h"
-          test -r "$hdr" || { echo "EndpointSecurity.h not found under $sdk" >&2; exit 1; }
-          echo "found: $hdr"
+          echo "SDK: $(xcrun --show-sdk-path)"
+          printf '#include <EndpointSecurity/EndpointSecurity.h>\nint main(void){return 0;}\n' > /tmp/esprobe.c
+          if xcrun clang -fsyntax-only /tmp/esprobe.c; then
+            echo "EndpointSecurity headers resolve"
+          else
+            echo "EndpointSecurity headers do not resolve" >&2
+            xcodebuild -version >&2 || true
+            find "$(xcrun --show-sdk-path)" -name 'EndpointSecurity.h' 2>/dev/null | head -5 >&2
+            exit 1
+          fi
 
       # CGO_ENABLED=1 is the whole point: with cgo off the ESF collector is
       # excluded from the build and this proves nothing.

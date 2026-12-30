@@ -9,6 +9,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/edr-platform/server/internal/alertstatus"
+
+	"github.com/edr-platform/server/internal/agentstatus"
 )
 
 // kpiSpec is a built-in security KPI: its definition plus the SQL that computes
@@ -33,23 +37,23 @@ var defaultKPISpecs = []kpiSpec{
 		direction: "higher", target: 95, warning: 80,
 		valueQuery: `SELECT CASE WHEN COUNT(*)=0 THEN 0
 		             ELSE ROUND(100.0*COUNT(*) FILTER (WHERE last_seen > NOW() - INTERVAL '10 minutes')/COUNT(*),2) END
-		             FROM agents`,
+		             FROM agents WHERE ` + agentstatus.NotGoneSQL,
 	},
 	{
 		name: "重大アラート未対応数", description: "深刻度8以上で未解決のアラート件数", category: "response", unit: "件",
 		direction: "lower", target: 0, warning: 5,
-		valueQuery: `SELECT COUNT(*) FROM alerts WHERE severity >= 8 AND status NOT IN ('resolved','false_positive','closed')`,
+		valueQuery: `SELECT COUNT(*) FROM alerts WHERE severity >= 8 AND status NOT IN (` + alertstatus.ClosedSQL + `)`,
 	},
 	{
 		name: "未対応インシデント数", description: "未解決のインシデント件数", category: "response", unit: "件",
 		direction: "lower", target: 0, warning: 5,
-		valueQuery: `SELECT COUNT(*) FROM incidents WHERE status NOT IN ('resolved','closed')`,
+		valueQuery: `SELECT COUNT(*) FROM incidents WHERE status NOT IN (` + alertstatus.IncidentClosedSQL + `)`,
 	},
 	{
 		name: "アラート対応率", description: "過去7日のアラートのうち対応済みの割合", category: "response", unit: "%",
 		direction: "higher", target: 90, warning: 70,
 		valueQuery: `SELECT CASE WHEN COUNT(*)=0 THEN 100
-		             ELSE ROUND(100.0*COUNT(*) FILTER (WHERE status IN ('resolved','false_positive','closed'))/COUNT(*),2) END
+		             ELSE ROUND(100.0*COUNT(*) FILTER (WHERE status IN (` + alertstatus.ClosedSQL + `))/COUNT(*),2) END
 		             FROM alerts WHERE created_at > NOW() - INTERVAL '7 days'`,
 	},
 	{

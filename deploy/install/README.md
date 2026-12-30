@@ -115,6 +115,9 @@ curl -fsSL https://your-server/install.sh \
 | `LOG_LEVEL` | `info` | Agent log verbosity: `debug`, `info`, `warn`, `error` |
 | `INSTALL_TIMEOUT` | `120` | Binary download timeout in seconds |
 | `SKIP_VERIFY` | `0` | Set to `1` to disable TLS verification (not for production) |
+| `EDR_INGESTION_TLS` | `1` | `1` (default, debt P1-13): ingestion runs mTLS. Fetches the platform CA (needs `EDR_CA_FINGERPRINT`) or copies `EDR_CA_CERT_PATH`, and writes `ca_cert` / `client_cert` / `client_key`; the agent enrolls over TLS on first start. `0`: plaintext, **only** against a server whose ingestion still runs plaintext |
+| `EDR_CA_CERT_PATH` | (none) | Use this CA file instead of downloading it. Implies `EDR_INGESTION_TLS=1`. Required when `SERVER_URL` is not `https://`: the installer refuses to download the CA over plain HTTP |
+| `EDR_CA_FINGERPRINT` | (none) | SHA-256 fingerprint of the platform CA, taken from the server out of band (`openssl x509 -noout -fingerprint -sha256 -in ca.crt`). **Required** for mTLS (the default) when the CA is downloaded; checked against `EDR_CA_CERT_PATH` when set |
 
 ### Windows (PowerShell — run as Administrator)
 
@@ -141,6 +144,20 @@ Or if you prefer named parameters over environment variables:
 | `-InstallDir` | `C:\ProgramData\EDRAgent` | Installation directory |
 | `-LogLevel` | `info` | Agent log verbosity |
 | `-SkipVerify` | (off) | Disable TLS certificate verification |
+| `-IngestionTls` | (on) | The default (debt P1-13): fetch the platform CA and write `ca_cert` / `client_cert` / `client_key`. Kept for existing command lines |
+| `-Plaintext` | (off) | Plaintext gRPC, **only** against a server whose ingestion still runs plaintext (also `$env:EDR_INGESTION_TLS = '0'`) |
+| `-CaCertPath` | (none) | Use this CA file instead of downloading it. Implies `-IngestionTls`. Required when `-ServerUrl` is not `https://`: the installer refuses to download the CA over plain HTTP |
+| `-CaFingerprint` | (none) | SHA-256 fingerprint of the platform CA, taken from the server out of band (also `$env:EDR_CA_FINGERPRINT`). **Required** for mTLS (the default) when the CA is downloaded; checked against `-CaCertPath` when set |
+
+> The installers enroll over mTLS unless told otherwise. Against a plaintext ingestion pass
+> `EDR_INGESTION_TLS=0` / `-Plaintext`: the agent never falls back from one to the other.
+> The CA is only ever downloaded from an `https://` server URL; otherwise pass the CA file
+> (`EDR_CA_CERT_PATH` / `-CaCertPath`, or `--ca-cert` / `-CaCertPath` for the migration scripts).
+> To move **already installed** endpoints to mTLS, use `migrate-mtls.ps1` / `migrate-mtls.sh`
+> and follow [docs/ops/エージェントのmTLS移行手順.md](../../docs/ops/エージェントのmTLS移行手順.md).
+> Unless the CA is passed as a file (`--ca-cert` / `-CaCertPath`), the migration scripts require
+> its SHA-256 fingerprint (`--ca-fingerprint` / `-CaFingerprint` / `EDR_CA_FINGERPRINT`): the
+> `ca.crt` already on the endpoint arrived with plaintext enrollment and is not trusted on its own.
 
 ---
 
@@ -216,9 +233,6 @@ max_events_per_second    = 1000
 monitored_paths          = ["/"]
 excluded_paths           = ["/proc", "/sys", "/dev", "/run"]
 
-[response]
-auto_response_enabled = true
-
 [logging]
 level       = "info"
 file        = "/var/log/edr/agent.log"
@@ -254,6 +268,8 @@ sudo tee /etc/systemd/system/edr-watchdog.service > /dev/null <<'EOF'
 Description=Kizashi Watchdog
 After=network-online.target
 Wants=network-online.target
+# Never give up restarting (no start-limit-hit after rapid kills)
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -261,10 +277,15 @@ ExecStart=/usr/local/bin/edr-watchdog \
     --agent /usr/local/bin/edr-agent \
     --config /etc/edr/agent.toml \
     --pidfile /var/run/edr-watchdog.pid
-Restart=on-failure
+# Restart=always: kill -TERM (plain kill) is a *clean* exit to systemd, so
+# Restart=on-failure never brings the service back. Measured 2026-09-26: one
+# "kill PID" left it dead; "systemctl stop" still stops it (not restarted).
+Restart=always
 RestartSec=10s
-StandardOutput=append:/var/log/edr/watchdog.log
-StandardError=append:/var/log/edr/watchdog.log
+# journal, not /var/log/edr/watchdog.log: the watchdog opens and rotates that
+# file itself, so appending stdout to it doubled every line.
+StandardOutput=journal
+StandardError=journal
 PrivateTmp=true
 
 [Install]
@@ -301,8 +322,9 @@ sudo tee /Library/LaunchDaemons/com.kizashi.edr.plist > /dev/null <<'EOF'
     </array>
     <key>RunAtLoad</key>         <true/>
     <key>KeepAlive</key>         <true/>
-    <key>StandardOutPath</key>   <string>/var/log/edr/watchdog.log</string>
-    <key>StandardErrorPath</key> <string>/var/log/edr/watchdog.log</string>
+    <!-- not watchdog.log: the watchdog opens and rotates that file itself -->
+    <key>StandardOutPath</key>   <string>/var/log/edr/watchdog-stdout.log</string>
+    <key>StandardErrorPath</key> <string>/var/log/edr/watchdog-stdout.log</string>
 </dict>
 </plist>
 EOF
@@ -375,6 +397,9 @@ hostname = "<hostname>"      # Reported hostname
 url                  = "https://edr.example.com"
 grpc_port            = 9090   # Command & control gRPC port
 ingestion_grpc_port  = 9091   # Event ingestion gRPC port
+# grpc_address       = "ingest.example.com:9091"  # Optional: ingestion host:port when it is
+#                      # not url's host. Unset = url's host + ingestion_grpc_port.
+#                      # Live-response callbacks are still checked against url.
 connect_timeout_sec  = 30
 # cert_pins = ["base64-sha256-spki-fingerprint"]  # Optional pinning
 
@@ -386,10 +411,7 @@ dns_monitoring            = true
 registry_monitoring       = true   # Windows only
 auth_monitoring           = true
 yara_scan_on_exec         = true
-max_events_per_second     = 1000   # Rate limit to protect endpoint performance
-
-[response]
-auto_response_enabled = true       # Allow server-initiated response actions
+max_events_per_second     = 1000   # 受け取るが制限はしない（下記）
 
 [fim]
 enabled      = true   # File Integrity Monitoring
@@ -398,6 +420,24 @@ interval_sec = 60
 
 Policy settings pushed from the server take precedence over local config for
 collection settings (monitored paths, exclusions, response enablement).
+
+★**`max_events_per_second` は受け取りますが、件数の制限は行いません。**
+以前は「Rate limit to protect endpoint performance」と書いていましたが、
+実装はトークン束で、**そこから引く側が一度も呼ばれていませんでした**。
+繋ぐのではなく撤去したのは、実測すると値そのものが意味を持たないからです
+（2026-11-11、順 30）:
+
+- **1ms の Go ティッカーは Windows で公称どおりには刻まない** ——
+  6,000 回を頼んで届いたのは 1,105〜3,511 回（公称の 18〜59%、3 回の測定）。
+  つまり「1000 件/秒」は実際には **約 180〜590 件/秒**だった
+- agent はバーストで**ファイルのイベントを 7,890〜8,165 件/秒**運ぶので、
+  繋いでいれば**実負荷の約 1/20 に絞る**ことになっていた
+- **ETW の消費側を絞ると仕事は減らず、イベントが落ちる** ——
+  低優先度の消費者が 3 窓中 2 窓で計 116,698 件を取りこぼした実測がある
+
+起動時に「受け取りますが制限はしません」と警告が 1 行出ます。経緯は
+負債台帳 P5-38 と
+`docs/results/live-20261008-windows-file-actor-shelf-overflow.md` の 24・27・28 節。
 
 ---
 
@@ -419,13 +459,25 @@ Behaviour:
 - Reads the server URL from the installed `agent.toml` (override with
   `SERVER_URL` / `-ServerUrl`).
 - Skips the swap and restart if the running binary is already current
-  (idempotent — safe to run from a scheduler or fleet tool).
+  (idempotent — safe to run from a scheduler or fleet tool). It still moves
+  the agent's leftover staged update aside and repairs a stale
+  `agent.sha256` (see below), without restarting.
 - Backs up the previous binaries and **rolls back automatically** if the
   service fails to come back up.
 - Refreshes the binary self-integrity hash sidecar (`<config-dir>/agent.sha256`)
   to the new binary, so the agent does not flag itself as tampered after the
   swap. Only touched if it already exists; agents that predate the integrity
   feature recreate it on first run. Rolled back together with the binary.
+- **Moves the self-updater's leftover staged update aside** (never deletes it)
+  into `<config-dir>/update-<UTC time>/`: `.update-pending`,
+  `.update-attempts`, `edr-agent.new`, and the watchdog's
+  `.watchdog-update-pending`, `.watchdog-update-attempts`, `edr-watchdog.new`
+  (`.exe` on Windows). Left in place, the watchdog applies the stale
+  `.update-pending` at startup without checking its version — overwriting the
+  binary just installed — and a stale `.update-attempts` makes the agent refuse
+  the next real update ("3 回試して中止"; on 2026-10-01 an endpoint logged that
+  every hour for four days). Moved back on rollback. The server installer drops
+  the same names.
 - Pulls binaries from the agent download API
   (`/api/v1/agents/download`), which always serves the build baked into the
   currently deployed server image.

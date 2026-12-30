@@ -1,0 +1,81 @@
+# migration を 1 回だけ当てる Job（見直し B15）。api の RUN_MIGRATIONS は false。
+#
+# api イメージの `api-server migrate`（server/cmd/api/migrate_cmd.go）で、本番の起動と
+# 同じ store.RunMigrations と、ingestion / detection の専用ロールへのパスワード付与
+# （provisionServiceRoles）を行う。server-api の Pod は initContainer の
+# `await-migrations` で、これが当て終わるまで待つ。
+#
+# ★Job は作り直せない（spec が不変）。**イメージを上げるときは先に消してから当てる:**
+#
+#   kubectl -n edr-platform delete job migrate --ignore-not-found
+#   kubectl apply -k k8s/
+#   kubectl -n edr-platform wait --for=condition=complete job/migrate --timeout=30m
+#
+# 消し忘れると `kubectl apply` がこの Job だけ不変のフィールドで断り、新しい api の
+# Pod は initContainer で待ち続ける（古いスキーマで動き出しはしない）。
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate
+  namespace: edr-platform
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 1800
+  template:
+    metadata:
+      labels:
+        app: migrate
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: ghcr.io/kizashi-labs/kizashi-server-api:main
+          args: ["migrate"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: edr-platform-secrets
+                  key: DATABASE_URL
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: edr-platform-secrets
+                  key: PGPASSWORD
+            - name: INGEST_DB_PASSWORD_FILE
+              value: /run/edr-signer/ingest-db-password
+            - name: DETECT_DB_PASSWORD_FILE
+              value: /run/edr-detect-db/detect-db-password
+          volumeMounts:
+            - name: ingest-db
+              mountPath: /run/edr-signer
+              readOnly: true
+            - name: detect-db
+              mountPath: /run/edr-detect-db
+              readOnly: true
+      volumes:
+        - name: ingest-db
+          secret:
+            secretName: edr-platform-secrets
+            items:
+              - key: ingest-db-password
+                path: ingest-db-password
+        - name: detect-db
+          secret:
+            secretName: edr-platform-secrets
+            items:
+              - key: detect-db-password
+                path: detect-db-password

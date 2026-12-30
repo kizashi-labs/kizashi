@@ -1,7 +1,6 @@
 import { describe, it, expect } from 'vitest'
-import { readFileSync, readdirSync, statSync } from 'fs'
+import { readFileSync } from 'fs'
 import { join } from 'path'
-import { blankNoise } from './blank-noise'
 import { toPosix } from './route-scan'
 
 // 読み取りの失敗を、queryFn の中で答えにすり替えている箇所。
@@ -41,255 +40,39 @@ import { toPosix } from './route-scan'
 // readInto/PartialDataNotice (lib/partial.ts), which keeps the parts that
 // arrived and names the parts that did not.
 
-const ROOTS = ['app', 'components', 'lib']
+// 道具は tests/lib/catch-scan.ts にあります。
+//
+// ★**ここには同じ実装の写しが丸ごと置いてありました。** 1バイトも違わ
+// ない 7 関数と、台帳と上限の 2 定数です。catch-scan.ts は
+// 「道具だけを describe の無いファイルに出す」ために作られたのに、
+// **出したあと、こちらの写しが消されませんでした。**
+//
+// 害は「いつか食い違う」ではありません。2026-09-21 に入口の穴
+// （型引数に `{` を含む呼び出しを落とす）を直したとき、**片方だけ直して
+// 緑を見ました。** 写しは、同一であっても置いてあること自体が害です。
+//
+// silent-writes.test.ts は前から catch-scan.ts を借りています。
+// こちらも借りる側に揃えます。
+import {
+  ROOTS,
+  sourceFiles,
+  chainedCatch,
+  discardsError,
+  catchAnswers,
+  inEmptyCatchBlock,
+  swallowedReads,
+  skipTypeArgs,
+  DELIBERATE_SWALLOWED_READS,
+  NEWLY_VISIBLE_SWALLOWED_READS,
+  expectedSwallowedReads,
+  readProblems,
+  brokenSwallowedReadExcuses,
+} from './catch-scan'
+import type { AllowedSwallowedRead } from './catch-scan'
 
-function sourceFiles(dir: string, out: string[] = []): string[] {
-  for (const name of readdirSync(dir)) {
-    const p = join(dir, name)
-    if (statSync(p).isDirectory()) sourceFiles(p, out)
-    else if (name.endsWith('.tsx') || name.endsWith('.ts')) out.push(p)
-  }
-  return out
-}
-
-// 素の fetch も見ます。以前は apiFetch だけで、素の fetch 40箇所は
-// この判定に一度も映っていませんでした。握り潰しているものが今は無いと
-// しても、無いことを確かめられる状態にしておきます。
-const FETCH = /(?:\bapiFetch(?:List)?|(?<![.\w])fetch)\s*(?:<[^;{]*?>)?\s*\(/g
-
-/** Index just past the matching close of the bracket opening at `open`. */
-function balanced(src: string, open: number, o = '(', c = ')'): number {
-  let depth = 0
-  for (let i = open; i < src.length; i++) {
-    if (src[i] === o) depth++
-    else if (src[i] === c) {
-      depth--
-      if (depth === 0) return i + 1
-    }
-  }
-  return -1
-}
-
-/**
- * The `.catch(handler)` chained directly onto a call ending at `end`.
- *
- * Returns the handler split into its parameter and body, or null when the
- * call is not followed by a catch. Only arrow handlers are recognised;
- * `.catch(console.error)` and `.catch(this.onFail)` are doing something with
- * the failure by definition, so they are not this rule's business.
- */
-export function chainedCatch(clean: string, end: number): { param: string; body: string } | null {
-  // 先頭に固定します。40文字先まで探してしまうと、この読み取りとは無関係な
-  // 隣の `.catch` を「鎖でつながっている」と読み違えます。
-  //
-  // 固定してあるので m.index は必ず 0 ですが、足したままにしてあります。
-  // 抜くと、固定を外す変更が「位置がずれて何も見つからない」という形で
-  // 静かに通ってしまい、隣の catch を巻き込まない検査が効かなくなります。
-  const m = /^\s*\.catch\(/.exec(clean.slice(end, end + 40))
-  if (!m) return null
-  const open = end + m.index + m[0].length - 1
-  const close = balanced(clean, open)
-  if (close < 0) return null
-  const inner = clean.slice(open + 1, close - 1)
-  const arrow = inner.indexOf('=>')
-  if (arrow < 0) return null
-  return { param: inner.slice(0, arrow).replace(/[()\s]/g, ''), body: inner.slice(arrow + 2).trim() }
-}
-
-/**
- * Does this handler throw the failure away?
- *
- * A handler that names its error and uses it is reporting; one that ignores
- * it and returns a value is answering. `_` counts as ignoring, and an empty
- * block counts as ignoring however the parameter is named — `catch (e) {}`
- * mentions the error and does nothing with it.
- */
-export function discardsError(param: string, body: string): boolean {
-  // 引数を名乗っていなければ、扱いようがありません。ここを外すと空の
-  // 名前から `\b\b` という正規表現ができて、本文次第で当たったり当たら
-  // なかったりします。
-  if (!param) return true
-  // `_` は「使わない」と書いた名前です。`.catch(_ => _)` のように本文に
-  // 出てきても、失敗を扱ったことにはなりません。
-  if (param === '_') return true
-  return !new RegExp(`\\b${param.replace(/[^\w$]/g, '')}\\b`).test(body)
-}
-
-/**
- * Does this catch block answer instead of report?
- *
- * A block whose every statement is a `return` produces a value and does
- * nothing else — it cannot have told anyone. An empty block is that same
- * thing with the value left implicit.
- *
- * This started as "is the block empty", which missed the commoner shape:
- *
- *   queryFn: async () => {
- *     try { return await apiFetch(`/api/v1/agents/${id}/performance`) }
- *     catch { return { metrics: generateMockMetrics(range), processes: … } }
- *   }
- *
- * Not empty, so it did not count, and /endpoints/[id]/performance drew a CPU
- * and memory chart for an endpoint it had never reached.
- *
- * A block that calls something — setError, a toast, console — is doing
- * something with the failure, and what it does is a separate question.
- */
-export function catchAnswers(body: string): boolean {
-  // 波括弧も数えます。実際には、入れ子の `;` は丸括弧の中にも入っている
-  // ことがほとんどで、波括弧を数えるのをやめても答えは変わりません
-  // （変異させても落ちません）。それでも数えているのは、丸括弧を伴わない
-  // 入れ子ブロック — オブジェクトリテラルの中の getter など — でだけ
-  // 差が出るからです。落とせない検査を1つ残す代わりに、理由をここに
-  // 書いておきます。
-  const inner = body.replace(/^\{/, '').replace(/\}$/, '')
-  let depth = 0
-  const parts: string[] = []
-  let cur = ''
-  for (const c of inner) {
-    if ('({['.includes(c)) depth++
-    else if (')}]'.includes(c)) depth--
-    if (c === ';' && depth === 0) {
-      parts.push(cur)
-      cur = ''
-    } else cur += c
-  }
-  parts.push(cur)
-  return parts.every(p => p.trim() === '' || /^return\b/.test(p.trim()))
-}
-
-/**
- * Is the block immediately containing this position a `try` whose `catch`
- * only returns?
- *
- * Same walk as silent-writes.test.ts: forward to the `}` that closes the
- * enclosing block, rather than a fixed window, which would match an unrelated
- * `try {} catch {}` further down the file.
- */
-export function inEmptyCatchBlock(clean: string, from: number): boolean {
-  let depth = 0
-  for (let i = from; i < clean.length; i++) {
-    const c = clean[i]
-    if (c === '{') depth++
-    else if (c === '}') {
-      if (depth === 0) {
-        const m = /^\}\s*catch\s*(?:\([^)]*\))?\s*\{/.exec(clean.slice(i))
-        if (!m) return false
-        const open = i + m[0].length - 1
-        const close = balanced(clean, open, '{', '}')
-        if (close < 0) return false
-        return catchAnswers(clean.slice(open, close))
-      }
-      depth--
-    }
-  }
-  return false
-}
-
-/**
- * Lines (1-based) where a read's failure is turned into data.
- *
- * Writes are excluded — silent-writes.test.ts pins those at zero with its own
- * named exceptions, and the two rules want different remedies. The method is
- * read off the original source rather than the blanked copy for the same
- * reason as there: `method: 'POST'` IS a string literal, so reading it from
- * the blanked copy finds nothing and every write looks like a read.
- */
-export function swallowedReads(src: string): number[] {
-  const clean = blankNoise(src)
-  const found: number[] = []
-  FETCH.lastIndex = 0
-  let m: RegExpExecArray | null
-  while ((m = FETCH.exec(clean)) !== null) {
-    const open = m.index + m[0].length - 1
-    const end = balanced(clean, open)
-    if (end < 0) continue
-    if (/method:\s*['"](POST|PUT|PATCH|DELETE)['"]/.test(src.slice(open, end))) continue
-
-    const h = chainedCatch(clean, end)
-    if ((h && discardsError(h.param, h.body)) || inEmptyCatchBlock(clean, end)) {
-      found.push(clean.slice(0, open).split('\n').length)
-    }
-  }
-  return found
-}
-
-/**
- * Reads that may still answer their own failure, each with the reason.
- *
- * Empty, and it stays empty unless something earns a line here. The bar is the
- * same as DELIBERATE_SILENT_WRITES: "there is nowhere to report to", not "the
- * failure does not matter". 集約クエリ do not belong here — readInto in
- * lib/partial.ts reports them without losing the parts that arrived.
- */
-const DELIBERATE_SWALLOWED_READS: Record<string, string> = {
-  'app/status/page.tsx':
-    'サービス状態ページ。読めなかったこと自体がこの画面の出力です — ' +
-    'health が返らなければ API を down、uptime が返らなければ「未測定」の' +
-    'まま、エージェント数が返らなければ checking。catch が黙っているのでは' +
-    'なく、catch の後の状態がそのまま画面に出ます。素の fetch も見るように' +
-    '判定を広げたときに出てきました',
-}
-
-/**
- * 総数。許可した分も含みます。
- *
- * 「許可の無い違反」は上の readProblems が見ます。ここは総数を見るので、
- * 許可を1行足して黙らせても数字は動きます。素の fetch も数えるように
- * 広げたときに /status の3件が入り、0 から 3 になりました。増えたのは
- * 中身ではなく、見える範囲です。
- */
-const SWALLOWED_READ_CEILING = 3
-
-/**
- * Both halves of the rule, as one function over measurements.
- *
- * `counts` is file → how many swallowed reads it has. Returns a complaint for
- * every unlisted file that has one, and for every listed file that no longer
- * does.
- *
- * One function rather than two checks because with the tree clean and the
- * allowlist empty neither loop is ever reached from the scan, so each could be
- * deleted without anything noticing. The table below drives both directly.
- */
-export function readProblems(
-  counts: Record<string, number>,
-  allow: Record<string, string>
-): string[] {
-  const problems: string[] = []
-  for (const [file, n] of Object.entries(counts)) {
-    if (n > 0 && !(file in allow)) {
-      problems.push(
-        `${file}: ${n}箇所で読み取りの失敗を答えにすり替えています。` +
-          `queryFn の中で .catch すると status は success になるので、` +
-          `画面の「取得できませんでした」の帯はこれを見つけられません`
-      )
-    }
-  }
-  for (const [file, why] of Object.entries(allow)) {
-    if (!counts[file]) {
-      problems.push(`${file} はもう読み取りの失敗を捨てていません (${why})。リストから消してください`)
-    }
-  }
-  return problems.sort()
-}
-
-export function ceilingProblem(actual: number, ceiling: number): string | null {
-  if (actual > ceiling) {
-    return (
-      `読み取りの失敗を答えにすり替えている箇所が ${ceiling} から ${actual} に増えています。` +
-      `queryFn の中で .catch すると status は success になるので、` +
-      `画面の「取得できませんでした」の帯はこれを見つけられません`
-    )
-  }
-  if (actual < ceiling) {
-    return (
-      `読み取りの失敗を答えにすり替えている箇所が ${actual} まで減りました。` +
-      `SWALLOWED_READ_CEILING を ${actual} に下げてください`
-    )
-  }
-  return null
-}
+// 借りたものを、この file から export し直します。他の検査が
+// `swallowed-reads.test.ts` から取っているものがあるためです。
+export { chainedCatch, discardsError, catchAnswers, inEmptyCatchBlock, swallowedReads }
 
 describe('読み取りの失敗を答えにすり替える', () => {
   const files = ROOTS.flatMap(r => sourceFiles(join(process.cwd(), r)))
@@ -306,23 +89,162 @@ describe('読み取りの失敗を答えにすり替える', () => {
     expect(files.length).toBeGreaterThan(20)
   })
 
+  // ★**走査がファイルを見つけていることと、そのファイルの読み取りを
+  // 見つけていることは別です。** 上の下限は 2026-09-21 まで緑のままで、
+  // その間ずっと `apiFetch<{…}>(…)` の 176 箇所は入口で落ちていました。
+  // ファイル数は範囲を測れません。**呼び出しの形ごとに固定します。**
+  //
+  // ★下の方に `型引数付きでも見つける` という検査が**前からありました**。
+  // ただし試していたのは `apiFetch<Stats>(…)` で、**型引数に `{` を
+  // 含まない形**です。入口が落としていたのは `{` を含む形だけなので、
+  // その検査は壊れた入口でも緑でした。**「型引数を試した」と
+  // 「型引数の書き方を試した」は別です。**
+  describe('入口が読み取りの書き方を取りこぼさない', () => {
+    // どれも「読めなかったら空を返す」同じ中身。形だけが違います。
+    const swallowing = (call: string) =>
+      `const q = useQuery({ queryFn: () => ${call}.catch(() => []) })`
+
+    it.each([
+      { name: '型引数なし', call: `apiFetch('/api/v1/x')` },
+      { name: '型引数が単純', call: `apiFetch<Foo[]>('/api/v1/x')` },
+      // ★これが落ちていた形。全 apiFetch の 11.6% がこれです。
+      { name: '型引数がオブジェクト', call: `apiFetch<{ a?: number[] }>('/api/v1/x')` },
+      { name: '型引数が入れ子', call: `apiFetch<{ a: Record<string, unknown>[] }>('/api/v1/x')` },
+      { name: '型引数が関数型', call: `apiFetch<(x: A) => B>('/api/v1/x')` },
+      { name: 'apiFetchList', call: `apiFetchList<{ a: number }>('/api/v1/x')` },
+      { name: '素の fetch', call: `fetch('/api/v1/x')` },
+    ])('$name の握り潰しを当てる', ({ call }) => {
+      expect(swallowedReads(swallowing(call))).toHaveLength(1)
+    })
+
+    // 逆方向。`.catch` の中で失敗を扱っていれば拾いません。
+    it('失敗を報告している読み取りは拾わない', () => {
+      const src = `apiFetch<{ a: number }>('/api/v1/x').catch(e => setError(e))`
+      expect(swallowedReads(src)).toEqual([])
+    })
+
+    // 型引数を飛ばしすぎると、今度は本物が見えなくなります。
+    it('比較の < を型引数と読み違えない', () => {
+      const src = [
+        'const wide = a < b',
+        `const q = apiFetch('/api/v1/y').catch(() => [])`,
+      ].join('\n')
+      expect(swallowedReads(src)).toEqual([2])
+    })
+
+    it.each([
+      { name: '型引数でないので動かさない', src: "apiFetch('/x')", at: 8, want: 8 },
+      { name: '単純な型引数を飛ばす', src: 'apiFetch<Foo>(', at: 8, want: 13 },
+      { name: '入れ子を飛ばす', src: 'apiFetch<Map<A, B>>(', at: 8, want: 19 },
+      { name: '関数型の => を閉じ括弧と数えない', src: 'apiFetch<(x: A) => B>(', at: 8, want: 21 },
+      { name: '文をまたぐなら型引数ではない', src: 'a < b; c > d', at: 2, want: -1 },
+    ])('skipTypeArgs: $name', ({ src, at, want }) => {
+      expect(skipTypeArgs(src, at)).toBe(want)
+    })
+  })
+
   it('説明の無い箇所が残っていない', () => {
     const counts: Record<string, number> = {}
     for (const f of files) {
       const lines = swallowedReads(readFileSync(f, 'utf8'))
       if (lines.length > 0) counts[rel(f)] = lines.length
     }
-    for (const file of Object.keys(DELIBERATE_SWALLOWED_READS)) {
+    // 2つの台帳は意味が違うので別々に宣言し、判定のときだけ合併します。
+    const allow = { ...DELIBERATE_SWALLOWED_READS, ...NEWLY_VISIBLE_SWALLOWED_READS }
+    for (const file of Object.keys(allow)) {
       counts[file] ??= swallowedReads(readFileSync(join(process.cwd(), file), 'utf8')).length
     }
 
-    const problems = readProblems(counts, DELIBERATE_SWALLOWED_READS)
+    // ★**画面ごとに突き合わせます。** 以前は「許可の無い違反」と
+    // 「合計 1 本の上限」の 2 つを別々に見ていました。合計だと、許可済みの
+    // 画面が 3 → 30 に増えても他が同じだけ減れば動かず、どちらも
+    // 見えませんでした。いまは増えた画面が名指しされます。
+    const problems = readProblems(counts, allow)
     expect(problems, problems.join('\n  ')).toEqual([])
 
-    // 件数のほうも見ます。上は「許可の無い違反」を見ますが、許可を1行
-    // 足せば黙るので、総数が動いたこと自体は別に言わせます。
+    // 合計は**判定ではなく内訳**として出します（導出なので手で持ちません）。
     const total = Object.values(counts).reduce((a, b) => a + b, 0)
-    expect(ceilingProblem(total, SWALLOWED_READ_CEILING)).toBeNull()
+    expect(total, '画面ごとの期待値の合計と実測が合っていません')
+      .toBe(expectedSwallowedReads(allow))
+  })
+
+  // ★**守りが実在することを固定します。**
+  //
+  // 走査は握り潰しを見つけるだけで、**なぜ許されるのか**は見ません。
+  // 「読めなかったこと自体がこの画面の出力です」という理由を成り立たせて
+  // いる行が消えても、握り潰しと理由は残るので走査は緑のままです。
+  // そこで許可の `guards` が実際にそのファイルに残っていることを見ます。
+  it('許可の守りが、まだそのファイルに残っている', () => {
+    const allow = { ...DELIBERATE_SWALLOWED_READS, ...NEWLY_VISIBLE_SWALLOWED_READS }
+    const sources: Record<string, string> = {}
+    for (const file of Object.keys(allow)) {
+      sources[file] = readFileSync(join(process.cwd(), file), 'utf8')
+    }
+    const problems = brokenSwallowedReadExcuses(sources, allow)
+    expect(problems, problems.join('\n  ')).toEqual([])
+  })
+
+  // 木が健全なあいだ、上の判定はどちらの分岐にも入りません。直接動かします。
+  it.each<{
+    name: string
+    sources: Record<string, string>
+    allow: Record<string, AllowedSwallowedRead>
+    want: number
+  }>([
+    {
+      name: '守りが残っている',
+      sources: { 'a.tsx': 'const x = 1\nstatus: "down"\n' },
+      allow: { 'a.tsx': { count: 1, ceilingName: 'A', why: '理由', guards: ['status: "down"'] } },
+      want: 0,
+    },
+    {
+      name: '守りが消えた',
+      sources: { 'a.tsx': 'const x = 1\n' },
+      allow: { 'a.tsx': { count: 1, ceilingName: 'A', why: '理由', guards: ['status: "down"'] } },
+      want: 1,
+    },
+    {
+      name: '守りが 2 つで片方だけ消えた',
+      sources: { 'a.tsx': 'keep-me\n' },
+      allow: {
+        'a.tsx': { count: 2, ceilingName: 'A', why: '理由', guards: ['keep-me', 'gone'] },
+      },
+      want: 1,
+    },
+    {
+      // ★**理由だけの行を許さない。** 守りを書かせるための分岐。
+      name: '守りが書かれていない',
+      sources: { 'a.tsx': 'anything\n' },
+      allow: { 'a.tsx': { count: 1, ceilingName: 'A', why: '理由', guards: [] } },
+      want: 1,
+    },
+    {
+      // ファイルを渡していないことと、守りが消えたことを混ぜない。
+      name: '中身を渡していないファイルは黙る',
+      sources: {},
+      allow: { 'a.tsx': { count: 1, ceilingName: 'A', why: '理由', guards: ['x'] } },
+      want: 0,
+    },
+  ])('守りの判定: $name', ({ sources, allow, want }) => {
+    expect(brokenSwallowedReadExcuses(sources, allow)).toHaveLength(want)
+  })
+
+  // ★**名前が実在することを固定します。**
+  //
+  // `ceilingName` は飾りではありません。`scripts/recalibrate_ratchets.py` が
+  // 「◯◯ を N に下げてください」から名前を取り、`const ◯◯ = <数字>` の
+  // 宣言を書き換えます。**綴りを間違えると、あの道具は黙って手作業に
+  // 回すだけ**になり、ラチェットが自動で下がらなくなったことに誰も
+  // 気づきません。
+  it('期待値の名前が実際に宣言されている', () => {
+    const src = readFileSync(join(process.cwd(), 'tests/lib/catch-scan.ts'), 'utf8')
+    const allow = { ...DELIBERATE_SWALLOWED_READS, ...NEWLY_VISIBLE_SWALLOWED_READS }
+    for (const [file, e] of Object.entries(allow)) {
+      const decl = new RegExp(`export const ${e.ceilingName}\\s*=\\s*\\d+`)
+      expect(decl.test(src), `${file} の ceilingName (${e.ceilingName}) が ` +
+        'catch-scan.ts に `export const 名前 = 数字` として宣言されていません。' +
+        'recalibrate_ratchets.py がこの名前で宣言を探します').toBe(true)
+    }
   })
 
   // 違反も陳腐化した許可も無い通常状態では、上の判定はどちらの分岐にも
@@ -330,15 +252,45 @@ describe('読み取りの失敗を答えにすり替える', () => {
   //
   // 型を明記するのは、注釈が無いと各行の literal 型の union になり、
   // `{ 'a.tsx'?: undefined }` が `Record<string, number>` に渡らないためです。
-  it.each<{ name: string; counts: Record<string, number>; allow: Record<string, string>; want: number }>([
+  const allowed = (count: number): AllowedSwallowedRead =>
+    ({ count, ceilingName: 'A_TSX_SWALLOWED_READS', why: '理由', guards: ['守り'] })
+
+  it.each<{
+    name: string
+    counts: Record<string, number>
+    allow: Record<string, AllowedSwallowedRead>
+    want: number
+  }>([
     { name: '違反なし', counts: {}, allow: {}, want: 0 },
     { name: '未許可の違反', counts: { 'a.tsx': 1 }, allow: {}, want: 1 },
-    { name: '許可済みの違反', counts: { 'a.tsx': 1 }, allow: { 'a.tsx': '理由' }, want: 0 },
-    { name: '許可が古い（もう直っている）', counts: { 'a.tsx': 0 }, allow: { 'a.tsx': '理由' }, want: 1 },
-    { name: '許可が古い（計測にも出ない）', counts: {}, allow: { 'a.tsx': '理由' }, want: 1 },
+    { name: '許可済みで数も合う', counts: { 'a.tsx': 1 }, allow: { 'a.tsx': allowed(1) }, want: 0 },
+    { name: '許可が古い（もう直っている）', counts: { 'a.tsx': 0 }, allow: { 'a.tsx': allowed(1) }, want: 1 },
+    { name: '許可が古い（計測にも出ない）', counts: {}, allow: { 'a.tsx': allowed(1) }, want: 1 },
     { name: '2件', counts: { 'a.tsx': 1, 'b.tsx': 2 }, allow: {}, want: 2 },
+    // ★ここが合計 1 本では見えなかった形。
+    { name: '許可済みの画面が増えた', counts: { 'a.tsx': 5 }, allow: { 'a.tsx': allowed(3) }, want: 1 },
+    { name: '許可済みの画面が減った', counts: { 'a.tsx': 2 }, allow: { 'a.tsx': allowed(3) }, want: 1 },
+    // **合計は同じなのに、両方とも指摘される。** これが目的。
+    {
+      name: '合計は同じで中身が移った',
+      counts: { 'a.tsx': 5, 'b.tsx': 1 },
+      allow: { 'a.tsx': allowed(3), 'b.tsx': allowed(3) },
+      want: 2,
+    },
   ])('判定: $name', ({ counts, allow, want }) => {
     expect(readProblems(counts, allow)).toHaveLength(want)
+  })
+
+  // 文面も固定します。**recalibrate_ratchets.py が読む形**なので、
+  // 言い回しを変えると自動の引き下げが静かに効かなくなります。
+  it('減った側の文面に定数名が入っている', () => {
+    const [msg] = readProblems({ 'a.tsx': 2 }, { 'a.tsx': allowed(3) })
+    expect(msg).toContain('A_TSX_SWALLOWED_READS を 2 に下げてください')
+  })
+
+  it('増えた側は「N から M に増えています」', () => {
+    const [msg] = readProblems({ 'a.tsx': 5 }, { 'a.tsx': allowed(3) })
+    expect(msg).toMatch(/3 から 5 に増えています/)
   })
 
   // 実測が 0 の通常状態では、検出そのものが一度も肯定側に入りません。
@@ -452,14 +404,10 @@ describe('読み取りの失敗を答えにすり替える', () => {
     expect(discardsError(param, body)).toBe(want)
   })
 
-  it.each([
-    { actual: 0, ceiling: 0, expected: null },
-    { actual: 1, ceiling: 0, expected: /増えています/ },
-    { actual: 5, ceiling: 10, expected: /下げてください/ },
-    { actual: 11, ceiling: 10, expected: /増えています/ },
-  ])('上限判定: $actual / $ceiling', ({ actual, ceiling, expected }) => {
-    const got = ceilingProblem(actual, ceiling)
-    if (expected === null) expect(got).toBeNull()
-    else expect(got).toMatch(expected)
+  // 合計 1 本の `ceilingProblem` は**消しました**。判定は画面ごとに
+  // なったので、上の `判定:` の表と文面の 2 件がその役を引き継いでいます。
+  it('合計は画面ごとの期待値から導かれる', () => {
+    expect(expectedSwallowedReads({})).toBe(0)
+    expect(expectedSwallowedReads({ 'a.tsx': allowed(3), 'b.tsx': allowed(2) })).toBe(5)
   })
 })

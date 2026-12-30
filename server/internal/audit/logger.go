@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/edr-platform/server/internal/safego"
 )
 
 // Event represents a single audit log entry.
@@ -87,7 +89,7 @@ func (l *Logger) Log(event *Event) {
 
 // Start begins the background goroutine that flushes events to the DB.
 func (l *Logger) Start(ctx context.Context) {
-	go func() {
+	safego.Loop("audit.Logger.Start", func() {
 		batch := make([]*Event, 0, 50)
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
@@ -124,7 +126,7 @@ func (l *Logger) Start(ctx context.Context) {
 				flush()
 			}
 		}
-	}()
+	})
 }
 
 // insertBatch writes a slice of events to the database in a single statement.

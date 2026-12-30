@@ -2,14 +2,11 @@
 version: '3.9'
 
 services:
-  postgres:
-    ports:
-      - "5432:5432"  # Expose for local DB tools
-
-  nats:
-    ports:
-      - "4222:4222"
-      - "8222:8222"  # NATS monitoring dashboard
+  # postgres（5432）と NATS（4222 / 8222）は docker-compose.yml が既に
+  # 127.0.0.1 に出しているので、ここで足さない。足すと 0.0.0.0 と 127.0.0.1 の
+  # 二重公開になって起動に失敗する（compose は ports を上書きせず連結する）。
+  # 以前ここにあった `nats:` は、サービス名が nats-1/2/3 に分かれた後も残り、
+  # 「image も build も無いサービス」としてこのファイルごと読めなくしていた。
 
   api:
     build:

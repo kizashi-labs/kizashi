@@ -222,3 +222,14 @@ func TestNewSenderFromEnv_FromFallsBackToUser(t *testing.T) {
 		t.Errorf("from が user にフォールバックされるべき: got %q", s.from)
 	}
 }
+
+// ロゴの文字は製品名の頭文字。製品名だけを変えて、ロゴに旧名の「V」が残っていた。
+func TestWrapBase_LogoMatchesProductName(t *testing.T) {
+	html := wrapBase("本文")
+	if strings.Contains(html, ">V<") {
+		t.Error("メールのロゴが旧製品名の頭文字「V」のままです")
+	}
+	if !strings.Contains(html, ">N<") {
+		t.Error("メールのロゴに製品名の頭文字「N」がありません")
+	}
+}

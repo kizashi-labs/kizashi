@@ -376,15 +376,112 @@ func (s *PlaybookStore) RecordRun(ctx context.Context, run *PlaybookRun) error {
 	return err
 }
 
-// ListRuns returns recent execution history for a playbook.
-func (s *PlaybookStore) ListRuns(ctx context.Context, playbookID string, limit int) ([]*PlaybookRun, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, playbook_id::text, alert_id, actions_run, success, COALESCE(error_msg,''), ran_at
-		FROM playbook_runs
-		WHERE playbook_id = $1::uuid
-		ORDER BY ran_at DESC
-		LIMIT $2`, playbookID, limit,
-	)
+// ListRuns returns recent execution history for a playbook, limited to runs
+// against the tenant's alerts.
+//
+// playbooks は全テナント共通の定義だが、実行は 1 件ずつ特定のアラートに対して
+// 走り、その記録（どの端末を隔離したか等）はアラートの持ち主のもの。
+// playbook_runs には tenant_id が無いので、アラート経由で絞る。
+//
+// ── なぜ 2 段で引くのか（2026-12-10、検証 EC2 で実測） ─────────────────
+//
+// 以前は 1 本の `alert_id IN (SELECT id::text FROM alerts WHERE
+// tenant_id::text = $3)` だった。planner は RLS の述語と `tenant_id::text`
+// の比較から、テナントのアラートを **24 行**と見積もり（実際は 79 万行）、
+// 「テナントの全アラートを text 化して HashAggregate（ディスクへ溢れる）→
+// 1 件ずつ idx_playbook_runs_alert を引く」計画を選んでいた。実行 53 万件の
+// プレイブックで **6.1 秒**、詳細画面はその間ずっと骨組みのままだった。
+//
+// 実行の側から新しい順に歩き、1 件ずつ alerts の主キーでテナントを確かめる
+// 形なら、既定テナントは **1 ms** で 20 件そろう。ところが、そのプレイブックの
+// 実行を 1 件も持たないテナントでは 53 万件を最後まで歩くので **19〜22 秒**
+// になる。どちらの向きから引くのが速いかは「そのテナントの実行が直近に
+// どれだけ混ざっているか」で決まり、planner は見積もれない。だから:
+//
+//  1. 直近 listRunsWindow 件の実行だけを新しい順に歩いてテナントで絞る
+//     （上限があるので最悪でも窓の分の主キー照合。実測 2〜46 ms）
+//  2. それで limit 件そろわず、かつ窓が満杯だった（＝窓の外にも実行が
+//     ある）ときだけ、テナントの側から引き直す。alert_id を uuid に戻して
+//     alerts の主キーと突き合わせる形で、`id::text` の照合はしない
+//     （アラート 0 件のテナントで 17 ms）
+//
+// 2 は「テナントのアラートは多いが、直近の実行にはほとんど現れない」場合に
+// 遅いまま残る（既定テナントで強制すると 4 秒）。根本は playbook_runs に
+// tenant_id を持たせることで、負債台帳 P4 に記録してある。
+func (s *PlaybookStore) ListRuns(ctx context.Context, tenantID, playbookID string, limit int) ([]*PlaybookRun, error) {
+	return s.listRuns(ctx, tenantID, playbookID, limit, listRunsWindow)
+}
+
+// listRunsWindow は ListRuns の 1 段目で歩く直近の実行の件数。
+// 主キー照合 1 回は温まっていて 0.01 ms、冷えていて 1 ms 程度なので、
+// 1 段目の最悪はおよそ 1 秒に収まる。
+const listRunsWindow = 1000
+
+func (s *PlaybookStore) listRuns(ctx context.Context, tenantID, playbookID string, limit, window int) ([]*PlaybookRun, error) {
+	if tenantID == "" {
+		return nil, errTenantRequired
+	}
+	if limit <= 0 {
+		return []*PlaybookRun{}, nil
+	}
+
+	// 1 段目: 直近の窓だけを歩く。相関スカラ副問い合わせは半結合に
+	// 引き上げられないので、planner は idx_playbook_runs_playbook を
+	// 新しい順に読み、limit 件そろった所で止まる。
+	//
+	// alert_id（text）は uuid に戻して alerts の主キーで引く。uuid の形で
+	// ない値は CASE で NULL にし、キャストの失敗で全体を落とさない
+	// （CASE は評価順を保証する）。2 段目も同じ。
+	runs, err := s.queryRuns(ctx, `
+		SELECT w.id, w.playbook_id::text, w.alert_id, w.actions_run, w.success, COALESCE(w.error_msg,''), w.ran_at
+		FROM (
+			SELECT id, playbook_id, alert_id, actions_run, success, error_msg, ran_at
+			FROM playbook_runs
+			WHERE playbook_id = $1::uuid
+			ORDER BY ran_at DESC
+			LIMIT $4
+		) w
+		WHERE (SELECT a.tenant_id FROM alerts a
+		       WHERE a.id = CASE WHEN w.alert_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+				             THEN w.alert_id::uuid END) = $3::uuid
+		ORDER BY w.ran_at DESC
+		LIMIT $2`, playbookID, limit, tenantID, window)
+	if err != nil {
+		return nil, err
+	}
+	if len(runs) >= limit {
+		return runs, nil
+	}
+
+	// 窓が満杯でなければ、そのプレイブックの実行は全部見ている。
+	var seen int
+	if err := s.pool.QueryRow(ctx, `
+		SELECT count(*) FROM (
+			SELECT 1 FROM playbook_runs WHERE playbook_id = $1::uuid LIMIT $2
+		) x`, playbookID, window+1).Scan(&seen); err != nil {
+		return nil, fmt.Errorf("playbooks: 実行履歴の件数を数えられませんでした: %w", err)
+	}
+	if seen <= window {
+		return runs, nil
+	}
+
+	// 窓の外にも実行がある。テナントの側から引き直す。
+	return s.queryRuns(ctx, `
+		SELECT pr.id, pr.playbook_id::text, pr.alert_id, pr.actions_run, pr.success, COALESCE(pr.error_msg,''), pr.ran_at
+		FROM playbook_runs pr
+		WHERE pr.playbook_id = $1::uuid
+		  AND EXISTS (
+			SELECT 1 FROM alerts a
+			WHERE a.id = CASE WHEN pr.alert_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+				             THEN pr.alert_id::uuid END
+			  AND a.tenant_id = $3::uuid
+		  )
+		ORDER BY pr.ran_at DESC
+		LIMIT $2`, playbookID, limit, tenantID)
+}
+
+func (s *PlaybookStore) queryRuns(ctx context.Context, sql string, args ...any) ([]*PlaybookRun, error) {
+	rows, err := s.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
 	}

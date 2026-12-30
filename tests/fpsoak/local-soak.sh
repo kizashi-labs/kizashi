@@ -132,12 +132,14 @@ cmd_run() {
 
   export DATABASE_URL="$DBURL" NATS_URL="nats://127.0.0.1:${NATSPORT}" TLS_ENABLED=false
   export CA_CERT_FILE="$WORK/certs/ca.crt" CA_KEY_FILE="$WORK/certs/ca.key"
+  # Enroll の署名は api の内部署名口が行う。ingestion はここに依頼する。
+  export CA_SIGNER_URL="http://127.0.0.1:8092" CA_SIGNER_TOKEN="$(openssl rand -hex 32)"
   export GRPC_PORT=9091 PORT=8080
   export AI_ANALYSIS_ENABLED=false AUTO_RESPONSE_ENABLED=false DARKWEB_MONITOR_ENABLED=false
   export JWT_SECRET="$(openssl rand -hex 32)"
 
   local L="$WORK/logs/$label"; mkdir -p "$L"
-  ports_busy 8080 9091 && die "ports 8080/9091 still in use — a previous arm has not exited"
+  ports_busy 8080 8092 9091 && die "ports 8080/8092/9091 still in use — a previous arm has not exited"
 
   # Each arm starts from an empty alerts table or the scorer counts the previous
   # arm's rows.

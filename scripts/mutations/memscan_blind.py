@@ -50,9 +50,9 @@ CASES = [
     (S, '\tcase s.ProcessesEnumerated == 0:', '\tcase false:',
      '1件も列挙できなくても黙る（所見0件と走査0件が同じになります）'),
     (S, '\t\ttelemetry.Set(memScanSensor, telemetry.ModeFailed,\n'
-        '\t\t\tfmt.Sprintf("開けなかったプロセス %d 件 / 列挙 %d 件",',
+        '\t\t\tfmt.Sprintf("保護されていないのに開けなかったプロセス %d 件 / 列挙 %d 件",',
         '\t\ttelemetry.Set(memScanSensor, telemetry.ModeOff,\n'
-        '\t\t\tfmt.Sprintf("開けなかったプロセス %d 件 / 列挙 %d 件",',
+        '\t\t\tfmt.Sprintf("保護されていないのに開けなかったプロセス %d 件 / 列挙 %d 件",',
      '見えていないことを「無効にしてある」として登録する'
      '（Aggregate は off を無視します）'),
     (S, '\t\ttelemetry.Forget(memScanSensor)', '',
@@ -61,10 +61,15 @@ CASES = [
      '終了しただけのプロセスで赤くする'),
 
     # ── 数え分け ───────────────────────────────────────────────────────────
-    (L, '\t\t\tst.SkippedUnreadable++', '\t\t\tst.SkippedGone++',
+    # 数え分けは countSkip（memory_scan.go）の 1 か所。OS ごとのループはそれを呼ぶ。
+    (S, '\t\ts.SkippedUnreadable++', '\t\ts.SkippedGone++',
      '断られたプロセスを「終了していた」として数える'),
-    (L, '\t\t\tst.SkippedGone++', '\t\t\tst.SkippedUnreadable++',
+    (S, '\t\ts.SkippedGone++', '\t\ts.SkippedUnreadable++',
      '終了したプロセスを「断られた」として数える'),
+    (S, '\t\ts.SkippedProtected++', '\t\ts.SkippedUnreadable++',
+     '保護プロセスを「断られた」に数える（全 Windows 端末が恒常的に failed、P1-22 項目 6）'),
+    (L, '\t\tif st.countSkip(skip) {\n\t\t\tcontinue\n\t\t}\n', '',
+     'Linux の走査が、飛ばすべきプロセスを数えずに走査へ進む'),
     (L, 'var scanPidMapsStatsFn = scanPidMapsStats',
         'var scanPidMapsStatsFn = func(int, string) ([]MemoryFinding, int, skipReason) '
         '{ return nil, 0, skipNone }',
@@ -86,7 +91,8 @@ RUN = ('TestClassifySkipSeparatesGoneFromDenied|'
        'TestTheSkipBreakdownIsLogged|TestARealScanReportsItsCoverage|'
        'TestDeniedProcessesLandInSkippedUnreadable|TestGoneProcessesLandInSkippedGone|'
        'TestOnlyDeniedProcessesTurnTheEndpointRed|'
-       'TestScanPidMapsClassifiesAMissingPID|TestTheDefaultMapsScannerIsTheRealOne')
+       'TestScanPidMapsClassifiesAMissingPID|TestTheDefaultMapsScannerIsTheRealOne|'
+       'TestProtectedProcessesAreCountedApart|TestProtectedProcessesAloneDoNotTurnTheEndpointRed')
 
 HARNESS = Harness(
     root=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),

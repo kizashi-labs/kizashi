@@ -19,8 +19,21 @@
   Properties (pass with msiexec /i ... SERVERURL=... or an Intune command line):
 
     SERVERURL         required for the service to start
-    ENROLLMENTTOKEN   optional
+    ENROLLMENTTOKENFILE  a file holding the enrollment token (deployed alongside
+                      the MSI). Required for mTLS (the default); copied to
+                      enrollment.token. A PATH, not the token: WixQuietExec writes
+                      the expanded command line to the MSI log, so a token passed
+                      on it would sit in every deployment log.
+    ENROLLMENTTOKEN   not used (kept so existing command lines still parse)
+    CACERTPATH        platform CA file (deployed alongside the MSI). Required
+                      for mTLS (the default, debt P1-13)
+    CAFINGERPRINT     optional SHA-256 of that CA, checked before it is used
+    INGESTIONTLS      "0" = plaintext gRPC, ONLY for a server whose ingestion
+                      still runs plaintext. Unset = mTLS
     AGENTVARIANT      optional, reserved for future variant builds
+
+  Without CACERTPATH + ENROLLMENTTOKEN (or INGESTIONTLS=0), -write-config
+  refuses and writes no agent.toml.
 
   Build:
     wix build edr-agent.wxs -arch x64 -d BinDir=<dir> -d Version=<x.y.z> -o edr-agent.msi
@@ -49,6 +62,10 @@
 
     <Property Id="SERVERURL" Secure="yes" />
     <Property Id="ENROLLMENTTOKEN" Secure="yes" Hidden="yes" />
+    <Property Id="ENROLLMENTTOKENFILE" Secure="yes" />
+    <Property Id="CACERTPATH" Secure="yes" />
+    <Property Id="CAFINGERPRINT" Secure="yes" />
+    <Property Id="INGESTIONTLS" Secure="yes" />
     <Property Id="AGENTVARIANT" Secure="yes" />
 
     <!-- ARPNOMODIFY: the agent has no repair story worth exposing in Programs
@@ -57,6 +74,24 @@
     <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="ARPPRODUCTICON" Value="AgentIcon" />
 
+    <!-- ACL: every folder below is locked to SYSTEM and Administrators
+         (SDDL D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA) — protected, inherited by
+         everything created inside, by SID so it holds on localized Windows).
+
+         ProgramData の既定 ACL は Users に「読み取り」と「ファイル／フォルダの
+         作成」を継承させる。ここに何も指定しないと、端末の一般ユーザーが
+           - agent.toml・enrollment.token・agent.key（mTLS の秘密鍵）を読める
+             （エージェントは 0600 で書くが、Windows ではモードは効かず、
+             親フォルダの ACL を継承する。enrollment.WriteFileAtomic のコメント）
+           - LocalSystem で動くサービスの bin\ に新しいファイルを置ける
+         状態になる。install.ps1（New-SecureDirectory）とサーバ配布の
+         スクリプト（icacls /inheritance:r）は既に同じ制限をかけており、
+         MSI だけが抜けていた（台帳 P4-11）。
+
+         Set on each folder rather than only on EDRAgent, so the result does not
+         depend on the order CreateFolders visits them. Setting a protected DACL
+         also re-propagates to what is already there, so an upgrade fixes the
+         files an earlier MSI left readable. -->
     <StandardDirectory Id="CommonAppDataFolder">
       <Directory Id="INSTALLFOLDER" Name="EDRAgent">
         <Directory Id="BINFOLDER"  Name="bin" />
@@ -68,6 +103,9 @@
 
     <ComponentGroup Id="AgentFiles" Directory="BINFOLDER">
       <Component Id="AgentExe" Guid="*">
+        <CreateFolder>
+          <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
+        </CreateFolder>
         <File Id="edr_agent_exe"
               Source="$(var.BinDir)\edr-agent.exe"
               KeyPath="yes" />
@@ -100,6 +138,17 @@
               ThirdFailureActionType="restart"
               RestartServiceDelayInSeconds="30"
               ResetPeriodInDays="1" />
+          <!-- util:ServiceConfig above only covers a crash. This is the MSI
+               equivalent of `sc.exe failureflag 1`: apply those same actions
+               when the service exits non-zero without reporting an error to
+               the SCM, which is how the watchdog asks to be restarted after
+               replacing itself. Without it the watchdog self-update leaves the
+               endpoint with no agent and no watchdog. -->
+          <ServiceConfig
+              OnInstall="yes"
+              OnReinstall="yes"
+              OnUninstall="no"
+              FailureActionsWhen="failedToStopOrReturnedError" />
         </ServiceInstall>
 
         <ServiceControl Id="WatchdogControl"
@@ -117,21 +166,30 @@
          a host where something happened. -->
     <ComponentGroup Id="AgentDirs">
       <Component Id="LogDir" Directory="LOGFOLDER" Guid="*">
-        <CreateFolder />
+        <CreateFolder>
+          <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
+        </CreateFolder>
         <RegistryValue Root="HKLM" Key="Software\Kizashi\EDRAgent"
                        Name="LogDir" Type="string" Value="[LOGFOLDER]" KeyPath="yes" />
       </Component>
       <Component Id="DataDir" Directory="DATAFOLDER" Guid="*">
-        <CreateFolder />
+        <CreateFolder>
+          <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
+        </CreateFolder>
         <RegistryValue Root="HKLM" Key="Software\Kizashi\EDRAgent"
                        Name="DataDir" Type="string" Value="[DATAFOLDER]" KeyPath="yes" />
       </Component>
       <Component Id="QuarantineDir" Directory="QUARANTINEFOLDER" Guid="*">
-        <CreateFolder />
+        <CreateFolder>
+          <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
+        </CreateFolder>
         <RegistryValue Root="HKLM" Key="Software\Kizashi\EDRAgent"
                        Name="QuarantineDir" Type="string" Value="[QUARANTINEFOLDER]" KeyPath="yes" />
       </Component>
       <Component Id="InstallMarker" Directory="INSTALLFOLDER" Guid="*">
+        <CreateFolder>
+          <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
+        </CreateFolder>
         <RegistryValue Root="HKLM" Key="Software\Kizashi\EDRAgent"
                        Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
       </Component>
@@ -157,15 +215,20 @@
          managed by Intune, those are the normal removal routes, not edge cases.
     -->
     <SetProperty Id="ConfigureAgent"
-                 Value="&quot;[BINFOLDER]edr-agent.exe&quot; -config &quot;[INSTALLFOLDER]agent.toml&quot; -write-config -server &quot;[SERVERURL]&quot;"
+                 Value="&quot;[BINFOLDER]edr-agent.exe&quot; -config &quot;[INSTALLFOLDER]agent.toml&quot; -write-config -server &quot;[SERVERURL]&quot; -token-file &quot;[ENROLLMENTTOKENFILE]&quot; -ca-cert &quot;[CACERTPATH]&quot; -ca-fingerprint &quot;[CAFINGERPRINT]&quot; -ingestion-tls &quot;[INGESTIONTLS]&quot;"
                  Before="ConfigureAgent"
                  Sequence="execute" />
 
+    <!-- **No secret on this command line.** WixQuietExec logs the expanded
+         command line itself, so Hidden / HideTarget cannot keep a token out of
+         the MSI log (Codex review, #2248). The token goes in as a file path
+         (ENROLLMENTTOKENFILE). HideTarget stays as a second layer. -->
     <CustomAction Id="ConfigureAgent"
                   BinaryRef="Wix4UtilCA_X64"
                   DllEntry="WixQuietExec64"
                   Execute="deferred"
                   Impersonate="no"
+                  HideTarget="yes"
                   Return="ignore" />
 
     <SetProperty Id="VerifyUninstall"

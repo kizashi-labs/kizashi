@@ -32,6 +32,20 @@ App:       v{{ .Chart.AppVersion }}
 {{- end }}
 
 ------------------------------------------------------------
+  Migrations
+------------------------------------------------------------
+
+  Migrations ran once in the pre-install/pre-upgrade Job
+  "{{ include "kizashi.fullname" . }}-migrate" (api-server migrate). The api pods
+  run with RUN_MIGRATIONS=false and wait for it in an initContainer.
+{{- if not .Values.api.ca.existingSecret }}
+
+  WARNING: api.ca.existingSecret is empty. The endpoint CA lives in the pod's
+  emptyDir and changes whenever the pod is replaced; enrolled endpoints stop
+  connecting. Provide a Secret with ca.crt and ca.key for production.
+{{- end }}
+
+------------------------------------------------------------
   Component Status
 ------------------------------------------------------------
 
@@ -55,6 +69,10 @@ App:       v{{ .Chart.AppVersion }}
   namespace {{ .Release.Namespace }} containing:
     - postgresql-password
     - jwt-secret
+    - ingest-db-password / detect-db-password (edr_ingest / edr_detect)
+    - ca-signer-token
+    - nats-api-password / nats-ingestion-password / nats-detection-password
+      (give the same values to the NATS servers: deploy/nats/auth.conf)
 
   IMPORTANT: Save these credentials now. Retrieve them with:
 
@@ -73,7 +91,7 @@ App:       v{{ .Chart.AppVersion }}
 ------------------------------------------------------------
 
 {{- $hpaEnabled := false }}
-{{- range $c := list "api" "ingestion" "detection" "frontend" }}
+{{- range $c := list "api" "ingestion" "frontend" }}
 {{- if (index $.Values $c).autoscaling.enabled }}
 {{- $hpaEnabled = true }}
   HPA enabled for: {{ $c }} ({{ (index $.Values $c).autoscaling.minReplicas }}-{{ (index $.Values $c).autoscaling.maxReplicas }} replicas)
@@ -82,7 +100,10 @@ App:       v{{ .Chart.AppVersion }}
 {{- if not $hpaEnabled }}
   Autoscaling is disabled for all components.
   Enable per component with: --set api.autoscaling.enabled=true
+  (api needs api.ca.existingSecret for more than one replica)
 {{- end }}
+  detection always runs as a single replica (no HPA): its consumers share one
+  JetStream durable, so a second replica splits each endpoint's events.
 
 ------------------------------------------------------------
   Monitoring
@@ -95,6 +116,4 @@ App:       v{{ .Chart.AppVersion }}
   Enable with: --set monitoring.serviceMonitor.enabled=true
 {{- end }}
 
-============================================================
-  Documentation: https://github.com/your-org/kizashi-edr
 ============================================================

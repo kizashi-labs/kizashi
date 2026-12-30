@@ -8,16 +8,20 @@ import {
   PieChart, Pie, Legend,
 } from 'recharts'
 import { apiFetch, apiFetchList } from '@/lib/api'
+import { alertAggregatePath, unresolvedByLevel, UNRESOLVED_STATUSES, type AlertAggregate } from '@/lib/alertAggregate'
+import { killChainCounts, type KillChainStageRow } from '@/lib/killChainStats'
 import {
   LayoutDashboard, GripVertical, Settings2, RefreshCw,
   EyeOff, BarChart2, AlertTriangle, Server, Shield,
   X, Plus, RotateCcw, ShieldCheck, Rss, TrendingUp,
-  Bot, Bookmark, Search, FileText, Crosshair, Inbox,
+  Bookmark, Search, FileText, Crosshair, Inbox,
 } from 'lucide-react'
 import Link from 'next/link'
 
+import { inEdition, type EditionFeature } from '@/lib/edition'
 import { PageDataUnavailable } from '@/components/PageDataUnavailable'
 import { PageSaveFailed } from '@/components/PageSaveFailed'
+import { Unoffered, isUnoffered } from '@/components/Unoffered'
 
 // ── Types ────────────────────────────────────────────────────────
 
@@ -63,10 +67,17 @@ interface AlertItem {
   created_at: string
 }
 
-interface AgentItem {
-  id: string
-  hostname?: string
-  status?: string
+/**
+ * 端末の台数。一覧の 1 ページを数えず、状態ごとの `total` から作る。
+ * `total` は 30 日以上未確認（inactive）と削除済みを含まない —— サーバの
+ * agentstatus.Gone と同じ母数で、戻ってこない端末がオンライン率を下げ続けない。
+ */
+interface AgentCounts {
+  total: number
+  online: number
+  offline: number
+  /** 隔離中・エラーなど */
+  other: number
 }
 
 interface IncidentItem {
@@ -75,6 +86,71 @@ interface IncidentItem {
   severity: number | string
   status: string
 }
+
+/** 一覧 API の応答のうち、件数に使う部分。 */
+interface ListPage<T> { data?: T[]; total?: number }
+
+/**
+ * 一覧の応答から総数を読む。欄が無ければ失敗にする —— 0 や配列の長さで埋めると、
+ * 読めなかったことが「0 件」や「5 件」に見える。
+ */
+function totalOf(res: ListPage<unknown>): number {
+  if (typeof res?.total !== 'number') throw new Error('応答に total がありません')
+  return res.total
+}
+
+async function fetchAgentCounts(): Promise<AgentCounts> {
+  const [all, online, offline, inactive] = (await Promise.all([
+    apiFetch<ListPage<unknown>>('/api/v1/agents?per_page=1'),
+    apiFetch<ListPage<unknown>>('/api/v1/agents?per_page=1&status=online'),
+    apiFetch<ListPage<unknown>>('/api/v1/agents?per_page=1&status=offline'),
+    apiFetch<ListPage<unknown>>('/api/v1/agents?per_page=1&status=inactive'),
+  ])).map(totalOf)
+  // 4 本は同時刻の値ではないので、合計は内訳から作って必ず一致させる。
+  const other = Math.max(0, all - online - offline - inactive)
+  return { total: online + offline + other, online, offline, other }
+}
+
+/** 未対応インシデント。items は新しい順の先頭だけなので、件数は total を使う。 */
+interface OpenIncidents { items: IncidentItem[]; total: number }
+
+async function fetchOpenIncidents(): Promise<OpenIncidents> {
+  // 200 はサーバの per_page の上限。Critical の件数を数えるために広めに取る。
+  const res = await apiFetch<ListPage<IncidentItem>>('/api/v1/incidents?status=open&per_page=200')
+  return { items: res.data ?? [], total: totalOf(res) }
+}
+
+/** 未解決（新規・調査中）のアラート。全期間。 */
+interface UnresolvedAlerts { total: number; critical: number }
+
+/**
+ * 未解決の件数と Critical の内数を、同じ集計から出す。
+ *
+ * **期間で切らない。** 以前は SOC 指標（直近 7 日に発生したもの）の件数を断りなく
+ * 「未対応アラート」と出していて、古い未解決が消えていた。検証環境の実測
+ * （2026-12-30）では未解決 174 件・うち Critical 16 件が、123 件・0 件に見えていた。
+ */
+async function fetchUnresolvedAlerts(): Promise<UnresolvedAlerts> {
+  // 集計 API の status は 1 つずつしか受けない。
+  const levels = await Promise.all(UNRESOLVED_STATUSES.map(async status =>
+    unresolvedByLevel(await apiFetch<AlertAggregate>(alertAggregatePath({ status })))))
+  return levels.reduce<UnresolvedAlerts>((acc, l) => ({
+    total: acc.total + l.critical + l.high + l.medium + l.low,
+    critical: acc.critical + l.critical,
+  }), { total: 0, critical: 0 })
+}
+
+function useUnresolvedAlerts() {
+  return useQuery<UnresolvedAlerts>({
+    queryKey: ['dashboard-unresolved-alerts'],
+    queryFn: fetchUnresolvedAlerts,
+    refetchInterval: 60_000,
+    retry: false,
+  })
+}
+
+/** 一覧として見せる件数。 */
+const LIST_ROWS = 5
 
 interface ComplianceScore {
   agent_id: string
@@ -96,9 +172,12 @@ interface TopEndpoint {
 }
 
 interface DetectionRate {
+  // 人が解決した割合。仕組みが閉じたもの（端末の復帰・放置で閉じたもの）は
+  // auto_closed_* に分けて返る。重複排除で統合した写しは母数に入らない。
   resolution_rate: number
+  auto_closed_7d?: number
+  auto_closed_rate?: number
   avg_resolution_hours: number
-  open_critical: number
 }
 
 // ── Widget ID constants (for localStorage) ───────────────────────
@@ -196,7 +275,7 @@ const WIDGET_LABELS: Record<WidgetType, string> = {
   threat_feeds:            '脅威フィード',
   nist_score:              'Security Score (NIST CSF)',
   active_incidents_count:  'Active Incidents',
-  ai_insight:              'AI Insight',
+  ai_insight:              'アラート概況',
   watchlist_hits:          'Watchlist Hits',
   quick_actions:           'Quick Actions',
   threat_map:              '脅威マップ (GeoIP)',
@@ -223,7 +302,7 @@ const WIDGET_ICONS: Record<WidgetType, React.ComponentType<{ className?: string 
   threat_feeds:            Rss,
   nist_score:              ShieldCheck,
   active_incidents_count:  AlertTriangle,
-  ai_insight:              Bot,
+  ai_insight:              AlertTriangle,
   watchlist_hits:          Bookmark,
   quick_actions:           Search,
   threat_map:              TrendingUp,
@@ -270,25 +349,20 @@ interface SocMetricsSummary {
   false_positive_rate: number
 }
 
-function QuickStatsWidget({
-  alerts, agents, incidents,
-}: {
-  alerts: AlertItem[]
-  agents: AgentItem[]
-  incidents: IncidentItem[]
-}) {
+function QuickStatsWidget({ agents, incidents }: { agents: AgentCounts; incidents?: OpenIncidents }) {
   const { data: kpi } = useQuery<SocMetricsSummary>({
     queryKey: ['soc-metrics-kpi'],
     queryFn: () => apiFetch('/api/v1/soc-metrics/summary?days=7'),
     refetchInterval: 60_000,
     retry: false,
+    enabled: inEdition('soc_metrics'),
   })
+  const { data: unresolved, isError: unresolvedError } = useUnresolvedAlerts()
 
-  const criticalAlerts = alerts.filter(a => Number(a.severity) >= 9).length
-  const onlineAgents   = agents.filter(a => !a.status || a.status === 'online').length
-  const totalAgents    = agents.length
-  const onlineRate     = totalAgents > 0 ? Math.round(onlineAgents / totalAgents * 100) : 0
-  const criticalInc    = incidents.filter(i => Number(i.severity) >= 9).length
+  const onlineRate      = agents.total > 0 ? Math.round(agents.online / agents.total * 100) : null
+  const criticalInc     = (incidents?.items ?? []).filter(i => Number(i.severity) >= 9).length
+  // 取れた行より総数が多ければ、Critical は「少なくともこの件数」としか言えない。
+  const criticalIncMore = incidents != null && incidents.total > incidents.items.length
 
   const fmtHours = (h: number | undefined) => {
     if (h == null || h === 0) return '—'
@@ -299,34 +373,35 @@ function QuickStatsWidget({
   const mainStats = [
     {
       label: '未対応アラート',
-      value: kpi?.open_alerts ?? alerts.length,
+      value: unresolvedError ? '—' : (unresolved?.total ?? '—'),
       color: '#e8002d',
       icon: AlertTriangle,
-      sub: criticalAlerts > 0 ? `うち Critical ${criticalAlerts}件` : '新規・調査中',
+      sub: unresolvedError ? '件数を取得できませんでした'
+        : unresolved?.critical ? `うち Critical ${unresolved.critical}件` : '新規・調査中',
       href: '/alerts',
     },
     {
       label: 'エージェント',
-      value: `${onlineAgents}/${totalAgents}`,
-      color: onlineRate >= 90 ? '#00e676' : onlineRate >= 70 ? '#ff9800' : '#e8002d',
+      value: `${agents.online}/${agents.total}`,
+      color: onlineRate == null ? '#7d92b0' : onlineRate >= 90 ? '#00e676' : onlineRate >= 70 ? '#ff9800' : '#e8002d',
       icon: Server,
-      sub: `オンライン率 ${onlineRate}%`,
+      sub: onlineRate == null ? '登録された端末なし' : `オンライン率 ${onlineRate}%`,
       href: '/endpoints',
     },
-    {
+    ...(incidents ? [{
       label: 'オープンインシデント',
-      value: incidents.length,
+      value: incidents.total,
       color: '#ff9800',
       icon: Shield,
-      sub: criticalInc > 0 ? `うち Critical ${criticalInc}件` : '未解決',
+      sub: criticalInc > 0 ? `うち Critical ${criticalInc}件${criticalIncMore ? '以上' : ''}` : '未解決',
       href: '/incidents',
-    },
+    }] : []),
   ]
 
   return (
     <div className="flex flex-col gap-2 h-full">
       {/* メイン3カード */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 flex-1">
+      <div className={`grid grid-cols-1 ${mainStats.length === 3 ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-2 flex-1`}>
         {mainStats.map(s => {
           const Icon = s.icon
           return (
@@ -348,7 +423,7 @@ function QuickStatsWidget({
         })}
       </div>
       {/* MTTD / MTTR バー */}
-      <div className="grid grid-cols-2 gap-2">
+      {inEdition('soc_metrics') && <div className="grid grid-cols-2 gap-2">
         {[
           { label: 'MTTD（平均検知時間）', value: fmtHours(kpi?.mttd_hours), color: '#1a6bff' },
           { label: 'MTTR（平均対応時間）', value: fmtHours(kpi?.mttr_hours), color: '#00c853' },
@@ -358,7 +433,7 @@ function QuickStatsWidget({
             <span className="text-sm font-bold tabular-nums" style={{ color: m.color }}>{m.value}</span>
           </div>
         ))}
-      </div>
+      </div>}
     </div>
   )
 }
@@ -396,12 +471,12 @@ function AlertSummaryWidget({ alerts }: { alerts: AlertItem[] }) {
 
 const AGENT_COLORS = { online: '#00e676', offline: '#e8002d', other: '#ff9800' }
 
-function AgentStatusWidget({ agents, total }: { agents: AgentItem[]; total: number }) {
-  const online = agents.length
-  const offline = Math.max(0, total - online)
+function AgentStatusWidget({ agents }: { agents: AgentCounts }) {
+  const { total, online, offline, other } = agents
   const data = [
     { name: 'オンライン', value: online, fill: AGENT_COLORS.online },
     { name: 'オフライン', value: offline, fill: AGENT_COLORS.offline },
+    { name: 'その他', value: other, fill: AGENT_COLORS.other },
   ].filter(d => d.value > 0)
 
   if (total === 0) {
@@ -519,19 +594,32 @@ function ComplianceScoreWidget({ scores }: { scores: ComplianceScore[] }) {
   )
 }
 
-function SeverityChartWidget({ alerts }: { alerts: AlertItem[] }) {
+function SeverityChartWidget() {
+  // 以前は最新 5 件のアラートを数えていたので、棒の合計が 5 を超えなかった。
+  const { data, isLoading, isError } = useQuery<AlertStatSummary>({
+    queryKey: ['dashboard-alert-stats'],
+    queryFn: () => apiFetch('/api/v1/alerts/stats'),
+    refetchInterval: 60_000,
+  })
+  if (isLoading) {
+    return <div className="h-[180px] bg-[#19253d]/60 rounded-sm animate-pulse" />
+  }
+  if (isError || !data?.by_severity) {
+    return <WidgetFetchFailed what="重大度別の件数" />
+  }
+
   const buckets: Record<string, number> = {
     '低 (1-4)': 0,
     '中 (5-6)': 0,
     '高 (7-8)': 0,
     'クリティカル (9-10)': 0,
   }
-  for (const a of alerts) {
-    const n = Number(a.severity)
-    if (n >= 9) buckets['クリティカル (9-10)']++
-    else if (n >= 7) buckets['高 (7-8)']++
-    else if (n >= 5) buckets['中 (5-6)']++
-    else buckets['低 (1-4)']++
+  for (const [severity, count] of Object.entries(data.by_severity)) {
+    const n = Number(severity)
+    if (n >= 9) buckets['クリティカル (9-10)'] += count
+    else if (n >= 7) buckets['高 (7-8)'] += count
+    else if (n >= 5) buckets['中 (5-6)'] += count
+    else buckets['低 (1-4)'] += count
   }
   const chartData = Object.entries(buckets).map(([name, count]) => ({ name, count }))
   const barColors = ['#1a6bff', '#ff9800', '#ff6b35', '#e8002d']
@@ -558,15 +646,20 @@ function SeverityChartWidget({ alerts }: { alerts: AlertItem[] }) {
 }
 
 function AlertTrendWidget() {
-  const { data, isLoading } = useQuery<{ trend: AlertTrendDay[] }>({
+  // 以前は失敗しても「データなし」と出していた（成功して 0 件と同じ文言）。
+  const { data, isLoading, isError } = useQuery<{ trend: AlertTrendDay[] }>({
     queryKey: ['dashboard-alert-trend'],
     queryFn: () => apiFetch('/api/v1/dashboard/alert-trend?days=7'),
     refetchInterval: 60_000,
     retry: false,
   })
 
-  const trend = data?.trend ?? []
+  const trend = Array.isArray(data?.trend) ? data.trend : []
   const maxCount = trend.reduce((m, d) => Math.max(m, d.count), 1)
+
+  if (isError) {
+    return <WidgetFetchFailed what="アラート推移" />
+  }
 
   if (isLoading) {
     return (
@@ -581,7 +674,7 @@ function AlertTrendWidget() {
   if (trend.length === 0) {
     return (
       <div className="flex items-center justify-center h-full text-[#3d5068] text-sm">
-        データなし
+        直近 7 日のアラートなし
       </div>
     )
   }
@@ -623,14 +716,18 @@ function AlertTrendWidget() {
 }
 
 function TopEndpointsWidget() {
-  const { data, isLoading } = useQuery<{ endpoints: TopEndpoint[] }>({
+  const { data, isLoading, isError } = useQuery<{ endpoints: TopEndpoint[] }>({
     queryKey: ['dashboard-top-endpoints'],
     queryFn: () => apiFetch('/api/v1/dashboard/top-endpoints'),
     refetchInterval: 60_000,
     retry: false,
   })
 
-  const endpoints = data?.endpoints ?? []
+  const endpoints = Array.isArray(data?.endpoints) ? data.endpoints : []
+
+  if (isError) {
+    return <WidgetFetchFailed what="アラートの多いエンドポイント" />
+  }
 
   if (isLoading) {
     return (
@@ -645,7 +742,7 @@ function TopEndpointsWidget() {
   if (endpoints.length === 0) {
     return (
       <div className="flex items-center justify-center h-full text-[#3d5068] text-sm">
-        データなし
+        直近 7 日にアラートのあったエンドポイントなし
       </div>
     )
   }
@@ -684,12 +781,20 @@ function TopEndpointsWidget() {
 }
 
 function DetectionRateWidget() {
-  const { data, isLoading } = useQuery<DetectionRate>({
+  // open_critical は直近 7 日に発生した分だけなので使わない。クイック統計の内数と揃える。
+  const { data: unresolved, isError: unresolvedError } = useUnresolvedAlerts()
+  const { data, isLoading, isError } = useQuery<DetectionRate>({
     queryKey: ['dashboard-detection-rate'],
     queryFn: () => apiFetch('/api/v1/dashboard/detection-rate'),
     refetchInterval: 60_000,
     retry: false,
   })
+
+  // 以前は失敗も「データなし」だった。解決率 0% と並ぶ場所なので、
+  // 読めなかったことははっきり言う。
+  if (isError) {
+    return <WidgetFetchFailed what="解決率" />
+  }
 
   if (isLoading) {
     return (
@@ -719,7 +824,12 @@ function DetectionRateWidget() {
         </span>
         <span className="text-xl font-bold" style={{ color: rateColor }}>%</span>
       </div>
-      <p className="text-xs text-[#3d5068]">解決率</p>
+      <p className="text-xs text-[#3d5068]">解決率（人の対応・直近 7 日）</p>
+      {data.auto_closed_7d != null && (
+        <p className="text-[10px] text-[#3d5068] -mt-3 tabular-nums" title="端末の復帰や放置の期限で、仕組みが閉じたアラート。解決率には含めていません">
+          別に自動クローズ {Math.round(data.auto_closed_rate ?? 0)}%（{data.auto_closed_7d} 件）
+        </p>
+      )}
       <div className="flex gap-6 text-center">
         <div>
           <p className="text-sm font-semibold text-[#e2e8f4] tabular-nums">
@@ -729,9 +839,11 @@ function DetectionRateWidget() {
         </div>
         <div>
           <p className="text-sm font-semibold tabular-nums" style={{ color: '#e8002d' }}>
-            {data.open_critical ?? 0}
+            {unresolvedError ? '—' : (unresolved?.critical ?? '—')}
           </p>
-          <p className="text-[10px] text-[#3d5068] mt-0.5">未解決クリティカル</p>
+          <p className="text-[10px] text-[#3d5068] mt-0.5">
+            {unresolvedError ? '未解決クリティカルを取得できませんでした' : '未解決クリティカル（全期間）'}
+          </p>
         </div>
       </div>
     </div>
@@ -740,10 +852,8 @@ function DetectionRateWidget() {
 
 // ── Additional widgets ───────────────────────────────────────────
 
-function AgentStatsWidget({ agents }: { agents: AgentItem[] }) {
-  const online = agents.filter(a => a.status === 'online' || !a.status).length
-  const offline = agents.filter(a => a.status === 'offline').length
-  const other = agents.length - online - offline
+function AgentStatsWidget({ agents }: { agents: AgentCounts }) {
+  const { online, offline, other } = agents
 
   return (
     <div className="flex flex-col gap-3 h-full justify-center">
@@ -792,9 +902,25 @@ function RecentAlertsWidget({ alerts }: { alerts: AlertItem[] }) {
   )
 }
 
-function ActiveIncidentsWidget({ incidents }: { incidents: IncidentItem[] }) {
-  const active = incidents.filter(i => i.status === 'open' || i.status === 'investigating')
-  if (active.length === 0) {
+function ActiveIncidentsWidget() {
+  // アクティブ = 解決済み・クローズ済み以外（サーバの status=active。サイドバーの
+  // 件数と同じ）。以前は status=open の先頭 5 件から数えていて、調査中が入らなかった。
+  const { data, isLoading, isError } = useQuery<OpenIncidents>({
+    queryKey: ['dashboard-active-incidents'],
+    queryFn: async () => {
+      const res = await apiFetch<ListPage<IncidentItem>>('/api/v1/incidents?status=active&per_page=4')
+      return { items: res.data ?? [], total: totalOf(res) }
+    },
+    refetchInterval: 30_000,
+    retry: false,
+  })
+  if (isLoading) {
+    return <div className="flex items-center justify-center h-full text-[#3d5068] text-sm">読み込み中...</div>
+  }
+  if (isError || !data) {
+    return <WidgetFetchFailed what="アクティブインシデント" />
+  }
+  if (data.total === 0) {
     return (
       <div className="flex items-center justify-center h-full text-[#3d5068] text-sm">
         アクティブインシデントなし
@@ -804,10 +930,10 @@ function ActiveIncidentsWidget({ incidents }: { incidents: IncidentItem[] }) {
   return (
     <div className="space-y-1.5">
       <div className="flex items-center gap-2 mb-3">
-        <span className="text-2xl font-bold text-orange-400">{active.length}</span>
+        <span className="text-2xl font-bold text-orange-400">{data.total}</span>
         <span className="text-xs text-[#3d5068]">件アクティブ</span>
       </div>
-      {active.slice(0, 4).map(inc => (
+      {data.items.slice(0, 4).map(inc => (
         <div key={inc.id} className="flex items-center gap-2 text-xs">
           <span className="w-2 h-2 rounded-full shrink-0" style={{ background: severityColor(inc.severity) }} />
           <span className="flex-1 text-[#7d92b0] truncate">{inc.title}</span>
@@ -839,15 +965,25 @@ function SecurityScoreWidget({ scores }: { scores: ComplianceScore[] }) {
   )
 }
 
+/** GET /api/v1/threat-intel/feeds の 1 行（store.ThreatFeed の一部）。 */
+interface ThreatFeedRow { id?: string; name: string; is_active: boolean; last_sync_at?: string }
+
 function ThreatFeedsWidget() {
-  const { data, isLoading } = useQuery<{ feeds?: Array<{ name: string; enabled: boolean; last_sync?: string }> }>({
+  // サーバ（threat_feeds_handler.go の List）は `{"data": [...], "total": N}` を返し、
+  // 各行は `is_active`・`last_sync_at`。以前は `feeds`・`enabled`・`last_sync` を
+  // 読んでいたので、**取得に成功しても常に「フィードなし」**で、失敗しても同じ文言だった。
+  const { data, isLoading, isError } = useQuery<{ data?: ThreatFeedRow[] }>({
     queryKey: ['dashboard-threat-feeds'],
     queryFn: () => apiFetch('/api/v1/threat-intel/feeds'),
     refetchInterval: 300_000,
     retry: false,
   })
 
-  const feeds = data?.feeds ?? []
+  const feeds = Array.isArray(data?.data) ? data.data : []
+
+  if (isError) {
+    return <WidgetFetchFailed what="脅威フィードの一覧" />
+  }
 
   if (isLoading) {
     return (
@@ -862,7 +998,7 @@ function ThreatFeedsWidget() {
   if (feeds.length === 0) {
     return (
       <div className="flex items-center justify-center h-full text-[#3d5068] text-sm">
-        フィードなし
+        登録されたフィードなし
       </div>
     )
   }
@@ -870,11 +1006,16 @@ function ThreatFeedsWidget() {
   return (
     <div className="space-y-1.5">
       {feeds.slice(0, 5).map(feed => (
-        <div key={feed.name} className="flex items-center gap-2 px-3 py-2 rounded-lg bg-[#19253d]/50">
-          <span className={`w-2 h-2 rounded-full shrink-0 ${feed.enabled ? 'bg-green-400' : 'bg-gray-600'}`} />
+        <div key={feed.id ?? feed.name} className="flex items-center gap-2 px-3 py-2 rounded-lg bg-[#19253d]/50">
+          <span
+            className={`w-2 h-2 rounded-full shrink-0 ${feed.is_active ? 'bg-green-400' : 'bg-gray-600'}`}
+            title={feed.is_active ? '有効' : '無効'}
+          />
           <span className="flex-1 text-xs text-[#e2e8f4] truncate">{feed.name}</span>
-          {feed.last_sync && (
-            <span className="text-[10px] text-[#3d5068]">{formatDate(feed.last_sync)}</span>
+          {feed.last_sync_at ? (
+            <span className="text-[10px] text-[#3d5068]">{formatDate(feed.last_sync_at)}</span>
+          ) : (
+            <span className="text-[10px] text-[#3d5068]">未同期</span>
           )}
         </div>
       ))}
@@ -955,28 +1096,14 @@ function NistScoreWidget() {
   )
 }
 
-function ActiveIncidentsCountWidget({ incidents }: { incidents: IncidentItem[] }) {
-  const { user } = useAuth()
-  const isAdmin = user?.role === 'admin'
-  const { data } = useQuery<{ data?: IncidentItem[]; items?: IncidentItem[] }>({
-    queryKey: ['dashboard-incidents-widget'],
-    queryFn: () => apiFetch('/api/v1/admin/incidents?status=open&per_page=5'),
-    refetchInterval: 30_000,
-    retry: false,
-    enabled: isAdmin,
-  })
-
-  const rawIncidents = data?.data ?? data?.items ?? data ?? incidents
-  const allIncidents = Array.isArray(rawIncidents) ? rawIncidents : incidents
-  const open = allIncidents.filter(i => i.status === 'open' || i.status === 'investigating' || !i.status)
-  const count = open.length > 0 ? open.length : incidents.filter(i => ['open', 'investigating'].includes(i.status)).length
-  const mostRecent = open[0] ?? incidents[0]
+function ActiveIncidentsCountWidget({ incidents }: { incidents: OpenIncidents }) {
+  const mostRecent = incidents.items[0]
 
   return (
     <div className="flex flex-col justify-center h-full gap-3 py-2">
       <div className="flex items-center gap-3">
         <div className="flex flex-col">
-          <span className="text-4xl font-extrabold tabular-nums text-orange-400">{count}</span>
+          <span className="text-4xl font-extrabold tabular-nums text-orange-400">{incidents.total}</span>
           <span className="text-[11px] text-[#3d5068] mt-0.5">open incidents</span>
         </div>
       </div>
@@ -996,23 +1123,49 @@ function ActiveIncidentsCountWidget({ incidents }: { incidents: IncidentItem[] }
   )
 }
 
+// 以前は「No critical threats detected in the last 24 hours. 3 alerts require
+// investigation.」「Updated just now · Powered by Falcon AI」「Live」を直書きしていた。
+// AI もデータも通っておらず、件数は常に 3 だった。いまは /alerts/stats が数えた
+// 直近 24 時間の件数と、未対応（open）・調査中の件数をそのまま出す。
+// ウィジェットの ID（ai_insight）は、保存済みの配置が参照するので変えない。
+interface AlertStatSummary {
+  total: number
+  open: number
+  investigating: number
+  today_count: number
+  by_severity?: Record<string, number>
+}
+
 function AIInsightWidget() {
+  const { data, isLoading, isError, dataUpdatedAt } = useQuery<AlertStatSummary>({
+    queryKey: ['dashboard-alert-stats'],
+    queryFn: () => apiFetch('/api/v1/alerts/stats'),
+    refetchInterval: 60_000,
+  })
+
   return (
     <div className="flex items-start gap-4 h-full py-1">
       <div className="shrink-0 w-10 h-10 rounded-full bg-blue-900/30 border border-blue-500/30 flex items-center justify-center mt-0.5">
-        <Bot className="w-5 h-5 text-blue-400" />
+        <AlertTriangle className="w-5 h-5 text-blue-400" />
       </div>
       <div className="flex-1 min-w-0">
-        <div className="flex items-center gap-2 mb-1.5">
-          <p className="text-sm font-semibold text-[#e2e8f4]">AI Security Insight</p>
-          <span className="text-[9px] bg-blue-900/40 text-blue-400 border border-blue-500/30 px-1.5 py-0.5 rounded-full uppercase tracking-wider">
-            Live
-          </span>
-        </div>
-        <p className="text-sm text-[#7d92b0] leading-relaxed">
-          No critical threats detected in the last 24 hours. <span className="text-orange-400 font-medium">3 alerts</span> require investigation.
-        </p>
-        <p className="text-[10px] text-[#3d5068] mt-2">Updated just now · Powered by Falcon AI</p>
+        <p className="text-sm font-semibold text-[#e2e8f4] mb-1.5">アラート概況</p>
+        {isLoading ? (
+          <p className="text-sm text-[#7d92b0]">読み込み中...</p>
+        ) : isError || !data ? (
+          <p className="text-sm text-[#e8002d]">アラートの件数を取得できませんでした（0 件ではありません）</p>
+        ) : (
+          <p className="text-sm text-[#7d92b0] leading-relaxed">
+            直近 24 時間のアラート <span className="text-[#e2e8f4] font-medium">{data.today_count.toLocaleString()} 件</span>。
+            未対応 <Link href="/alerts?status=open" className="text-orange-400 font-medium hover:underline">{data.open.toLocaleString()} 件</Link>
+            ・調査中 <span className="text-[#e2e8f4] font-medium">{data.investigating.toLocaleString()} 件</span>。
+          </p>
+        )}
+        {dataUpdatedAt > 0 && !isError && (
+          <p className="text-[10px] text-[#3d5068] mt-2">
+            {new Date(dataUpdatedAt).toLocaleTimeString()} 時点 · 1 分ごとに更新
+          </p>
+        )}
       </div>
     </div>
   )
@@ -1021,7 +1174,12 @@ function AIInsightWidget() {
 function WatchlistHitsWidget() {
   const { user } = useAuth()
   const isAdmin = user?.role === 'admin'
-  const { data, isLoading } = useQuery<{ today_hits?: number; hits_today?: number; total?: number }>({
+  // サーバ（watchlist.WatchlistStats）は `{total, by_type, hits_today}`。
+  // 以前は `today_hits ?? hits_today ?? total ?? 0` と読んでいたので、
+  // 取得に失敗すると **0 を緑で**（「今日のヒットなし」に見える）出し、
+  // hits_today が無ければ**登録件数（total）をヒット数として**出していた。
+  // 管理者以外は取得自体をしないので、そのときも 0 ではなく「見られない」と言う。
+  const { data, isLoading, isError } = useQuery<{ total?: number; hits_today?: number }>({
     queryKey: ['dashboard-watchlist-hits'],
     queryFn: () => apiFetch('/api/v1/admin/watchlist/stats'),
     refetchInterval: 60_000,
@@ -1029,7 +1187,20 @@ function WatchlistHitsWidget() {
     enabled: isAdmin,
   })
 
-  const hits = data?.today_hits ?? data?.hits_today ?? data?.total ?? 0
+  if (!isAdmin) {
+    return (
+      <div className="flex flex-col items-center justify-center h-28 text-center gap-1">
+        <p className="text-xs text-[#7d92b0]">Watchlist のヒット数は管理者だけが見られます</p>
+        <p className="text-[10px] text-[#3d5068]">0 件という意味ではありません</p>
+      </div>
+    )
+  }
+
+  if (isError) {
+    return <WidgetFetchFailed what="Watchlist の今日のヒット数" />
+  }
+
+  const hits = typeof data?.hits_today === 'number' ? data.hits_today : null
 
   if (isLoading) {
     return (
@@ -1038,6 +1209,11 @@ function WatchlistHitsWidget() {
         <div className="w-20 h-3 bg-[#19253d]/60 rounded-sm" />
       </div>
     )
+  }
+
+  if (hits === null) {
+    // 応答はあったが件数の欄が無い。登録件数などで埋めない。
+    return <WidgetFetchFailed what="Watchlist の今日のヒット数" />
   }
 
   const color = hits > 10 ? '#e8002d' : hits > 0 ? '#ff9800' : '#00c853'
@@ -1064,19 +1240,25 @@ function WatchlistHitsWidget() {
 interface WorkQueueSummary { urgent: unknown[]; today: unknown[]; week: unknown[]; total: number }
 
 function SocQueueSummaryWidget() {
-  const { data, isLoading } = useQuery<WorkQueueSummary>({
+  const { data, isLoading, isError } = useQuery<WorkQueueSummary>({
     queryKey: ['soc-queue-summary'],
     queryFn: () => apiFetch('/api/v1/soc/work-queue'),
     refetchInterval: 60_000,
   })
 
-  const urgent = data?.urgent?.length ?? 0
-  const today  = data?.today?.length  ?? 0
-  const week   = data?.week?.length   ?? 0
-
   if (isLoading) {
     return <div className="flex items-center justify-center h-full text-[#3d5068] text-sm">読み込み中...</div>
   }
+  // 以前は isError を見ず、失敗で緊急・今日中・今週中がすべて 0 になっていた
+  // （「緊急の対応待ちは無い」と読める）。前回の成功値が残っていても、直近が
+  // 失敗なら出さない。
+  if (isError || !data) {
+    return <WidgetFetchFailed what="SOC ワークキューの件数" />
+  }
+
+  const urgent = data.urgent?.length ?? 0
+  const today  = data.today?.length  ?? 0
+  const week   = data.week?.length   ?? 0
 
   return (
     <div className="flex flex-col gap-3 h-full py-1">
@@ -1185,7 +1367,17 @@ function WidgetUnavailable({ what }: { what: string }) {
 // 空の状態より悪いのはこちらです。空は「まだ何も無い」ですが、これは
 // 「北朝鮮から54件来ている」という、事実でない具体的な主張です。
 
+// geo-stats は 501（GeoIP の付与が無い）。一覧に載っている間は問い合わせ自体を
+// 走らせない —— 子を描かないので ThreatMapWidgetLive の useQuery は呼ばれない。
 function ThreatMapWidget() {
+  return (
+    <Unoffered feature="alert-geoip" variant="section">
+      <ThreatMapWidgetLive />
+    </Unoffered>
+  )
+}
+
+function ThreatMapWidgetLive() {
   const { data, isLoading, error } = useQuery<{ data?: GeoThreat[]; threats?: GeoThreat[] }>({
     queryKey: ['dashboard-threat-map'],
     queryFn: () => apiFetch<{ data?: GeoThreat[]; threats?: GeoThreat[] }>('/api/v1/alerts/geo-stats'),
@@ -1246,18 +1438,85 @@ const KILL_CHAIN_STAGES = [
   { id: 'actions',    label: '目的実行',     color: '#10b981' },
 ]
 
+/**
+ * 取得に失敗したウィジェットの表示。
+ *
+ * `WidgetUnavailable`（処理がまだ無い）とは別物。こちらは「経路はあるが今回は
+ * 読めなかった」で、**0 件・該当なしとは読めないように**言う。
+ */
+function WidgetFetchFailed({ what }: { what: string }) {
+  return (
+    <div className="flex flex-col items-center justify-center h-28 text-center gap-1">
+      <p className="text-xs text-[#e8002d]">{what}を取得できませんでした</p>
+      <p className="text-[10px] text-[#3d5068]">0 件ではありません。時間をおいて再読み込みしてください</p>
+    </div>
+  )
+}
+
+/** 画面本体が取得して、複数のウィジェットへ配る値。 */
+type SharedSource = 'alerts' | 'agents' | 'incidents' | 'compliance'
+
+const SHARED_SOURCE_LABEL: Record<SharedSource, string> = {
+  alerts: 'アラート',
+  agents: 'エージェント',
+  incidents: 'インシデント',
+  compliance: 'コンプライアンススコア',
+}
+
+/**
+ * ウィジェットが画面本体のどの値を使うか。ここに載せたウィジェットは、
+ * その取得が失敗したとき `[]` から数えた 0 件を出さず、WidgetFetchFailed になる。
+ * 自分で取得するウィジェットは載せない（各自が isError を見る）。
+ */
+const WIDGET_SOURCES: Partial<Record<WidgetType, SharedSource[]>> = {
+  quick_stats: inEdition('incidents') ? ['agents', 'incidents'] : ['agents'], // アラートの件数は自分で取得
+  alert_summary: ['alerts'],
+  recent_alerts: ['alerts'],
+  agent_status: ['agents'],
+  agent_stats: ['agents'],
+  incident_list: ['incidents'],
+  active_incidents_count: ['incidents'],
+  compliance_score: ['compliance'],
+  security_score: ['compliance'],
+}
+
+/** ウィジェットが要る機能。この版に無いものは、並べも追加候補にも出さない。 */
+const WIDGET_FEATURE: Partial<Record<WidgetType, EditionFeature>> = {
+  incident_list: 'incidents',
+  active_incidents: 'incidents',
+  active_incidents_count: 'incidents',
+  compliance_score: 'compliance',
+  security_score: 'compliance',
+  threat_feeds: 'threat_feeds',
+  nist_score: 'scorecard',
+  watchlist_hits: 'watchlist',
+  quick_actions: 'quick_actions',
+  ioc_hits: 'ioc',
+  alert_heatmap: 'alert_heatmap',
+  soc_queue_summary: 'soc_queue',
+}
+
+function widgetInEdition(type: WidgetType): boolean {
+  const feature = WIDGET_FEATURE[type]
+  return feature === undefined || inEdition(feature)
+}
+
 function KillChainWidget() {
-  const { data, isLoading } = useQuery<{ data?: Record<string, number>; stages?: Record<string, number> }>({
+  // ここには取得に失敗すると「偵察 12・攻撃 41…」の架空の件数を返す catch が
+  // ありました（2026-12-18 の見直し B3）。失敗は失敗として出します。
+  const { data, isLoading, isError } = useQuery<{ data?: KillChainStageRow[] }>({
     queryKey: ['dashboard-kill-chain'],
-    queryFn: () => apiFetch<{ data?: Record<string, number>; stages?: Record<string, number> }>('/api/v1/alerts/kill-chain-stats').catch(() => ({
-      data: { recon: 12, weaponize: 8, delivery: 23, exploit: 41, install: 19, c2: 15, actions: 7 },
-    })),
+    queryFn: () => apiFetch<{ data?: KillChainStageRow[] }>('/api/v1/alerts/kill-chain-stats'),
     refetchInterval: 300_000,
     retry: false,
   })
 
-  const stages = data?.data ?? data?.stages ?? {}
+  const stages = killChainCounts(data?.data)
   const maxVal  = Math.max(...Object.values(stages), 1)
+
+  if (isError) {
+    return <WidgetFetchFailed what="Kill Chain ステージ別の検知数" />
+  }
 
   if (isLoading) {
     return (
@@ -1272,7 +1531,7 @@ function KillChainWidget() {
   return (
     <div>
       <p className="text-[10px] text-[#3d5068] uppercase tracking-wider mb-3">
-        Kill Chain ステージ別検知数
+        Kill Chain ステージ別検知数 (直近 30 日)
       </p>
       <div className="flex items-end gap-1 h-24">
         {KILL_CHAIN_STAGES.map(s => {
@@ -1303,22 +1562,22 @@ function KillChainWidget() {
 interface IocHit { value: string; type: string; hit_count: number; last_seen: string }
 
 function IocHitsWidget() {
-  const { data, isLoading } = useQuery<{ data?: IocHit[]; hits?: IocHit[] }>({
+  // ここには取得に失敗すると `evil.ru`・`185.220.101.x` などの架空の IOC を
+  // 本物の一致として返す catch がありました（2026-12-18 の見直し B3）。
+  // サーバ（ioc_handler.go の TopHits）は `{"hits": [...]}` を返す。
+  const { data, isLoading, isError } = useQuery<{ hits?: IocHit[] }>({
     queryKey: ['dashboard-ioc-hits'],
-    queryFn: () => apiFetch<{ data?: IocHit[]; hits?: IocHit[] }>('/api/v1/ioc/top-hits').catch(() => ({
-      data: [
-        { value: '185.220.101.x', type: 'ip',     hit_count: 47, last_seen: new Date().toISOString() },
-        { value: 'evil.ru',       type: 'domain',  hit_count: 31, last_seen: new Date().toISOString() },
-        { value: 'a3f2b1c...',    type: 'hash',    hit_count: 18, last_seen: new Date().toISOString() },
-        { value: 'cdn.bad.com',   type: 'domain',  hit_count: 12, last_seen: new Date().toISOString() },
-        { value: '10.0.0.x',      type: 'ip',      hit_count: 9,  last_seen: new Date().toISOString() },
-      ],
-    })),
+    queryFn: () => apiFetch<{ hits?: IocHit[] }>('/api/v1/ioc/top-hits'),
     refetchInterval: 60_000,
     retry: false,
   })
 
-  const hits: IocHit[] = data?.data ?? data?.hits ?? []
+  const rawHits = data?.hits
+  const hits: IocHit[] = Array.isArray(rawHits) ? rawHits : []
+
+  if (isError) {
+    return <WidgetFetchFailed what="IOC マッチ" />
+  }
 
   if (isLoading) {
     return (
@@ -1331,7 +1590,7 @@ function IocHitsWidget() {
   if (hits.length === 0) {
     return (
       <div className="flex items-center justify-center h-full text-[#3d5068] text-sm">
-        IOCマッチなし
+        直近 30 日の IOC マッチなし
       </div>
     )
   }
@@ -1344,7 +1603,7 @@ function IocHitsWidget() {
   return (
     <div className="space-y-1.5">
       <p className="text-[10px] text-[#3d5068] uppercase tracking-wider mb-2">
-        Top IOCマッチ (直近 24h)
+        Top IOCマッチ (直近 30 日)
       </p>
       {hits.slice(0, 5).map((h, i) => (
         <div key={i} className="flex items-center gap-2 px-2 py-1.5 rounded-sm bg-[#19253d]/50">
@@ -1581,10 +1840,14 @@ export default function DashboardPage() {
 
   // ── Preferences sync (server-side) ───────────────────────────
   const prefsLoaded = useRef(false)
-  const { data: prefsData } = useQuery<{ preferences?: { widgets?: Array<{ id: string; visible: boolean }> } }>({
+  // サーバは {user_id, widgets} をそのまま返し、保存も {widgets} を読みます。
+  // 以前は preferences で包んで送り・読んでいたので、**保存は毎回空振りし
+  // （widgets が無いので 0 件で上書き）、読み込みも常に undefined** でした。
+  const { data: prefsData } = useQuery<{ widgets?: Array<{ id: string; visible: boolean }> }>({
     queryKey: ['dashboard-preferences'],
     queryFn: () => apiFetch('/api/v1/dashboard/preferences'),
     staleTime: Infinity,
+    enabled: inEdition('dashboard_preferences'),
   })
 
   useEffect(() => {
@@ -1593,9 +1856,12 @@ export default function DashboardPage() {
     // Only use server prefs if localStorage is empty (first visit)
     const lsVal = typeof window !== 'undefined' ? localStorage.getItem(LS_KEY) : null
     if (!lsVal) {
-      const saved = prefsData?.preferences?.widgets
-      if (saved && saved.length > 0) {
-        const ids = saved.filter(w => w.visible).map(w => w.id)
+      // サーバの既定（未保存の利用者に返す 6 つ）は、この画面の部品名と
+      // 違う名前です。知らない名前だけで並べると**何も出ない**ので、
+      // この画面が知っている部品だけを採ります。1 つも無ければ手元の既定のまま。
+      const saved = prefsData?.widgets
+      const ids = (saved ?? []).filter(w => w.visible && ALL_WIDGET_IDS.includes(w.id)).map(w => w.id)
+      if (ids.length > 0) {
         setVisibleWidgets(ids)
         localStorage.setItem(LS_KEY, JSON.stringify(ids))
       }
@@ -1609,9 +1875,7 @@ export default function DashboardPage() {
       apiFetch('/api/v1/dashboard/preferences', {
         method: 'PUT',
         body: JSON.stringify({
-          preferences: {
-            widgets: ALL_WIDGET_IDS.map(id => ({ id, visible: ids.includes(id) })),
-          },
+          widgets: ALL_WIDGET_IDS.map((id, order) => ({ id, visible: ids.includes(id), order })),
         }),
       }),
   })
@@ -1623,30 +1887,44 @@ export default function DashboardPage() {
   }, [visibleWidgets])
 
   // ── Data queries ─────────────────────────────────────────────
-  const { data: alerts = [], isLoading: alertsLoading } = useQuery<AlertItem[]>({
+  // この 4 本は、以前は失敗すると既定値の `[]` になり、それを受け取るウィジェットは
+  // 「クリティカル 0」「オンライン 0 台」「インシデントなし」と出していた
+  // （上の帯だけが失敗を言い、カードは 0 件に見えた）。失敗は `failed` に集め、
+  // renderWidgetContent がその値を使うウィジェットを「取得できませんでした」に替える。
+  const { data: alerts = [], isLoading: alertsLoading, isError: alertsError } = useQuery<AlertItem[]>({
     queryKey: ['dashboard-alerts'],
-    queryFn: () => apiFetchList<AlertItem>('/api/v1/alerts?limit=5&sort=desc'),
+    queryFn: () => apiFetchList<AlertItem>('/api/v1/alerts?per_page=5'),
     refetchInterval: 30_000,
   })
 
-  const { data: agentsRaw = [], isLoading: agentsLoading } = useQuery<AgentItem[]>({
+  const { data: agentCounts, isLoading: agentsLoading, isError: agentsError } = useQuery<AgentCounts>({
     queryKey: ['dashboard-agents'],
-    queryFn: () => apiFetchList<AgentItem>('/api/v1/agents?limit=5&status=online'),
+    queryFn: fetchAgentCounts,
     refetchInterval: 30_000,
   })
 
-  const { data: incidents = [], isLoading: incidentsLoading } = useQuery<IncidentItem[]>({
+  const { data: openIncidents, isLoading: incidentsLoading, isError: incidentsError } = useQuery<OpenIncidents>({
     queryKey: ['dashboard-incidents'],
-    queryFn: () => apiFetchList<IncidentItem>('/api/v1/incidents?status=open&per_page=5'),
+    queryFn: fetchOpenIncidents,
     refetchInterval: 30_000,
+    enabled: inEdition('incidents'),
   })
 
-  const { data: complianceScores = [] } = useQuery<ComplianceScore[]>({
+  const { data: complianceScores = [], isError: complianceError } = useQuery<ComplianceScore[]>({
     queryKey: ['dashboard-compliance'],
     queryFn: () => apiFetchList<ComplianceScore>('/api/v1/compliance/scores'),
     refetchInterval: 60_000,
     retry: false,
+    enabled: inEdition('compliance'),
   })
+
+  const failed: Record<SharedSource, boolean> = {
+    alerts: alertsError,
+    // 値が無いまま（オフラインで問い合わせが保留など）も、0 件とは出さない。
+    agents: agentsError || !agentCounts,
+    incidents: incidentsError || !openIncidents,
+    compliance: complianceError,
+  }
 
   const isLoading = alertsLoading || agentsLoading || incidentsLoading
 
@@ -1654,6 +1932,10 @@ export default function DashboardPage() {
     qc.invalidateQueries({ queryKey: ['dashboard-alerts'] })
     qc.invalidateQueries({ queryKey: ['dashboard-agents'] })
     qc.invalidateQueries({ queryKey: ['dashboard-incidents'] })
+    qc.invalidateQueries({ queryKey: ['dashboard-active-incidents'] })
+    qc.invalidateQueries({ queryKey: ['dashboard-unresolved-alerts'] })
+    qc.invalidateQueries({ queryKey: ['dashboard-alert-stats'] })
+    qc.invalidateQueries({ queryKey: ['soc-metrics-kpi'] })
     qc.invalidateQueries({ queryKey: ['dashboard-compliance'] })
     qc.invalidateQueries({ queryKey: ['dashboard-alert-trend'] })
     qc.invalidateQueries({ queryKey: ['dashboard-top-endpoints'] })
@@ -1662,23 +1944,30 @@ export default function DashboardPage() {
   }
 
   // Compute which widgets are visible and which are hidden
-  const activeWidgets = DEFAULT_WIDGETS.filter(w => visibleWidgets.includes(w.id))
-  const hiddenWidgets = DEFAULT_WIDGETS.filter(w => !visibleWidgets.includes(w.id))
+  const activeWidgets = DEFAULT_WIDGETS.filter(w => visibleWidgets.includes(w.id) && widgetInEdition(w.type))
+  // 「追加できる部品」の一覧（入口）には、未提供の部品を並べない。
+  // 既に配置している人には ThreatMapWidget が「未提供」と書く。
+  const hiddenWidgets = DEFAULT_WIDGETS.filter(w =>
+    !visibleWidgets.includes(w.id) && widgetInEdition(w.type) && !(w.type === 'threat_map' && isUnoffered('alert-geoip')))
 
   function renderWidgetContent(widget: WidgetDef) {
+    const missing = (WIDGET_SOURCES[widget.type] ?? []).filter(s => failed[s])
+    if (missing.length > 0) {
+      return <WidgetFetchFailed what={missing.map(s => SHARED_SOURCE_LABEL[s]).join('・')} />
+    }
     switch (widget.type) {
       case 'quick_stats':
-        return <QuickStatsWidget alerts={alerts} agents={agentsRaw} incidents={incidents} />
+        return agentCounts && <QuickStatsWidget agents={agentCounts} incidents={openIncidents} />
       case 'alert_summary':
         return <AlertSummaryWidget alerts={alerts} />
       case 'agent_status':
-        return <AgentStatusWidget agents={agentsRaw} total={agentsRaw.length} />
+        return agentCounts && <AgentStatusWidget agents={agentCounts} />
       case 'incident_list':
-        return <IncidentListWidget incidents={incidents} />
+        return openIncidents && <IncidentListWidget incidents={openIncidents.items.slice(0, LIST_ROWS)} />
       case 'compliance_score':
         return <ComplianceScoreWidget scores={complianceScores} />
       case 'severity_chart':
-        return <SeverityChartWidget alerts={alerts} />
+        return <SeverityChartWidget />
       case 'alert_trend':
         return <AlertTrendWidget />
       case 'top_endpoints':
@@ -1686,11 +1975,11 @@ export default function DashboardPage() {
       case 'detection_rate':
         return <DetectionRateWidget />
       case 'agent_stats':
-        return <AgentStatsWidget agents={agentsRaw} />
+        return agentCounts && <AgentStatsWidget agents={agentCounts} />
       case 'recent_alerts':
         return <RecentAlertsWidget alerts={alerts} />
       case 'active_incidents':
-        return <ActiveIncidentsWidget incidents={incidents} />
+        return <ActiveIncidentsWidget />
       case 'security_score':
         return <SecurityScoreWidget scores={complianceScores} />
       case 'threat_feeds':
@@ -1698,7 +1987,7 @@ export default function DashboardPage() {
       case 'nist_score':
         return <NistScoreWidget />
       case 'active_incidents_count':
-        return <ActiveIncidentsCountWidget incidents={incidents} />
+        return openIncidents && <ActiveIncidentsCountWidget incidents={openIncidents} />
       case 'ai_insight':
         return <AIInsightWidget />
       case 'watchlist_hits':

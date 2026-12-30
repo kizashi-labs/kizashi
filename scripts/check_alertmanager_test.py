@@ -25,9 +25,23 @@ import subprocess
 import sys
 import tempfile
 
+# **手元（Windows の cp932）でも読める形で出す。** 既定のままだと日本語の
+# 書き出しで UnicodeEncodeError になり、**検査の中身ではなく環境のせいで落ちる**
+# （通ったのに非ゼロで終わるので「手元で回したら赤だった」と読めてしまう）。
+#
+# ★**共通モジュールに出せない。** CI は `python3 -I` で流すので、兄弟モジュールの
+#   import が通らない（`-I` は `-P` を含む。実測 2026-11-16: ModuleNotFoundError）。
+#   この 6 行の重複はそのための形である。まとめないこと。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):
+        pass
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, 'check-alertmanager.sh')
-REAL_CONFIG = os.path.join(HERE, '..', 'deploy', 'alertmanager.yml')
+REAL_DIR = os.path.join(HERE, '..', 'deploy', 'alertmanager')
+REAL_CONFIG = os.path.join(REAL_DIR, 'alertmanager.yml')
 
 # 取得済みのバイナリを使い回します。**毎回取りに行くと、ネットワークの
 # 都合でこの検査自身が落ちます。**
@@ -51,12 +65,11 @@ def run(config_text=None, work=None, version=None, timeout=180):
     """Run the script against a fixture repo, returning (code, stderr)."""
     repo = tempfile.mkdtemp(prefix='am-fixture-')
     try:
-        os.makedirs(os.path.join(repo, 'deploy'))
-        dst = os.path.join(repo, 'deploy', 'alertmanager.yml')
-        if config_text is None:
-            shutil.copyfile(REAL_CONFIG, dst)
-        else:
-            with open(dst, 'w') as f:
+        # 雛形と render.sh をまとめて写す（検査は render.sh で写しを描き出す）。
+        shutil.copytree(REAL_DIR, os.path.join(repo, 'deploy', 'alertmanager'))
+        dst = os.path.join(repo, 'deploy', 'alertmanager', 'alertmanager.yml')
+        if config_text is not None:
+            with open(dst, 'w', encoding='utf-8', newline='\n') as f:
                 f.write(config_text)
         env = dict(os.environ, REPO=repo, WORK=work or SHARED_WORK)
         if version:
@@ -102,10 +115,16 @@ def main():
     check('3つとも見ていること',
           'inhibit' in out and ('通知は届く' in out or '届く' in out),
           out[-400:])
+    # **Slack なしで起動し、メールで届くこと**（2026-12-04 に Slack をやめた形）。
+    check('Slack なしの形を試していること', 'ok（email-only）' in out, out[-600:])
+    check('Slack ありの形を試していること', 'ok（email-and-slack）' in out, out[-600:])
 
     # 3. スキーマに合わない設定は 1。**「確かめられなかった」ではありません。**
-    broken_receiver = open(REAL_CONFIG).read().replace(
-        "  receiver: 'edr-slack'", "  receiver: 'does-not-exist'", 1)
+    real = open(REAL_CONFIG, encoding='utf-8').read()
+    default = "  receiver: 'edr-email'  # 既定の受け手"
+    check('既定の受け手の行が出荷設定にあること', default in real, '')
+    broken_receiver = real.replace(
+        default, "  receiver: 'does-not-exist'  # 既定の受け手", 1)
     code, out = run(broken_receiver)
     check('存在しない receiver を指す設定は 1', code == 1,
           f'exit={code}\n{out[-800:]}')
@@ -113,19 +132,58 @@ def main():
     # 4. 通知が届かない設定は 1。
     #    **「ルールを書くこと」と「誰かに届くこと」が別だと言えるのは、
     #    届かない側を通せるときだけです。**
-    #    受け口の差し替えは `receiver: 'edr-slack'` を探します。名前を
-    #    変えると当たらず、ローカルの受け口には1通も来ません。
-    no_delivery = open(REAL_CONFIG).read().replace("'edr-slack'", "'edr-slack2'")
+    #    メールの送り先（smarthost）を誰も待っていないポートへ向けます。
+    #    設定としては正しく、amtool も通り、**送るときに初めて失敗します。**
+    #    Pushover の枝は別の受け口へ向くので、ここには混ざりません。
+    smarthost = "smarthost: '__SMTP_SMARTHOST__'"
+    check('メールの smarthost の印が出荷設定にあること', smarthost in real, '')
+    no_delivery = real.replace(smarthost, "smarthost: '127.0.0.1:1'", 1)
     code, out = run(no_delivery)
     check('通知が届かない設定は 1', code == 1, f'exit={code}\n{out[-900:]}')
     check('届かなかったとき、そう言うこと', '通知が1件も届きませんでした' in out,
+          out[-600:])
+
+    # 4b. critical が Pushover の枝を通らない設定は 1（台帳 P1-20）。
+    #     **メールには届くので、通知が来ること自体は変わりません。**
+    #     オンコールが呼ばれないことだけが違い、それは見ないと分かりません。
+    branch = "- severity = \"critical\"\n      receiver: 'edr-pushover'"
+    check('Pushover の枝が出荷設定にあること', branch in real, '')
+    no_page = real.replace(
+        branch, branch.replace('"critical"', '"none"'), 1)
+    code, out = run(no_page)
+    check('critical がオンコールを呼ばない設定は 1', code == 1, f'exit={code}\n{out[-900:]}')
+    check('呼ばないとき、そう言うこと', 'Pushover の枝を通っていません' in out,
+          out[-600:])
+
+    # 4c. 末尾のメールの枝を外した設定は 1（2026-12-04 に実際に作った誤り）。
+    #     **Slack なしの形では既定の受け手が拾うので届きます。** Slack の枝
+    #     （continue: true）に当たったアラートは既定へ落ちないので、Slack を
+    #     使う配備でだけ warning がメールに来なくなります。2 通りを両方
+    #     描き出して試しているのは、この差を見るためです。
+    catch_all = ("    - matchers:\n        - alertname != \"EDRWatchdog\"\n"
+                 "      receiver: 'edr-email'\n")
+    check('末尾のメールの枝が出荷設定にあること', catch_all in real, '')
+    code, out = run(real.replace(catch_all, '', 1))
+    check('Slack ありで warning がメールに来ない設定は 1', code == 1,
+          f'exit={code}\n{out[-900:]}')
+    check('来ないとき、そう言うこと', 'メールで届いていません' in out
+          and 'email-and-slack' in out, out[-600:])
+
+    # 4d. Slack の区間の印が無い設定は 1。
+    #     URL が空でも Slack の受け手が残り、送るたびに失敗します
+    #     （そして Slack が無いと決めた配備で、失敗の警報が鳴り続けます）。
+    no_markers = '\n'.join(l for l in real.split('\n')
+                           if '# --- slack:' not in l)
+    code, out = run(no_markers)
+    check('Slack を外せない設定は 1', code == 1, f'exit={code}\n{out[-900:]}')
+    check('外せないとき、そう言うこと', 'Slack の受け手が残っています' in out,
           out[-600:])
 
     # 5. 抑制しない設定は 1。
     #    **inhibit_rules を消すと、API が落ちているあいだ二次アラートも
     #    全部鳴ります。** 設定として正しくても、効いていないことは
     #    起動して初めて分かります。
-    src = open(REAL_CONFIG).read()
+    src = real
     start = src.index('inhibit_rules:')
     end = src.index('receivers:')
     no_inhibit = src[:start] + src[end:]
@@ -137,7 +195,7 @@ def main():
     #    group_wait を 1s に書き換えて待ち時間を削っていますが、出荷値が
     #    変わったのに気づかないまま書き換え続けると、確かめている設定が
     #    出荷している設定ではなくなります。
-    drifted = open(REAL_CONFIG).read().replace(
+    drifted = real.replace(
         'group_wait: 30s', 'group_wait: 45s', 1)
     code, out = run(drifted)
     check('出荷の group_wait が変わったら落ちること', code != 0,

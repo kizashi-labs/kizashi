@@ -61,11 +61,29 @@ func newTestFIM(sender EventSender, rules []FIMRule) *FIMCollector {
 	}
 }
 
+// resolvedTempDir returns t.TempDir() with symlinks (and, on Windows, 8.3 short
+// names) resolved.
+//
+// ディレクトリの走査は根を実体に解決してから歩き、配下を**実体側のパス**で
+// 報告する（#1328）。Windows の t.TempDir() は 8.3 短縮名
+// （`C:\Users\RUNNER~1\...`）を含むことがあり、そのまま期待値を組むと
+// 報告される `C:\Users\runneradmin\...` と食い違う（2026-10-01 の
+// Windows CI で 5 本がこれで落ちた）。macOS の /var → /private/var も同じ。
+// パスを比べる検査は、解決後の root で期待値を組む。
+func resolvedTempDir(t *testing.T) string {
+	t.Helper()
+	d, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
 // A glob rule ("/home/*/.ssh") must expand to every user's authorized_keys, so
 // per-user SSH persistence is watched without hard-coding usernames — the gap
 // the 2026-07-06 Linux measurement found (only /root/.ssh was covered).
 func TestFIM_GlobExpandsPerUserSSH(t *testing.T) {
-	root := t.TempDir()
+	root := resolvedTempDir(t)
 	for _, u := range []string{"alice", "bob"} {
 		dir := filepath.Join(root, u, ".ssh")
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -95,7 +113,7 @@ func TestFIM_GlobExpandsPerUserSSH(t *testing.T) {
 
 // Modifying a watched authorized_keys must emit a fim_change "modified" event.
 func TestFIM_DetectsAuthorizedKeysModification(t *testing.T) {
-	root := t.TempDir()
+	root := resolvedTempDir(t)
 	ak := filepath.Join(root, "victim", ".ssh", "authorized_keys")
 	if err := os.MkdirAll(filepath.Dir(ak), 0o755); err != nil {
 		t.Fatal(err)
@@ -123,7 +141,7 @@ func TestFIM_DetectsAuthorizedKeysModification(t *testing.T) {
 // attacker planting a fresh backdoor) must be picked up as "created" — the glob
 // is re-evaluated every scan.
 func TestFIM_DetectsAuthorizedKeysCreation(t *testing.T) {
-	root := t.TempDir()
+	root := resolvedTempDir(t)
 	// Seed with an existing user dir but no authorized_keys yet.
 	if err := os.MkdirAll(filepath.Join(root, "victim", ".ssh"), 0o755); err != nil {
 		t.Fatal(err)

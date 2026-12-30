@@ -82,6 +82,12 @@ var eventTypeCategories = map[string][]string{
 	"driver_load":          {"driver_load"},
 	"wmi":                  {"wmi_event"},
 
+	// プロセスの終了（SigmaEventType が type=process・action=terminate から作る）。
+	// process_creation のルールを**評価しない**ための行（process_termination.go の注記。
+	// 台帳 P4-14）。終了イベントは起動と同じ場を持つので、ここを process と同じにすると
+	// 起動で鳴ったルールが終了でもう一度鳴る。
+	ProcessTerminationType: {ProcessTerminationType},
+
 	// ⚠ ここに載せていない種別(process_stats / service_installed / auth / memory /
 	//   tls_handshake など)は**意図的に載せていない**。載せると「その種別では
 	//   常時評価ルールしか走らない」という意味になるが、FlatMap は種別に関係なく
@@ -128,8 +134,38 @@ func buildLogsourceIndex(rules map[string]*DetectionRule, sigmaByID map[string]*
 	byCategory := make(map[string][]string)
 	unknownCats := make(map[string]int)
 
+	// **評価できるルールの数を別に数えます。**
+	//
+	// `always` に載っている数は「評価する数」ではありません。所有権ゲート
+	// (rule_engine.go の dbSigmaOwned) で compile を飛ばした Sigma ルールは
+	// `rules` には残りますが `sigmaByID` には入らず、`evaluateSigma` は
+	// `e.sigma` に無いルールを即 return します。**候補には並ぶが、評価は
+	// 走りません。**
+	//
+	// 2026-09-10 に、この区別が無いせいで**2 つのセッションが同じ誤読**を
+	// しました —— 検証EC2 の `常時評価=2333 / category別=0` を見て「1 イベント
+	// あたり 2,333 ルールを線形評価している」と読み、CPU 100% の原因だと
+	// 結論しかけた。実際に評価されるのは 36 件で、残り 2,297 件は
+	// マップ引き 1 回で戻ります。**性能の説明にはなりません。**
+	evaluable := 0
+	skippedByOwnership := 0
+
 	for id := range rules {
 		cs := sigmaByID[id]
+
+		// Evaluate の switch と同じ判定にすること。あちらは "sigma" と
+		// "behavioral" だけを評価し、それ以外は continue します。
+		switch rules[id].Type {
+		case "sigma":
+			if cs != nil {
+				evaluable++
+			} else {
+				skippedByOwnership++
+			}
+		case "behavioral":
+			evaluable++
+		}
+
 		// sigma 以外(behavioral 等)、logsource 未指定、未知 category は常時評価。
 		if cs == nil || cs.category == "" || !knownCategories[cs.category] {
 			if cs != nil && cs.category != "" {
@@ -161,10 +197,32 @@ func buildLogsourceIndex(rules map[string]*DetectionRule, sigmaByID map[string]*
 	// 観測性。絞り込みは「効きすぎている」ことが最も危険なので、内訳を必ず出す。
 	// 未知 category はマッピング更新の宿題として名前で出す(黙って常時評価に
 	// 落とすと、性能が出ない理由が分からなくなる)。
+	// **「常時評価」だけを出すと、評価していないルールまで評価しているように
+	// 読めます。** 内訳を必ず添えること。
 	slog.Info("logsource インデックスを構築しました",
 		"総ルール", len(idx.all),
 		"常時評価", len(idx.always),
-		"category別", len(byCategory))
+		"category別", len(byCategory),
+		"うち評価可能", evaluable,
+		"所有権で除外", skippedByOwnership)
+
+	// **category別=0 の理由は 2 つあり、意味がまったく違います。**
+	//
+	//	所有権で除外 > 0   api が DB Sigma を所有している帰結。**正常**。
+	//	                   絞る対象（compile 済み Sigma）が無いので index は
+	//	                   原理的に効きません。性能改善の余地もありません
+	//	所有権で除外 = 0   対応表の欠落か compile 失敗。**調べる価値があります**
+	//
+	// 黙って 0 を出すと前者を後者と読み違えます（実際に読み違えられました）。
+	if len(byCategory) == 0 && len(idx.all) > 0 {
+		if skippedByOwnership > 0 {
+			slog.Info("logsource インデックスは効きません(所有権により Sigma を評価しないため。正常です)",
+				"所有権で除外", skippedByOwnership, "評価可能", evaluable)
+		} else {
+			slog.Warn("logsource インデックスが 1 つも category を認識していません(対応表かコンパイルを確認してください)",
+				"総ルール", len(idx.all))
+		}
+	}
 	if len(unknownCats) > 0 {
 		names := make([]string, 0, len(unknownCats))
 		for c := range unknownCats {

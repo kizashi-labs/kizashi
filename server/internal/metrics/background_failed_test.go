@@ -9,6 +9,8 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+
+	"github.com/edr-platform/server/internal/srcscan"
 )
 
 func metricValue(m prometheus.Metric) float64 {
@@ -91,10 +93,11 @@ func TestBackgroundFailedStillLogsTheReason(t *testing.T) {
 	if at < 0 {
 		t.Fatal("BackgroundFailed の定義が見つかりません")
 	}
-	body := string(src)[at:]
-	if end := strings.Index(body, "\n}\n"); end > 0 {
-		body = body[:end]
+	fn := src[at:]
+	if end := strings.Index(string(fn), "\n}\n"); end > 0 {
+		fn = fn[:end]
 	}
+	body := srcscan.Code(fn)
 	if missing := missingFrom(body, backgroundFailedNeeds); len(missing) > 0 {
 		t.Errorf("BackgroundFailed が %v を使っていません。"+
 			"理由はログにしか残らず、件数は指標にしか残りません。両方要ります", missing)

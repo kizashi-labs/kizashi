@@ -6,10 +6,10 @@ import (
 )
 
 func TestBuildCorrelationIncidentContent_SingleTechnique(t *testing.T) {
-	title, desc, sev := BuildCorrelationIncidentContent("host-a", []string{"T1059"}, 5)
+	title, desc, sev := BuildCorrelationIncidentContent("host-a", sig("T1059:7"), 5)
 
 	if sev != 7 {
-		t.Errorf("単一テクニックの severity は 7 を期待、got %d", sev)
+		t.Errorf("単一テクニック（最大 7）の severity は 7 を期待、got %d", sev)
 	}
 	if !strings.Contains(title, "反復アラート") {
 		t.Errorf("単一テクニックのタイトルは反復アラート表記を期待、got %q", title)
@@ -27,11 +27,12 @@ func TestBuildCorrelationIncidentContent_SingleTechnique(t *testing.T) {
 
 func TestBuildCorrelationIncidentContent_MultiTechniqueKillChain(t *testing.T) {
 	techs := []string{"T1003", "T1021.002", "T1055", "T1059"}
-	title, desc, sev := BuildCorrelationIncidentContent("host-b", techs, 12)
+	title, desc, sev := BuildCorrelationIncidentContent("host-b",
+		sig("T1003:8", "T1021.002:7", "T1055:7", "T1059:6"), 12)
 
-	// 6 + 4 techniques = 10 (capped).
+	// 最大 8 ＋ 後段 2 つ（資格情報・横展開）を含む 4 戦術で +2 → 10。
 	if sev != 10 {
-		t.Errorf("4テクニックの severity は 10 を期待、got %d", sev)
+		t.Errorf("資格情報→横展開の 4 戦術の severity は 10 を期待、got %d", sev)
 	}
 	if !strings.Contains(title, "多段攻撃の疑い") {
 		t.Errorf("複数テクニックのタイトルは多段攻撃の疑いを期待、got %q", title)
@@ -49,30 +50,11 @@ func TestBuildCorrelationIncidentContent_MultiTechniqueKillChain(t *testing.T) {
 	}
 }
 
-func TestBuildCorrelationIncidentContent_SeverityScalesWithBreadth(t *testing.T) {
-	cases := []struct {
-		n       int
-		wantSev int
-	}{
-		{1, 7}, {2, 8}, {3, 9}, {4, 10}, {5, 10}, {8, 10},
-	}
-	for _, c := range cases {
-		techs := make([]string, c.n)
-		for i := range techs {
-			techs[i] = "T10" + string(rune('0'+i))
-		}
-		_, _, sev := BuildCorrelationIncidentContent("h", techs, 3)
-		if sev != c.wantSev {
-			t.Errorf("%d テクニックの severity: want %d, got %d", c.n, c.wantSev, sev)
-		}
-	}
-}
-
 func TestBuildCorrelationIncidentContent_EmptyTechniques(t *testing.T) {
 	// Defensive: no techniques should not panic and should not be < floor severity.
 	title, _, sev := BuildCorrelationIncidentContent("h", nil, 3)
-	if sev < 7 {
-		t.Errorf("空テクニックでも severity は下限7以上を期待、got %d", sev)
+	if sev != correlationSeverityUnknown {
+		t.Errorf("空テクニックは重大度不明の既定 %d を期待、got %d", correlationSeverityUnknown, sev)
 	}
 	if strings.Contains(title, "多段") {
 		t.Errorf("空テクニックは多段扱いにしない、got %q", title)

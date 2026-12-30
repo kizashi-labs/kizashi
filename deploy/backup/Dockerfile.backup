@@ -1,0 +1,15 @@
+# Kizashi — バックアップ / リストア用のイメージ（docker-compose.backup.yml）
+#
+# 素の postgres:16-alpine には aws CLI が無く、BACKUP_DEST=s3 と s3:// からの
+# リストアが「AWS CLI が見つかりません」で必ず止まっていた（見直し B6）。
+# bash も明示して入れる（backup.sh / restore.sh / cleanup.sh は bash で書かれている）。
+#
+# ★gsutil は入れない。Google Cloud SDK は Python 込みで数百 MB あり、alpine の
+# パッケージにも無い。GCS へ送るなら、スクリプトをホストで直に流すか
+# （make backup BACKUP_DEST=gcs）、このイメージを元に自前で足すこと。
+# 入っていなければ backup.sh / restore.sh が理由を出して断る。
+FROM postgres:16-alpine
+
+RUN apk add --no-cache bash aws-cli \
+ && aws --version \
+ && pg_dump --version

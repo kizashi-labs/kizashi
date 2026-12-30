@@ -30,8 +30,19 @@ func TestDockerfilesMatchGoModVersion(t *testing.T) {
 	required := readGoDirective(t, filepath.Join(root, "server", "go.mod"))
 
 	// Dockerfiles that compile server/ code.
+	//
+	// この列挙は網羅ではない。正規表現は `ARG GO_VERSION=` も読めるが、
+	// 実測 (2026-10-11): `deploy/docker/server.Dockerfile` が一覧に無く、
+	// `GO_VERSION=1.25` のまま go.mod が 1.26.6 へ上がっていた間も落ちなかった。
+	// **全 Dockerfile を走査するのは TestDockerfileGoVersionMatchesGoMod の方。**
+	// ここへ足すより、あちらが見ているかを確かめること。
 	dockerfiles := []string{
 		filepath.Join("server", "Dockerfile"),
+		// deploy/docker-compose.prod.yml・demo.yml の api / ingestion / detection が
+		// これで作られる。2026-10-11 まで GO_VERSION の既定値が 1.25 のまま、この一覧にも
+		// 無かった（server/go.mod は 1.26.9）。updater と同じ形で、作り直した瞬間に
+		// 本番のイメージが作れなくなっていた。
+		filepath.Join("deploy", "docker", "server.Dockerfile"),
 	}
 
 	golangRe := regexp.MustCompile(`(?m)^\s*(?:ARG\s+GO_VERSION=|FROM\s+golang:)([0-9][0-9.]*)`)

@@ -89,7 +89,26 @@ const NO_FABRICATION = ['app/dashboard/page.tsx']
 // サーバ側スキャンの進捗を返す経路は無く、バーはタイマーで動いていた
 // だけなので、走っていないスキャンでも 100% まで進んで「完了」と
 // 表示できました。いまは開始できたかどうかだけを出します。
-const RANDOM_VALUE_CEILING = 1
+// 29 → 27。偽の待ち時間を消した分です —— `admin/orchestration` と
+// `admin/playbook-builder` は `setTimeout(r, 800 + Math.random() * 400)` の
+// ように**待ち時間そのものに乱数を混ぜて**、1 件ずつ処理している見た目を
+// 作っていました。処理は 1 件も走っていません。
+// 27 → 26。この PR (#1107) が threat-map を実データに繋いだ分です。
+// **上限を下げるのは退行ではなく開示です。**
+// 26 → 24。#1109 の分です。**どちらも「消した」のではなく
+// 「呼ばれなくなった」のを追いかけた**結果です。
+//
+//   threat-intelligence/sharing  実 STIX 取り込み・書き出しと TAXII 情報に
+//                                作り替えた
+//   soc/analytics                MOCK_DATA を消したときに取り残されていた
+//                                generateDailyMetrics を関数ごと削除
+//
+// **上限を下げるのは退行ではなく開示です。**
+//
+//   admin/data-viz               画面ごと畳んだ（2026-12-07、P3-1）
+//   forensics/network            events の接続と DNS に繋いだ（2026-12-08、P3-1）
+//   reports/benchmark            画面ごと畳んだ（2026-12-11、P3-1）
+const RANDOM_VALUE_CEILING = 0
 
 /**
  * Files anywhere holding a FALLBACK_* constant. Zero, and it stays zero.
@@ -108,11 +127,23 @@ function codeLines(src: string): string[] {
   return src.split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l))
 }
 
-/** Math.random() used for a value, rather than for a key or an id. */
+/**
+ * Math.random() used for a value, rather than for a key or an id.
+ *
+ * ★`Math.random().toString(36)` も除外します。**短い id を作る定型**で、
+ * 画面に出る値ではありません。`key=` / `id:` / `id=` の除外では
+ * 当たりませんでした（`function uid() { return Math.random().toString(36)… }`
+ * のように、名前が `id` で終わらない形があるため）。実測 (2026-10-13):
+ * これだけで 3 本のファイルが数に入っていました。
+ *
+ * **除外を広げるのは走査を弱める方向**なので、並びを狭く固定します。
+ * `Math.random() * 100` は引き続き数えます（下の単体例で両方向を固定）。
+ */
 function randomValueUses(src: string): number {
   return codeLines(src)
     .filter(line => line.includes('Math.random()'))
-    .filter(line => !/\bkey=|\bid:\s*|\bid=/.test(line)).length
+    .filter(line => !/\bkey=|\bid:\s*|\bid=/.test(line))
+    .filter(line => !/Math\.random\(\)\.toString\(36\)/.test(line)).length
 }
 
 /** FALLBACK_* constants in code — the "if the API fails, show this instead" shape. */
@@ -142,6 +173,12 @@ describe('作り物のデータ', () => {
     { src: 'const a = FALLBACK_X\nconst b = Math.random()', want: ['fallback', 'random'] },
     { src: 'const a = 1', want: [] },
     { src: '<div key={Math.random()} />', want: [] },
+    // ★id を作る定型は数えません。**画面に出る値ではない**ので。
+    { src: 'function uid() { return Math.random().toString(36).slice(2, 9) }', want: [] },
+    { src: 'const id = Math.random().toString(36)', want: [] },
+    // ★**除外は狭く。** 36 進数に変えていなければ、今までどおり数えます。
+    { src: 'const pct = Math.random().toFixed(1)', want: ['random'] },
+    { src: 'const n = Math.random() * 36', want: ['random'] },
   ])('作り物の検出: $src', ({ src, want }) => {
     expect(fabricationsIn(src)).toEqual(want)
   })
@@ -151,7 +188,10 @@ describe('作り物のデータ', () => {
       .map(f => ({ file: rel(f), n: randomValueUses(readFileSync(f, 'utf8')) }))
       .filter(x => x.n > 0)
 
-    expect(ceilingProblem(offenders.length, RANDOM_VALUE_CEILING)).toBeNull()
+    // 文言は第 2 引数でも渡す。vitest は「expected '…' to be null」の値を 40 字ほどで
+    // 切るので、定数名と下げる先が落ち、較正（recalibrate_ratchets.py）が読めない。
+    const problem = ceilingProblem(offenders.length, RANDOM_VALUE_CEILING)
+    expect(problem, problem ?? '').toBeNull()
   })
 
   it('API が落ちたとき用の固定データを持つファイルが無い', () => {
@@ -159,9 +199,10 @@ describe('作り物のデータ', () => {
       .map(f => ({ file: rel(f), n: fallbackConstUses(readFileSync(f, 'utf8')) }))
       .filter(x => x.n > 0)
 
+    const problem = ceilingProblem(offenders.length, FALLBACK_FILE_CEILING)
     expect(
-      ceilingProblem(offenders.length, FALLBACK_FILE_CEILING),
-      `固定データ: ${offenders.map(o => o.file).join(', ')}`
+      problem,
+      `${problem ?? ''} 固定データ: ${offenders.map(o => o.file).join(', ')}`
     ).toBeNull()
   })
 
@@ -292,6 +333,10 @@ export function brokenRandomExcuses(
 }
 
 const RANDOM_NOT_A_MEASUREMENT: Record<string, RandomExcuse> = {
+  // app/insider-threat/page.tsx はここから消した。
+  // case_id をクライアントで作るのをやめたので、乱数ごと無くなっている
+  // （サーバが振る: insider_threat_handler.go の "INV-" + 年月 +
+  // generateShortID()。受け取る struct に case_id は無い）。
 }
 
 /** 説明の無い箇所。0 で固定。 */

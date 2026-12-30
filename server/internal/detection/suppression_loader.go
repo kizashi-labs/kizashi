@@ -78,6 +78,8 @@ func (l *PoolSuppressionLoader) ListActiveSuppressions(ctx context.Context) ([]S
 		       COALESCE(conditions->>'agent_id', ''),
 		       COALESCE(conditions->>'command_line_contains', ''),
 		       COALESCE(conditions->>'parent_process', ''),
+		       COALESCE(conditions->>'dns_query_suffix', ''),
+		       COALESCE(conditions->>'file_hash', ''),
 		       expires_at
 		FROM suppression_rules
 		WHERE is_active = TRUE
@@ -95,7 +97,8 @@ func (l *PoolSuppressionLoader) ListActiveSuppressions(ctx context.Context) ([]S
 			&r.ID, &r.Name,
 			&r.RuleName, &r.Hostname, &r.HostnameRegex, &r.SeverityMax,
 			&r.MITRETechnique, &r.AgentID,
-			&r.CommandLine, &r.ParentProcess,
+			&r.CommandLine, &r.ParentProcess, &r.DNSQuery,
+			&r.FileHash,
 			&r.ExpiresAt,
 		); err == nil {
 			rules = append(rules, r)

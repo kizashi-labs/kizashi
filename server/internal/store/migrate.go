@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -49,17 +50,10 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool, migrationsDir string
 	}
 
 	// Collect migration files in sorted order
-	entries, err := os.ReadDir(migrationsDir)
+	files, err := MigrationFiles(migrationsDir)
 	if err != nil {
-		return fmt.Errorf("read migrations directory %q: %w", migrationsDir, err)
+		return err
 	}
-	var files []string
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
-			files = append(files, e.Name())
-		}
-	}
-	sort.Strings(files)
 
 	// Apply pending migrations inside individual transactions
 	appliedCount := 0
@@ -125,4 +119,53 @@ func MigrationState(ctx context.Context, pool *pgxpool.Pool) (count int, latest 
 		return 0, "", fmt.Errorf("query migration state: %w", err)
 	}
 	return count, latest, nil
+}
+
+// AppliedMigration は schema_migrations の 1 行。Version は適用したファイル名
+// （例 `001_init_schema.sql`）そのもの。
+type AppliedMigration struct {
+	Version   string
+	AppliedAt time.Time
+}
+
+// ListAppliedMigrations は schema_migrations を全部返す（版の昇順）。
+//
+// 管理画面の「マイグレーション一覧」が読む。未適用かどうかはここでは分からない
+// —— それはイメージの中の移行ファイルとの突き合わせで決まるので、呼び手が
+// ファイルの一覧と並べる。
+func ListAppliedMigrations(ctx context.Context, pool *pgxpool.Pool) ([]AppliedMigration, error) {
+	rows, err := pool.Query(ctx, `SELECT version, applied_at FROM schema_migrations ORDER BY version`)
+	if err != nil {
+		return nil, fmt.Errorf("query applied migrations: %w", err)
+	}
+	defer rows.Close()
+	var out []AppliedMigration
+	for rows.Next() {
+		var m AppliedMigration
+		if err := rows.Scan(&m.Version, &m.AppliedAt); err != nil {
+			return nil, fmt.Errorf("scan applied migration: %w", err)
+		}
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate applied migrations: %w", err)
+	}
+	return out, nil
+}
+
+// MigrationFiles は migrationsDir にある移行ファイル（`.sql`）の名前を昇順で返す。
+// RunMigrations が適用の対象にするのと同じ選び方。
+func MigrationFiles(migrationsDir string) ([]string, error) {
+	entries, err := os.ReadDir(migrationsDir)
+	if err != nil {
+		return nil, fmt.Errorf("read migrations directory %q: %w", migrationsDir, err)
+	}
+	var files []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			files = append(files, e.Name())
+		}
+	}
+	sort.Strings(files)
+	return files, nil
 }

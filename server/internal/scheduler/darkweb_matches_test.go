@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/edr-platform/server/internal/store/dbtest"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -25,7 +26,7 @@ func darkwebTestPool(t *testing.T) *pgxpool.Pool {
 	if url == "" {
 		t.Skip("TEST_DATABASE_URL not set - skipping DB-backed darkweb tests")
 	}
-	pool, err := pgxpool.New(context.Background(), url)
+	pool, err := dbtest.NewSystemPool(context.Background(), url)
 	if err != nil {
 		t.Fatalf("pool: %v", err)
 	}

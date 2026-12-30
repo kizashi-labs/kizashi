@@ -60,6 +60,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from mutate import Harness  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _anchors import raise_ceiling  # noqa: E402
+
 AH = 'server/internal/api/handlers/agents_handler.go'
 QH = 'server/internal/api/handlers/quarantine_handler.go'
 RH = 'server/internal/api/handlers/reports_handler.go'
@@ -96,24 +99,28 @@ CASES = [
      '取り出せません**）'),
 
     # ── 対応操作の記録（失敗する記録先を渡して殺す） ─────────────────────
-    (AH, '\tif _, err := h.ResponseActions.Record(c.Request.Context(), agentID, action, status, by, details); err != nil {',
-         '\tif _, err := h.ResponseActions.Record(c.Request.Context(), agentID, action, status, by, details); err == nil {',
+    # noteResponseAction は開いた行の ID を返す（見直し A4。手動の操作は
+    # 行を先に開き、その ID を端末へ渡す —— dispatchRecorded）。
+    (AH, '\tid, err := h.ResponseActions.Record(c.Request.Context(), agentID, action, status, by, details)\n'
+         '\tif err != nil {',
+         '\tid, err := h.ResponseActions.Record(c.Request.Context(), agentID, action, status, by, details)\n'
+         '\tif err == nil {',
      '**記録できたときに失敗を報告し、できなかったときは黙る**'
      '（時系列から操作が抜けたことに誰も気づけません）'),
-    (AH, '\tif h.ResponseActions == nil {\n\t\treturn\n\t}\n'
-         '\tif _, err := h.ResponseActions.Record(c.Request.Context(), agentID, action, status, by, details); err != nil {',
-         '\tif h.ResponseActions == nil {\n\t\treturn\n\t}\n'
-         '\tif _, err := h.ResponseActions.Record(c.Request.Context(), agentID, status, action, by, details); err != nil {',
+    (AH, '\tif h.ResponseActions == nil {\n\t\treturn ""\n\t}\n'
+         '\tid, err := h.ResponseActions.Record(c.Request.Context(), agentID, action, status, by, details)',
+         '\tif h.ResponseActions == nil {\n\t\treturn ""\n\t}\n'
+         '\tid, err := h.ResponseActions.Record(c.Request.Context(), agentID, status, action, by, details)',
      '**操作と状態を入れ替える**（行は残るのに「何をしたか」が'
      '別のものになります）'),
-    (AH, '\tif h.ResponseActions == nil {\n\t\treturn\n\t}\n', '',
+    (AH, '\tif h.ResponseActions == nil {\n\t\treturn ""\n\t}\n', '',
      '記録先を持たない構成で nil を呼ぶ（起動構成によっては落ちます）'),
 
     # ── 件数 ─────────────────────────────────────────────────────────────
     (T, 'const discardedStoreErrors = 0', 'const discardedStoreErrors = 100',
      '件数を留めなくなる'),
-    (BF, '\tbackgroundFailedCount = 83', '\tbackgroundFailedCount = 500',
-     '`metrics.BackgroundFailed` の件数を留めなくなる'),
+    raise_ceiling(BF, 'backgroundFailedCount', 500)
+    + (     '`metrics.BackgroundFailed` の件数を留めなくなる',),
 ]
 
 HARNESS = Harness(

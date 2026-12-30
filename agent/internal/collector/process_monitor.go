@@ -19,6 +19,9 @@ import (
 
 	v1 "github.com/edr-platform/proto/agent/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/edr-platform/agent/internal/agentauth"
+	"github.com/edr-platform/agent/internal/selfguard"
 )
 
 // ProcessBlockRule mirrors the server-side process_block_rules record.
@@ -106,6 +109,12 @@ func (m *ProcessMonitor) Run(ctx context.Context) {
 // server (GET /api/v1/process-rules/agent/:id). Exported so the Linux eBPF LSM
 // prevention path (platform/linux, build tag "prevention") can reuse the same
 // rule source as the polling path — see docs/design/Linux改ざん防止と実行前防御設計.md (Ph2).
+//
+// **端末の秘密値（X-Agent-Token）を載せます。** この経路は :agent_id で端末を
+// 名乗るので、サーバは他の agent 向け REST と同じ AgentRESTAuth で照合します。
+// 載せない版の端末は、サーバが照合を始めた時点で 401 になり、ルールを取れなく
+// なります（取得に失敗した呼び出し元は前のルールを保ちますが、起動直後は 0 本）。
+// だから配布は **agent（これ）が先、サーバの照合が後** です。
 func FetchProcessBlockRules(ctx context.Context, serverURL, agentID string) ([]ProcessBlockRule, error) {
 	url := strings.TrimRight(serverURL, "/") + "/api/v1/process-rules/agent/" + agentID
 
@@ -113,6 +122,7 @@ func FetchProcessBlockRules(ctx context.Context, serverURL, agentID string) ([]P
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
 	}
+	agentauth.Apply(req)
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -120,6 +130,12 @@ func FetchProcessBlockRules(ctx context.Context, serverURL, agentID string) ([]P
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusUnauthorized {
+		// 401 は「ルールが無い」ではなく「取れていない」。呼び出し元は前の
+		// ルールを保つが、起動直後なら遮断が 0 本のまま動くので、黙らせない。
+		return nil, fmt.Errorf("server returned 401: %s が受け付けられません (token held=%v)",
+			agentauth.Header, agentauth.Token() != "")
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("server returned %d", resp.StatusCode)
 	}
@@ -197,6 +213,20 @@ func (m *ProcessMonitor) handleMatch(ctx context.Context, proc ProcessInfo, rule
 	// Kill process for "block", "alert_and_block"
 	if action == "block" || action == "alert_and_block" {
 		m.emitEvent(ctx, proc, rule) // also emit for block-only so it is recorded
+
+		// ★ **EDR 自身の監督チェーンは止めない。** ルールは名前のパターン
+		// （例: edr*、*agent*）なので、書き方次第で自分や監督ウォッチドッグに
+		// 当たる。当たると 5 秒ごとに監督チェーンを撃つことになる。
+		// 判定は実体のパスと PID で行う（名前では行わない。internal/selfguard）。
+		if reason, protected := selfguard.Target(proc.PID); protected {
+			slog.Error("[process_monitor] ブロックルールが EDR 自身の監督チェーンに一致しました。終了させません",
+				"pid", proc.PID,
+				"process", proc.Name,
+				"rule", rule.Name,
+				"target", reason,
+			)
+			return
+		}
 		if err := killProcess(proc.PID); err != nil {
 			slog.Warn("[process_monitor] プロセス終了失敗",
 				"pid", proc.PID,
@@ -283,7 +313,10 @@ func (m *ProcessMonitor) emitEvent(ctx context.Context, proc ProcessInfo, rule P
 // killProcess terminates a process by PID using os.FindProcess + Kill.
 // This is cross-platform: on Unix Kill sends SIGKILL; on Windows it calls
 // TerminateProcess. No platform-specific imports are required.
-func killProcess(pid int) error {
+//
+// 変数にしてあるのは検査のため。自己除外の検査が本物の kill を呼ぶと、
+// 判定を消す変異が入ったときに検査プロセス自身を殺してしまう。
+var killProcess = func(pid int) error {
 	p, err := os.FindProcess(pid)
 	if err != nil {
 		return fmt.Errorf("find process %d: %w", pid, err)

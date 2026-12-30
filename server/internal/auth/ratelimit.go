@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+
+	"github.com/edr-platform/server/internal/safego"
 )
 
 // rateLimitDisabled bypasses the auth-endpoint rate limiter when set. Intended
@@ -35,7 +37,7 @@ func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 		limit:   limit,
 		window:  window,
 	}
-	go rl.cleanupLoop()
+	safego.Loop("auth.RateLimiter.cleanupLoop", func() { rl.cleanupLoop() })
 	return rl
 }
 

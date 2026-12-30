@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -250,11 +251,42 @@ var (
 	updateAutoIsolateRe = regexp.MustCompile(`(?is)\bauto_isolate\s*=\s*(true|false)`)
 )
 
-// extractMigrationRules parses every `INSERT INTO rules` statement across the
+var (
+	migrationRulesOnce sync.Once
+	migrationRulesMemo []*DetectionRule
+	migrationRulesErr  error
+)
+
+// extractMigrationRules returns the shipped detection rules parsed from the
+// migration SQL (see parseMigrationRules).
+//
+// The parse runs once per test binary and every caller gets its own deep copy,
+// so a test that flips Enabled or appends to MITRETags cannot leak into the
+// next one. Before this, each of the 12 call sites (8 of them inside subtests)
+// re-read and re-parsed ~500 files: ~5s each under -race, and the package took
+// 83s in CI's rest shard (measured 2026-10-14).
+func extractMigrationRules() ([]*DetectionRule, error) {
+	migrationRulesOnce.Do(func() {
+		migrationRulesMemo, migrationRulesErr = parseMigrationRules()
+	})
+	if migrationRulesErr != nil {
+		return nil, migrationRulesErr
+	}
+	out := make([]*DetectionRule, len(migrationRulesMemo))
+	for i, r := range migrationRulesMemo {
+		c := *r
+		c.Platform = append([]string(nil), r.Platform...)
+		c.MITRETags = append([]string(nil), r.MITRETags...)
+		out[i] = &c
+	}
+	return out, nil
+}
+
+// parseMigrationRules parses every `INSERT INTO rules` statement across the
 // migration SQL files and returns the shipped detection rules. It resolves the
 // column order per-statement (the migrations use 5 different orderings), so a
 // rule's fields are mapped by column NAME, not position.
-func extractMigrationRules() ([]*DetectionRule, error) {
+func parseMigrationRules() ([]*DetectionRule, error) {
 	files, err := filepath.Glob(filepath.Join(migrationsDir, "*.sql"))
 	if err != nil {
 		return nil, err
@@ -359,13 +391,18 @@ func applyContentUpdates(rules []*DetectionRule, sql string) {
 		for _, e := range contentNotLikeRe.FindAllStringSubmatch(excl, -1) {
 			not = append(not, e[1])
 		}
+		like := sqlLikeContains(needle)
+		var notLike []func(string) bool
+		for _, n := range not {
+			notLike = append(notLike, sqlLikeContains(n))
+		}
 		for _, r := range rules {
-			if !strings.Contains(r.Content, needle) {
+			if !like(r.Content) {
 				continue
 			}
 			excluded := false
-			for _, n := range not {
-				if strings.Contains(r.Content, n) {
+			for _, nl := range notLike {
+				if nl(r.Content) {
 					excluded = true
 					break
 				}
@@ -385,8 +422,9 @@ func applyContentUpdates(rules []*DetectionRule, sql string) {
 	}
 	for _, m := range updateContentLikeRe.FindAllStringSubmatch(sql, -1) {
 		assigns, content, needle := m[1]+" "+m[3], m[2], m[4]
+		like := sqlLikeContains(needle)
 		for _, r := range rules {
-			if strings.Contains(r.Name, needle) {
+			if like(r.Name) {
 				r.Content = content
 				applyRuleFieldUpdates(r, assigns)
 			}
@@ -420,13 +458,46 @@ func applyContentUpdates(rules []*DetectionRule, sql string) {
 	for _, m := range updateReplaceLikeRe.FindAllStringSubmatch(sql, -1) {
 		from := strings.ReplaceAll(m[1], "''", "'")
 		to := strings.ReplaceAll(m[2], "''", "'")
-		needle := m[4]
+		like := sqlLikeContains(m[4])
 		for _, r := range rules {
-			if strings.Contains(r.Name, needle) {
+			if like(r.Name) {
 				r.Content = strings.ReplaceAll(r.Content, from, to)
 			}
 		}
 	}
+}
+
+// sqlLikeContains は、PostgreSQL の `LIKE '%<inner>%'` と同じ判定をする関数を返す。
+//
+// ★**strings.Contains では LIKE にならない。** LIKE は `_` を任意の 1 文字、
+// `\` を次の 1 文字をそのまま扱う印として読む（ESCAPE の既定）。Contains は
+// どちらも文字どおりに探すので、`'%config\SYSTEM%'` を `config\SYSTEM` に
+// 一致させてしまう —— PostgreSQL は `configSYSTEM` を探していて 0 行に当たる
+// （マイグレーション 460 が実際にそうなった。461 の注記）。試験の再生が本番より
+// 多く書き換えると、本番で効いていない修正を「効いている」と読む。
+//
+// `%` は呼び出し側の正規表現が inner から除いている（`[^%']*`）。末尾が `\`
+// の型は PostgreSQL ではエラーなので、何にも一致させない。
+func sqlLikeContains(inner string) func(string) bool {
+	var b strings.Builder
+	b.WriteString("(?s)")
+	rs := []rune(inner)
+	for i := 0; i < len(rs); i++ {
+		switch rs[i] {
+		case '\\':
+			if i+1 >= len(rs) {
+				return func(string) bool { return false }
+			}
+			i++
+			b.WriteString(regexp.QuoteMeta(string(rs[i])))
+		case '_':
+			b.WriteString(".")
+		default:
+			b.WriteString(regexp.QuoteMeta(string(rs[i])))
+		}
+	}
+	re := regexp.MustCompile(b.String())
+	return re.MatchString
 }
 
 // applyRuleFieldUpdates applies the flag columns an UPDATE assigns.

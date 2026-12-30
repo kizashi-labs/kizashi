@@ -1,3 +1,11 @@
+{{- /*
+  mTLS（既定）では、端末が繋ぐ名前が無いと ingestion は起動時に断る
+  （server/cmd/ingestion/tls.go の ingestionTLSConfig）。入れてから CrashLoop で
+  気づくより、描画の時点で止める（台帳 P5-54）。
+*/ -}}
+{{- if and .Values.ingestion.tls.enabled (not .Values.ingestion.tls.hosts) }}
+{{- fail "ingestion.tls.hosts に端末が繋ぐ名前/IP を入れてください（例: --set ingestion.tls.hosts=edr.example.com）。mTLS を使わないなら ingestion.tls.enabled=false。空のままでは ingestion が起動時に TLS の設定を断ります" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -44,21 +52,48 @@ spec:
             - name: grpc
               containerPort: {{ .Values.ingestion.ports.grpc }}
               protocol: TCP
+            # cmd/ingestion は gRPC のほかに getEnv("METRICS_PORT", "8082") で
+            # /metrics・/healthz・/readyz を出す。**宣言していなかったので
+            # 準備完了を測る口が無く、probe は tcpSocket で「ポートが開いて
+            # いるか」しか見ていなかった**（DB も NATS も見ない）。
+            - name: metrics
+              containerPort: {{ .Values.ingestion.ports.metrics }}
+              protocol: TCP
           env:
             # ---- Database ----
-            - name: DB_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "kizashi.dbSecretName" . }}
-                  key: {{ include "kizashi.dbSecretKey" . }}
-            - name: DATABASE_URL
-              value: "postgres://{{ .Values.global.postgresql.user }}:$(DB_PASSWORD)@{{ .Values.global.postgresql.host }}:{{ .Values.global.postgresql.port }}/{{ .Values.global.postgresql.database }}?sslmode=require"
+            # ★**所有者（PGPASSWORD / DATABASE_URL）の資格はここに渡さない。** ingestion は
+            # 9091 でインターネットに面する。最小権限のロール edr_ingest（migration 560）で
+            # 繋ぎ、パスワードは Secret のファイルから読む（compose と同じ。cmd/ingestion/dburl.go）。
+            # 以前はここが所有者の DSN と PGPASSWORD だった（見直し B15）。
+            - name: INGEST_DATABASE_URL
+              value: {{ include "kizashi.roleDatabaseURL" (dict "root" . "role" "edr_ingest") | quote }}
+            - name: INGEST_DB_PASSWORD_FILE
+              value: /run/edr-signer/ingest-db-password
+            # ---- CA の署名口（api）----
+            # CA の秘密鍵は ingestion に渡さない。端末・サーバ証明書は api に頼んで作る。
+            - name: CA_SIGNER_URL
+              value: {{ printf "http://%s-ca-signer:%v" (include "kizashi.fullname" .) .Values.api.ports.caSigner | quote }}
+            - name: CA_SIGNER_TOKEN_FILE
+              value: /run/edr-signer/token
+            # ---- エージェントとの mTLS（台帳 P1-13）----
+            # mTLS では INGESTION_TLS_HOSTS に端末が繋ぐ名前を入れる（api にも同じ値が渡る）。
+            - name: TLS_ENABLED
+              value: {{ .Values.ingestion.tls.enabled | quote }}
+            - name: INGESTION_TLS_HOSTS
+              value: {{ .Values.ingestion.tls.hosts | quote }}
             # ---- NATS ----
             - name: NATS_URL
               value: {{ include "kizashi.natsURL" . | quote }}
+            # ingestion は commands.> を購読して中継するだけで、出せない（deploy/nats/auth.conf）。
+            - name: NATS_USER
+              value: "ingestion"
+            - name: NATS_PASSWORD_FILE
+              value: /run/secrets/nats/password
             # ---- Ports ----
             - name: GRPC_PORT
               value: {{ .Values.ingestion.ports.grpc | quote }}
+            - name: METRICS_PORT
+              value: {{ .Values.ingestion.ports.metrics | quote }}
             # ---- App config ----
             - name: APP_ENV
               value: "production"
@@ -76,9 +111,35 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            # TLS_CERT_FILE が空なら、起動時に鍵を作って api の署名口からサーバ証明書を受け取る。
+            - name: tls
+              mountPath: /tls
+            - name: signer
+              mountPath: /run/edr-signer
+              readOnly: true
+            - name: nats
+              mountPath: /run/secrets/nats
+              readOnly: true
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: tls
+          emptyDir: {}
+        # 署名口の共有鍵と edr_ingest のパスワードだけ（CA の鍵・所有者の資格は無い）。
+        - name: signer
+          secret:
+            secretName: {{ include "kizashi.secretName" . }}
+            items:
+              - key: ca-signer-token
+                path: token
+              - key: ingest-db-password
+                path: ingest-db-password
+        - name: nats
+          secret:
+            secretName: {{ include "kizashi.secretName" . }}
+            items:
+              - key: nats-ingestion-password
+                path: password
       {{- with .Values.ingestion.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

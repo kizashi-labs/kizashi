@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -47,6 +48,15 @@ var errNoRowsReturned = errors.New("クエリが行を返しませんでした�
 // every tick, which is the opposite of what it is for.
 func trackRun(ctx context.Context, name string, fn func(context.Context)) {
 	tick.Run(ctx, name, fn)
+}
+
+// register records that this worker's goroutine actually started.
+//
+// **設定のゲートより後に置きます。** 前に置くと「止めたのに登録済み」に
+// なり、`edr_scheduler_registered` が区別しようとしている 2 つの状態
+// （設定で止めた／結線が外れた）が、また 1 つに潰れます。
+func register(name string, interval time.Duration) {
+	tick.Register(name, interval)
 }
 
 // ── giving up mid-tick ───────────────────────────────────────────────────────

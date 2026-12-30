@@ -51,6 +51,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from mutate import Harness  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _anchors import raise_ceiling  # noqa: E402
+
 E = 'server/internal/store/table_probe.go'
 T = 'server/internal/api/handlers/table_probe_test.go'
 B = 'server/internal/api/handlers/bas_handler.go'
@@ -98,8 +101,8 @@ CASES = [
      '理由の宛先が消えても気づかなくなる'),
 
     # ── 理由つきで外した件数 ─────────────────────────────────────────────
-    (A, '\tconst returnExceptionCount = 41', '\tconst returnExceptionCount = 100',
-     '理由つきで外した件数を実測から引き離す'),
+    raise_ceiling(A, 'returnExceptionCount', 100)
+    + ('理由つきで外した件数を実測から引き離す',),
     (A, '\t"store/table_probe.go:ProbeAnswer": "(c) 確認の失敗を「無い」に" +\n'
         '\t\t"倒さないための true です。失敗そのものは slog.Warn に出し、" +\n'
         '\t\t"応答は本物のクエリが決めます",\n',

@@ -87,9 +87,10 @@ CASES = [
      '`FailComponent` が部品の件数を残しているかを見なくなる'),
     (T, '\t"st.add()",                  // この回を「終えられなかった」に\n', '',
      '`FailComponent` が回を落としているかを見なくなる'),
-    (T, '\tsel, ok := fun.(*ast.SelectorExpr)\n\tif !ok || sel.Sel.Name != "Run" {',
+    (T, '\tsel, ok := fun.(*ast.SelectorExpr)\n\tif !ok || (sel.Sel.Name != "Run" && sel.Sel.Name != exclusiveName) {',
         '\tsel, ok := fun.(*ast.SelectorExpr)\n\tif !ok || sel.Sel.Name != "RunXXX" {',
      '`tick.Run` の呼び出しを1つも見つけなくなる'),
+    # ★包み手を足したら錨も合わせる（tracked_workers.py と同じ理由）。
     (T, '\tif id, ok := fun.(*ast.Ident); ok {\n\t\treturn id.Name == trackRunName\n\t}\n',
         '',
      '`trackRun` に渡している 26 の仕事を走査の対象から外す'),

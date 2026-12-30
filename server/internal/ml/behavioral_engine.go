@@ -87,6 +87,7 @@ type Detection struct {
 
 // RunPeriodicTraining periodically retrains the UEBA model.
 func (e *BehavioralEngine) RunPeriodicTraining(ctx context.Context, interval time.Duration) {
+	tick.Register("ueba_retraining", interval)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {

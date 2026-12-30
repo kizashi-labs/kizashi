@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	v1 "github.com/edr-platform/proto/agent/v1"
+	"github.com/edr-platform/server/internal/store/dbtest"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -231,10 +232,18 @@ func TestEveryPromotedEventTypeIsAccepted(t *testing.T) {
 		if _, err := pool.Exec(ctx,
 			`INSERT INTO events (time, agent_id, event_type, raw_data)
 			 VALUES (NOW(), $1::uuid, $2, '{}'::jsonb)`, agentID, evType); err != nil {
+			// **拒否の理由を混ぜないこと。** 23514 は「語彙が足りない」で、
+			// 44000 は「テナントを名乗っていない」（`events` はビュー、
+			// migration 469）。同じ「挿入できません」でも直す場所が違うので、
+			// 見分けを文言に出す。
+			hint := "events_event_type_check を広げる migration が必要です (370 / 381 と同じ形)"
+			if strings.Contains(err.Error(), "44000") || strings.Contains(err.Error(), "check option") {
+				hint = "**語彙の問題ではありません。** ビュー `events` の check option に" +
+					"引っかかっています = この接続が app.tenant_id を名乗っていません。" +
+					"プールを internal/store/dbtest.NewSystemPool にしてください"
+			}
 			t.Errorf("ingestion が生成する event_type %q が events に挿入できません: %v\n"+
-				"  この型のイベントは INSERT で拒否され、すべて失われます。"+
-				"  events_event_type_check を広げる migration が必要です "+
-				"(370 / 381 と同じ形)", evType, err)
+				"  この型のイベントは INSERT で拒否され、すべて失われます。  %s", evType, err, hint)
 		}
 	}
 }
@@ -253,9 +262,15 @@ func TestEverySelectedEventTypeCanExist(t *testing.T) {
 
 	allowed := map[string]bool{}
 	var def string
+	// **制約は実体表に付いています。** migration 469 で `events` は
+	// `events_raw` の上のビューになったので、`'events'::regclass` を引くと
+	// ビューの OID が返り、制約は 0 行になります（`t.Fatal` で落ちるだけ
+	// なので気づけますが、原因は「制約が消えた」ではありません）。
+	// 469 未適用の DB でも動くよう、両方の綴りを見ます。
 	if err := pool.QueryRow(context.Background(), `
 		SELECT pg_get_constraintdef(c.oid) FROM pg_constraint c
-		 WHERE c.conname='events_event_type_check' AND c.conrelid='events'::regclass`).Scan(&def); err != nil {
+		 WHERE c.conname='events_event_type_check'
+		   AND c.conrelid = COALESCE(to_regclass('events_raw'), to_regclass('events'))`).Scan(&def); err != nil {
 		t.Fatalf("read constraint: %v", err)
 	}
 	for _, m := range constraintLiteralRe.FindAllStringSubmatch(def, -1) {
@@ -301,7 +316,7 @@ func vocabPool(t *testing.T) *pgxpool.Pool {
 	if dsn == "" {
 		t.Skip("TEST_DATABASE_URL not set - skipping DB integration tests")
 	}
-	pool, err := pgxpool.New(context.Background(), dsn)
+	pool, err := dbtest.NewSystemPool(context.Background(), dsn)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}

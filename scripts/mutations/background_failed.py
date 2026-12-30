@@ -53,6 +53,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from mutate import Harness  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _anchors import raise_ceiling  # noqa: E402
+
 T = 'server/internal/tick/background_failed_test.go'
 C = 'server/internal/detection/correlation.go'
 W = 'server/internal/tick/tracked_workers_test.go'
@@ -83,10 +86,12 @@ CASES = [
     (W, 'const minTrackedWorkerNames = 80', 'const minTrackedWorkerNames = 0',
      '到達した関数の床を 0 に落とす'),
 
-    (T, 'backgroundFailedCount = 83', 'backgroundFailedCount = 500',
-     '箇所の数を留めなくなる'),
-    (T, 'backgroundFailedFuncs = 28', 'backgroundFailedFuncs = 500',
-     '宛先の数を留めなくなる'),
+    raise_ceiling(T, 'backgroundFailedCount', 500)
+    + (     '箇所の数を留めなくなる',),
+    # 宛先の数は運用で上下する（#2120 で 67 → 66。#2124 は目印を 66 に書き換えて直した）。数を書き込むと、そのたびに
+    # 目印が外れて全 SKIP の緑になるので、箇所の数と同じく raise_ceiling で書く。
+    raise_ceiling(T, 'backgroundFailedFuncs', 500)
+    + (     '宛先の数を留めなくなる',),
     (T, '\treturn m[key] == ""\n', '\treturn false\n',
      '分類の無い箇所を1件も挙げなくなる（**新しい呼び出しが黙って'
      '通ります**）'),

@@ -21,8 +21,16 @@ import (
 // 直し忘れではなく、そもそも 2 か所ある構造の問題なので、ずれたら落ちるようにする。
 
 var (
-	goDirectiveRe   = regexp.MustCompile(`(?m)^go\s+(\d+\.\d+(?:\.\d+)?)\s*$`)
-	golangImageRe   = regexp.MustCompile(`golang:(\d+\.\d+(?:\.\d+)?)-`)
+	goDirectiveRe = regexp.MustCompile(`(?m)^go\s+(\d+\.\d+(?:\.\d+)?)\s*$`)
+	golangImageRe = regexp.MustCompile(`golang:(\d+\.\d+(?:\.\d+)?)-`)
+	// `FROM golang:${GO_VERSION}-alpine` と書く Dockerfile では、版が `ARG` 側にある。
+	// **上の正規表現はそれを見ない。** 実測 (2026-10-11):
+	// `deploy/docker/server.Dockerfile` が `GO_VERSION=1.25` のまま残り、
+	// go.mod が 1.26.6 に上がっていた間も 2 つのゲートのどちらも落ちなかった
+	//（このゲートは形が違うため、もう一方は列挙した 2 ファイルに入っていないため）。
+	// そのファイルは server/go.mod で `go mod download` をするので、
+	// 古いままだと GOTOOLCHAIN=local でビルドが落ちる。
+	goVersionArgRe  = regexp.MustCompile(`ARG GO_VERSION=(\d+\.\d+(?:\.\d+)?)`)
 	goModsToCompare = []string{"server/go.mod", "agent/go.mod"}
 )
 
@@ -87,7 +95,10 @@ func TestDockerfileGoVersionMatchesGoMod(t *testing.T) {
 		}
 		if d.IsDir() {
 			switch d.Name() {
-			case ".git", "node_modules", "vendor":
+			// `.claude/worktrees/` は他セッションの作業場所。走査すると
+			// **自分のブランチに無いファイルで自分の検査が落ちる**
+			// （`py_eol_test.go` / `shell_eol_test.go` は既に外している）。
+			case ".git", ".claude", "node_modules", "vendor":
 				return filepath.SkipDir
 			}
 			return nil
@@ -106,6 +117,16 @@ func TestDockerfileGoVersionMatchesGoMod(t *testing.T) {
 				t.Errorf("%s が golang:%s を FROM しているが、go.mod は %s。\n"+
 					"CI は go.mod を見るので緑になるが、docker build が作る"+
 					"バイナリは古い標準ライブラリのまま出荷される", rel, m[1], want)
+			}
+		}
+		// `FROM golang:${GO_VERSION}-alpine` の形。**版は ARG 側にあるので、
+		// 上のループでは一件も拾えない。**
+		for _, m := range goVersionArgRe.FindAllStringSubmatch(string(b), -1) {
+			checked++
+			if m[1] != want {
+				t.Errorf("%s が ARG GO_VERSION=%s を持っているが、go.mod は %s。"+
+					"このファイルは server/go.mod で go mod download をするので、"+
+					"GOTOOLCHAIN=local だとビルドが落ちる", rel, m[1], want)
 			}
 		}
 		return nil

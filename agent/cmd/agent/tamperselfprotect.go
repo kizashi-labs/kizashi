@@ -10,6 +10,7 @@ import (
 	"github.com/edr-platform/agent/internal/collector"
 	"github.com/edr-platform/agent/internal/integrity"
 	"github.com/edr-platform/agent/internal/tamper"
+	"github.com/edr-platform/agent/internal/wdrevive"
 )
 
 // runTamperSelfProtect delivers the self-protection findings that need no kernel
@@ -41,6 +42,16 @@ func runTamperSelfProtect(ctx context.Context, sender collector.EventSender, age
 	reportStartupIntegrity(send, startupErr)
 	drainTamperSpool(dataDir, send)
 
+	wdPID := tamper.WatchdogPIDFromEnv()
+
+	// **監督者を起こし直す側を先に立てる。**
+	//
+	// 改ざん監視は 5 分周期なので、監督者が落とされてから気づくまで最大 5 分
+	// かかる。その間に SCM が起こし直せば何も残らず、起こし直せなければ端末は
+	// 監督されないまま放置される (#1233 / #1234)。こちらはハンドル待ちなので
+	// **落とされた瞬間**に動き、所見も自分で出す。
+	go runWatchdogReviver(ctx, wdPID, send)
+
 	mon := tamper.NewMonitor(send)
 	if exe, err := os.Executable(); err == nil {
 		mon.WatchBinary(exe)
@@ -48,8 +59,52 @@ func runTamperSelfProtect(ctx context.Context, sender collector.EventSender, age
 		slog.Warn("[tamper] 自身の実行ファイルパスを解決できず、バイナリ改ざんを監視できません", "error", err)
 	}
 	mon.WatchConfig(configPath)
-	mon.WatchWatchdog(tamper.WatchdogPIDFromEnv())
+	mon.WatchWatchdog(wdPID)
 	mon.Run(ctx)
+}
+
+// runWatchdogReviver puts the supervising watchdog back when it is killed, and
+// reports the death either way.
+//
+// **所見は `tamper.TypeWatchdogMissing` のまま出す。** サーバ側の検知
+// (`EDR Watchdog Missing`) は tamper_type で引っかけているので、新しい型を
+// 足すとルールとダッシュボードの両方を直すまで**何も上がらなくなる**。
+// 起こし直したかどうかは reason に載せる —— 分類ではなく事情だからである。
+func runWatchdogReviver(ctx context.Context, wdPID int, send func(tamper.Payload)) {
+	r := wdrevive.New(wdPID, watchdogReporter(send))
+	r.Run(ctx)
+}
+
+// watchdogReporter builds the reviver's reporting callback.
+//
+// **送るだけでよい。** 以前はここで `tamper.Append` によりディスクへも置いて
+// いたが、取り消した。
+//
+// 置いた理由は「繰り返し落とされると所見が 1 件しか届かない」という実測で、
+// 送信経路のリングバッファがメモリ上にあると読んでいた。**それは誤りだった。**
+// `transport.RingBuffer` はディスク上のセグメントで（AES-256-GCM で暗号化）、
+// 再接続時に排出される。未接続でもプロセスの死を越えて届く。
+//
+// 実際には 3 件とも `events_raw` に届いていた。アラートが 1 件だったのは、
+// サーバの AlertPipeline が「同じルール・同じエージェントは 5 分以内なら畳む」
+// からで (`foldsRepeats` 参照)、エージェント側に欠落は無かった (#1252)。
+// ディスクへの二重書きは**所見を 2 件ずつにしただけ**だった。
+//
+// 教訓: **アラートの件数を「届いた件数」と読まない。** 送信を疑う前に、
+// サーバの生イベント (`events_raw`。`events` ビューはテナントで絞るので
+// psql からは空に見える) を数えること。
+func watchdogReporter(send func(tamper.Payload)) func(int, string) {
+	return func(target int, detail string) {
+		// **enforced は常に false。**
+		//
+		// この欄の意味は「観測したが**拒否できなかった**」であって、
+		// 起こし直したかどうかではない。復帰を enforced=true として出すと、
+		// 画面上は「阻止済み」に見え、**監督者が現に一度落とされた事実が
+		// 消える**。復帰したかは reason に書く。
+		send(tamper.New(tamper.TypeWatchdogMissing, tamper.ComponentWatchdog, false).
+			WithTarget(target).
+			WithReason(detail))
+	}
 }
 
 // tamperSender returns a reporter that ships one finding to the server.

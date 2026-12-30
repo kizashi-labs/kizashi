@@ -10,6 +10,7 @@ import { DataUnavailable } from '@/components/DataUnavailable'
 import { useRealtimeAlerts } from '@/lib/websocket'
 import { Filter, RefreshCw, CheckSquare, UserCheck, Search, X, Download, Clock, AlertTriangle, ChevronDown, Layers, List } from 'lucide-react'
 import { useCanWrite } from '@/lib/auth'
+import { dayRangeParams } from '@/lib/dateRange'
 import { PageSaveFailed } from '@/components/PageSaveFailed'
 
 interface UserItem {
@@ -38,9 +39,10 @@ const SEV_LABEL: Record<string, string> = {
 function AlertGroupView({ alerts }: { alerts: Alert[] }) {
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
 
-  // Group by rule_name (fallback to 'Unknown Rule')
+  // Group by rule_name, then rule_key (builtin Sigma と Go の検知器は rule_name を
+  // 持たないので、以前は全部 'Unknown Rule' に入っていた。台帳 P4-28）
   const groups = alerts.reduce<Record<string, Alert[]>>((acc, a) => {
-    const key = a.rule_name ?? 'Unknown Rule'
+    const key = a.rule_name ?? a.rule_key ?? 'Unknown Rule'
     ;(acc[key] ??= []).push(a)
     return acc
   }, {})
@@ -108,6 +110,8 @@ const STATUSES: { value: AlertStatus | ''; label: string }[] = [
   { value: 'investigating',  label: '調査中' },
   { value: 'resolved',       label: '解決済み' },
   { value: 'false_positive', label: '誤検知' },
+  // 仕組みが閉じたもの（端末の復帰で閉じたオフラインのアラートなど）。
+  { value: 'auto_resolved',  label: '自動解決' },
 ]
 
 function AlertsInner() {
@@ -135,8 +139,7 @@ function AlertsInner() {
     ...(severityMax && { severity_max: severityMax }),
     ...(search      && { search }),
     ...(mitreTech   && { mitre_technique: mitreTech }),
-    ...(fromDate    && { from: new Date(fromDate).toISOString() }),
-    ...(toDate      && { to: new Date(toDate + 'T23:59:59').toISOString() }),
+    ...dayRangeParams(fromDate, toDate),
     page: String(page),
     per_page: '20',
   })
@@ -214,7 +217,7 @@ function AlertsInner() {
   const slaStats = (() => {
     let breached = 0, atRisk = 0, ok = 0
     for (const a of displayAlerts) {
-      if (a.status === 'resolved' || a.status === 'false_positive') continue
+      if (a.status === 'resolved' || a.status === 'false_positive' || a.status === 'auto_resolved') continue
       const ageH = (Date.now() - new Date(a.created_at).getTime()) / 3600000
       const limit = slaHours(a.severity)
       if (ageH > limit) breached++
@@ -242,11 +245,12 @@ function AlertsInner() {
     const token = localStorage.getItem('edr_token')
     const p = new URLSearchParams({
       ...(status    && { status }),
-      ...(severity  && { severity }),
+      // 一覧と同じ形で送る。`severity` に「9:10」をそのまま入れると、サーバは読めない。
+      ...(severityMin && { severity: severityMin }),
+      ...(severityMax && { severity_max: severityMax }),
       ...(search    && { search }),
       ...(mitreTech && { mitre_technique: mitreTech }),
-      ...(fromDate  && { from: new Date(fromDate).toISOString() }),
-      ...(toDate    && { to: new Date(toDate + 'T23:59:59').toISOString() }),
+      ...dayRangeParams(fromDate, toDate),
     })
     const url = `/api/v1/alerts/export?${p}`
     const a = document.createElement('a')

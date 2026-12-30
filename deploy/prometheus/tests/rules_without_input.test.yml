@@ -1,0 +1,77 @@
+# EDRGraveRulesWithoutInput / EDRRulesInputCheckStale の単体検査。
+#
+# 鳴る側・鳴らない側・直ったら止まる側を固定する。1 つだけだと expr を
+# vector(1) や vector(0) に潰しても緑のままになる。
+rule_files:
+  - ../rules/edr-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    name: "重要ルールが全部入力を持っていれば鳴らない"
+    input_series:
+      - series: 'edr_detection_rules_without_input_grave{job="edr-api",instance="api:8080"}'
+        values: '0+0x180'
+      - series: 'edr_detection_rules_input_check_timestamp_seconds{job="edr-api",instance="api:8080"}'
+        values: '0+60x180'
+    alert_rule_test:
+      - eval_time: 150m
+        alertname: EDRGraveRulesWithoutInput
+        exp_alerts: []
+      - eval_time: 150m
+        alertname: EDRRulesInputCheckStale
+        exp_alerts: []
+
+  - interval: 1m
+    name: "発火しえない重要ルールが 1 時間続けば鳴り、直れば止まる"
+    input_series:
+      - series: 'edr_detection_rules_without_input_grave{job="edr-api",instance="api:8080"}'
+        values: '1+0x90 0+0x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: EDRGraveRulesWithoutInput
+        exp_alerts: []
+      - eval_time: 75m
+        alertname: EDRGraveRulesWithoutInput
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: detection
+              job: edr-api
+              instance: api:8080
+            exp_annotations:
+              summary: "発火しえない重要ルールが 1 本あります（入力のイベント種別が 7 日届いていない）"
+              description: |-
+                severity 8 以上か自動隔離つきの有効な Sigma ルールのうち、
+                1 本は入力になるイベント種別が直近 7 日に 1 件も届いていません。
+                **このルールは発火しえません。** センサーが黙っていても ETW セッションは
+                Running のままなので、画面にも他の警報にも出ません。
+                カテゴリ別は edr_detection_rules_without_input、ルール名は api のログ
+                「入力のイベント種別が届いていない有効ルール」、詳細は
+                curate-analyze -db … -inputs で出ます。
+              runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrgraveruleswithoutinput"
+      - eval_time: 140m
+        alertname: EDRGraveRulesWithoutInput
+        exp_alerts: []
+
+  - interval: 1m
+    name: "測定の系列が無ければ鳴る（古い 0 を全部届いていると読まない）"
+    input_series:
+      - series: 'up{job="edr-api",instance="api:8080"}'
+        values: '1+0x120'
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: EDRRulesInputCheckStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: detection
+              job: edr-api
+            exp_annotations:
+              summary: "入力の来ないルールの測定が 13 時間成功していません"
+              description: |-
+                発火しえないルールを数える定期の測定（rules_input_observer）が成功して
+                いません。この間、EDRGraveRulesWithoutInput は**鳴りえません。**
+                api のログ「入力の来ないルールを測れませんでした」を確かめてください。
+              runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrrulesinputcheckstale"

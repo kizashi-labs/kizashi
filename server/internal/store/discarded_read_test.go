@@ -43,15 +43,23 @@ import (
 // **1行読みの error を捨ててよい箇所。** 鍵は `パス:関数名` です。
 var discardedReadReasons = map[string]string{
 	// ── error を返せない関数（統計だけを返します） ───────────────────
+	//
+	// **直すなら署名を変えることになります。** 呼び出し側はどれも
+	// ハンドラ1つずつで、そこは既に `ReadOK` で答えるようになりました
+	// —— 統計が 0 でも、同じ要求の中の他の読みが失敗すれば 500 に
+	// なります。**署名を変えるかは判断待ちの一覧に置いてあります。**
 
 	// ── 行が無いのが普通の経路 ───────────────────────────────────────
-	"sync/wazuh.go:SyncVulnerabilities": "ホスト名からの引き当て。" +
-		"**Wazuh 側にしかいないホストは普通にあります** —— " +
-		"空なら次のホストへ進みます。",
+	//
+	// 最後の 1 つ（`sync/wazuh.go:SyncVulnerabilities`、ホスト名からの
+	// 引き当て）は 2026-12-04 に直しました（P4-23）。理由は「Wazuh 側にしか
+	// いないホストは普通にある —— 空なら次へ」でしたが、それは**行なし**の
+	// 話で、**読めなかった**ときも同じく黙って飛ばしていました。今は
+	// `pgx.ErrNoRows` だけ飛ばし、それ以外は届かなかった端末として数えます。
 }
 
-// 実測 (2026-08-12): 58 → 7。
-const discardedReadSites = 1
+// 実測 (2026-08-12): 58 → 7。2026-12-04: 1 → 0（P4-23）。
+const discardedReadSites = 0
 
 const scanRoot = ".."
 
@@ -153,7 +161,7 @@ func discardedScanSites(t *testing.T) []scanSite {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		rel := filepath.ToSlash(strings.TrimPrefix(path, scanRoot+string(filepath.Separator)))
+		rel := strings.TrimPrefix(filepath.ToSlash(path), filepath.ToSlash(scanRoot)+"/")
 		if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
 			return nil
 		}

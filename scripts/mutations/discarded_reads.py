@@ -64,22 +64,24 @@ DW = 'server/internal/scheduler/darkweb_scheduler.go'
 
 CASES = [
     # ── 直した箇所（どれも元の実装に戻します） ───────────────────────────
-    (CS, '\tif err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM agents`).Scan(&totalAgents); err != nil {\n'
+    # 問い合わせに退役端末の除外が入った（2026-09-24）。**綴りを写さない** ——
+    # 定数側が変わってもここが追随するよう、変わらない前後だけを目印にする。
+    (CS, '\tif err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM agents WHERE tenant_id = $1::uuid AND `+agentstatus.NotGoneSQL, tenantID).Scan(&totalAgents); err != nil {\n'
          '\t\tfail(ctx, err, "コンプライアンススコア: エージェント数を数えられないため記録しません")\n\t\treturn\n\t}\n',
-         '\t_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM agents`).Scan(&totalAgents)\n',
+         '\t_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM agents WHERE tenant_id = $1::uuid AND `+agentstatus.NotGoneSQL, tenantID).Scan(&totalAgents)\n',
      'エージェント数が読めなくても、**0 のままスコアにして履歴に書く**'
      '（元の実装）'),
     (CS, '\tif err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM rules`).Scan(&totalRules); err != nil {\n'
          '\t\tfail(ctx, err, "コンプライアンススコア: ルール総数を数えられないため記録しません")\n\t\treturn\n\t}\n',
          '\t_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM rules`).Scan(&totalRules)\n',
      'ルール総数が読めなくても、そのままスコアにする（元の実装）'),
-    (CS, '\tif err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM alerts`).Scan(&alertCount); err != nil {\n'
+    (CS, '\tif err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM alerts WHERE tenant_id = $1::uuid`, tenantID).Scan(&alertCount); err != nil {\n'
          '\t\tfail(ctx, err, "コンプライアンススコア: アラート総数を数えられないため記録しません")\n\t\treturn\n\t}\n',
-         '\t_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM alerts`).Scan(&alertCount)\n',
+         '\t_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM alerts WHERE tenant_id = $1::uuid`, tenantID).Scan(&alertCount)\n',
      'アラート総数が読めなくても、そのままスコアにする（元の実装）'),
-    (DB, '\t\tif err := s.pool.QueryRow(ctx, c.sql).Scan(c.into); err != nil {\n'
+    (DB, '\t\tif err := s.pool.QueryRow(ctx, c.sql, c.args...).Scan(c.into); err != nil {\n'
          '\t\t\treturn nil, fmt.Errorf("%sを数えられません: %w", c.what, err)\n\t\t}\n',
-         '\t\t_ = s.pool.QueryRow(ctx, c.sql).Scan(c.into)\n',
+         '\t\t_ = s.pool.QueryRow(ctx, c.sql, c.args...).Scan(c.into)\n',
      '朝のブリーフィングが、**数えられなかった 0 を「緊急アラート 0件」'
      'として送る**（元の実装）'),
     (DS, '\t\tif err := d.pool.QueryRow(ctx, c.sql, c.args...).Scan(c.into); err != nil {\n'
@@ -120,9 +122,10 @@ CASES = [
     (T, '\treturn strings.Contains(sql, "information_schema") || strings.Contains(sql, "pg_tables")',
         '\treturn strings.Contains(sql, "select")',
      '普通の集計まで「存在確認」として除く（**走査から丸ごと外れます**）'),
-    (T, 'const minDiscardedReads = 5', 'const minDiscardedReads = 0',
-     '走査の床を 0 に落とす'),
-    (T, 'const discardedReadSiteCount = 9', 'const discardedReadSiteCount = 100',
+    (T, '\t\tif strings.HasSuffix(base, "_test.go") {\n\t\t\tcontinue\n\t\t}\n',
+        '\t\tif true {\n\t\t\tcontinue\n\t\t}\n',
+     '走査がどのファイルも読まなくなる（**実物が 0 件なので件数の検査は緑のまま。試料の試験だけが拾う**）'),
+    (T, 'const discardedReadSiteCount = 0', 'const discardedReadSiteCount = 100',
      '件数を留めなくなる（**同じ関数に増やした分が、鍵の検査では'
      '見えません**）'),
     (T, '\treturn reasons[s.key()] == ""\n', '\treturn false\n',
@@ -137,7 +140,7 @@ CASES = [
 
 RUN = ('TestEveryDiscardedRowReadHasAReason|'
        'TestTheDiscardedReadScanRecognisesTheRealThing|'
-       'TestTheDiscardedReadFloorNoticesAnEmptyWalk|'
+       'TestDiscardedReadScannerStillFindsTheShape|'
        'TestNoExistenceProbeThrowsAwayItsError')
 
 HARNESS = Harness(

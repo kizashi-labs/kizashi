@@ -115,7 +115,7 @@ func silentParseSkipsUnder(root string) ([]parseSkipSite, int, error) {
 		if perr != nil {
 			return perr
 		}
-		rel := filepath.ToSlash(strings.TrimPrefix(path, root+string(filepath.Separator)))
+		rel := strings.TrimPrefix(filepath.ToSlash(path), filepath.ToSlash(root)+"/")
 		ast.Inspect(f, func(n ast.Node) bool {
 			blk, ok := n.(*ast.BlockStmt)
 			if !ok {

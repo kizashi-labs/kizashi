@@ -38,6 +38,13 @@ type SuppressionConditions struct {
 	// ここに無く、書き戻しで消える状態でした（本 PR で追加）。
 	CommandLine   string `json:"command_line_contains,omitempty"`
 	ParentProcess string `json:"parent_process,omitempty"`
+	// DNSQuery は DNS の問い合わせ名の**ラベル境界つき後方一致**です
+	// （`nip.io` は `a.nip.io` に当たるが `evil-nip.io` には当たらない）。
+	// 部分一致にしていない理由は detection.SuppressionMatcher.matches に
+	// 書いてあります——抑制は広げる側の間違いが高くつくので。
+	DNSQuery string `json:"dns_query_suffix,omitempty"`
+	// FileHash はハッシュの完全一致（ファイルハッシュの許可リストが書く）。
+	FileHash string `json:"file_hash,omitempty"`
 }
 
 // SuppressionRule represents a rule that suppresses matching alerts.

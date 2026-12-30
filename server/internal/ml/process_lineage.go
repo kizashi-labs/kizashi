@@ -46,10 +46,12 @@ func NewProcessLineageAnalyzer() *ProcessLineageAnalyzer {
 		{parent: "apache2", child: "bash", reason: "Web server spawning shell (webshell)", severity: "critical"},
 		{parent: "nginx", child: "bash", reason: "nginx spawning shell (webshell)", severity: "critical"},
 		{parent: "httpd", child: "sh", reason: "httpd spawning shell (webshell)", severity: "critical"},
-		{parent: "python3", child: "bash", reason: "Python spawning bash (possible exploit)", severity: "medium"},
-		{parent: "python", child: "bash", reason: "Python spawning bash (possible exploit)", severity: "medium"},
-		// T1548 - sudo abuse
-		{parent: "sudo", child: "bash", reason: "sudo spawning bash (privilege escalation)", severity: "high"},
+		// python → bash と sudo → bash は置かない。どちらも運用の道具が毎回作る
+		// 系統で、攻撃と区別する材料がこの表（名前の組）には無い。2026-12-07 に
+		// 検証 EC2 の直近 7 日を測ると、名前どうしで当たるのは sudo → bash 1,624 件・
+		// python(3) → bash 112 件（2 台）で、中身は SSM の `sudo bash run-*.sh` と
+		// `bash -c command -v curl` だった。親をパスで渡すと当たらない不具合が
+		// これを隠していた（180 日で 20 件）。sudo の乱用は Sigma の規則で見る。
 	}
 	return a
 }
@@ -64,8 +66,14 @@ type AnalysisResult struct {
 
 // Analyze checks whether a parent→child process relationship is suspicious.
 func (a *ProcessLineageAnalyzer) Analyze(parentProcess, childProcess string) *AnalysisResult {
-	parent := strings.ToLower(strings.TrimSuffix(parentProcess, ".exe"))
-	child := strings.ToLower(strings.TrimSuffix(childProcess, ".exe"))
+	// 表は名前（winword.exe・sudo）で書いてある。呼び手はパスを渡すことがある
+	// （server-detect は親を ppid から引くとフルパスになる）ので、名前に落としてから
+	// 比べる。落とさないと `c:\program files\…\winword` が `winword` に一致せず、
+	// 表のどの行も鳴らない（2026-12-07 実測: 検証 EC2 で 180 日間、この表由来の
+	// アラートは sudo → bash の 20 件だけで、最後は 2026-10-15）。
+	// 大小文字も揃える（Windows の WINWORD.EXE）。
+	parent := strings.TrimSuffix(strings.ToLower(processBaseName(parentProcess)), ".exe")
+	child := strings.TrimSuffix(strings.ToLower(processBaseName(childProcess)), ".exe")
 
 	// Re-add .exe suffix for Windows matching
 	parentExe := parent + ".exe"
@@ -100,4 +108,14 @@ func (a *ProcessLineageAnalyzer) AddRule(parent, child, reason, severity string)
 		reason:   reason,
 		severity: severity,
 	})
+}
+
+// processBaseName はパスの最後の要素（Windows の `\` と POSIX の `/` の両方で切る）。
+// 名前だけが来たときはそのまま返す。
+func processBaseName(p string) string {
+	p = strings.TrimSpace(p)
+	if i := strings.LastIndexAny(p, `\/`); i >= 0 {
+		return p[i+1:]
+	}
+	return p
 }

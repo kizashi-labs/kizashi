@@ -1,0 +1,15 @@
+-- threat_intel_iocs から、作り物の「cidr_report_fallback」8 行を消す。
+--
+-- threatintel.FetchCIDRReport は取得元を持たず、固定の 8 レンジを脅威
+-- インテリジェンスとして返していた（RFC 5737 TEST-NET 3 つ、RFC 6598 の
+-- 100.64.0.0/10、廃止済み 6to4 の 192.88.99.0/24、192.168.99.0/24、
+-- 10.255.255.0/24、AWS 既定 VPC 内の 172.31.255.0/24）。悪性の根拠は無い。
+-- コードは IOC を返さず「未設定」と記録するよう直したが、AddIOC が永続化した
+-- 行は残り、cmd/api の起動ごとに FeedManager.LoadFromDB が読み戻して、
+-- IOC 一覧・統計・手動照会 API に出し続ける。だからここで消す。
+--
+-- 実測 (2026-10-22 検証EC2): 2026-03-24 から 8 行。alerts 773,216 件の
+-- どれにも現れず、検知が読む ioc_entries にも無い（消して失う照合は無い）。
+--
+-- source で絞るので、他のフィード由来の行には触れない。
+DELETE FROM threat_intel_iocs WHERE source = 'cidr_report_fallback';

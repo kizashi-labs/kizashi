@@ -90,6 +90,9 @@ gin は `http.ListenAndServe` を `BaseContext` 無しで呼ぶので、
 - `authProtected` に `tenantMiddleware` を追加（`users` の 9 経路）
 - `/api/v1/health/detailed` に `sysAccess` を追加 ——
   **公開経路ですが `agents` / `alerts` / `incidents` を COUNT します**
+  （**2026-11-25 にログイン必須へ移した。** 匿名で全テナントの未対応件数が
+  読めていたため。いまは `protected` の `tenantMiddleware` で、そのテナントの
+  分だけを数える。`sysAccess` は外した）
 - 残りは 4 表に届かないことを確かめて `dbFreeRoutes` に理由つきで記録
   （`/ws/*` は `notification.Hub` が DB に触らない、`track` は
   `phishing_recipients`、`taxii` は `ioc_entries`、ほか静的応答）
@@ -183,7 +186,7 @@ DEFAULT が `current_setting('app.tenant_id')::uuid` を読むので、名乗り
 | 呼び出し | 抜け道を落とすとどうなるか |
 | --- | --- |
 | `UserCache.IsActive` | 行が無い → 「削除された利用者」と読む → **認証済みの要求が全部 401**。ログには実在しない削除ユーザーを探させる誤診が残る |
-| `APIKeyStore.FindByKey` | `LEFT JOIN users` の側だけが落ちる。`api_keys` に RLS は無いので**鍵は引けたまま、テナントだけが静かに消える** → すでに fail-closed な 3 表が 0 行。要求は 200 を返し、中身だけが空になる |
+| `APIKeyStore.FindByKey` | `LEFT JOIN users` の側だけが落ちる。`api_keys` に RLS は無いので以前は**鍵は引けたまま、テナントだけが静かに消えた**（要求は 200、中身だけが空）。2026-11-05 から `FindByKey` は持ち主の `is_active` を条件にするので、持ち主が見えない鍵は**鍵ごと断られる**（401。`TestFailClosedABareContextCannotUseAnAPIKey`） |
 
 公開の 5 経路（login / invite / password-reset / email-MFA /
 email-verification）は #79 で `sysAccess` を張ってありました。**残って
@@ -242,7 +245,7 @@ USING (tenant_id::text = current_setting('app.tenant_id', TRUE)
 
 `app.tenant_id` をセットするのは HTTP リクエスト経路(`tenantMiddleware`)のみ。以下は**同一 `edr_app` プールを `app.tenant_id` 未設定で共有し、エスケープ節に依存**している:
 
-- **cmd/api 内の約35本のバックグラウンドワーカ**: HeartbeatMonitor / DeadAgentCleanup / DataRetentionCleaner(DELETE alerts) / 各種アラート生成 detector・correlator(IOCMatcher, RealtimeCorrelator, VulnerabilityScanner, NetworkAnomalyDetector, InsiderThreatDetector 等) / 集計 collector(SecurityMetrics, SecurityKPI, Compliance) / IncidentEscalator / AlertAggregator / 通知系(DigestScheduler, AlertDigestSender, LicenseExpiryNotifier, BillingGraceNotifier) / in-process 検知パイプライン ほか。
+- **cmd/api 内の約35本のバックグラウンドワーカ**: HeartbeatMonitor / DeadAgentCleanup / DataRetentionCleaner(DELETE alerts) / 各種アラート生成 detector・correlator(IOCMatcher, VulnerabilityScanner, NetworkAnomalyDetector, InsiderThreatDetector 等) / 集計 collector(SecurityMetrics, SecurityKPI, Compliance) / IncidentEscalator / AlertAggregator / 通知系(DigestScheduler, AlertDigestSender, LicenseExpiryNotifier, BillingGraceNotifier) / in-process 検知パイプライン ほか。
 - **認証前 HTTP 経路**: ログイン(`users`)、agent heartbeat(`agents`/`alerts`)、enrollment(`agents`)、Wazuh/Mobile/Log ingest(`agents`/`alerts`)、scan-results。
 
 単純にエスケープ節を削除すると、これらが 0 行/INSERT 拒否になり **ログイン全滅・agent 永久オフライン・アラート生成/保持削除/集計/通知の全停止**を招く。

@@ -1,0 +1,202 @@
+# セルフホストランナー 1 台 + テスト用 Postgres/NATS。README.md を先に読むこと。
+#
+#   docker compose -p edr-ci -f deploy/ci-runner/compose.yml up -d --build
+#
+# ★docker socket はマウントしない。`services:` をランナー内で起動する代わりに、
+#   Postgres と NATS をここで常駐させ、ジョブごとに DB を作って消す。
+# ★ホストへのポート公開もしない。Postgres/NATS は internal ネットワークだけに置く。
+name: edr-ci
+
+# 値の理由は docker-compose.yml の x-logging を参照（YAML のアンカーはファイルをまたげない）。
+x-logging: &capped-logging
+  driver: json-file
+  options:
+    max-size: "100m"
+    max-file: "3"
+
+services:
+  runner:
+    logging: *capped-logging
+    build: .
+    restart: unless-stopped
+    environment:
+      REPO_URL: https://github.com/kizashi-labs/kizashi
+      RUNNER_LABELS: edr-selfhosted
+      # 初回登録だけに使う。compose.yml には書かず、起動時のシェルから渡す。
+      RUNNER_TOKEN: ${RUNNER_TOKEN:-}
+      # ジョブが DB を作るための管理用接続（internal ネットワーク内だけで有効）
+      CI_PG_ADMIN_URL: postgres://edr:testpassword@postgres:5432/postgres
+      CI_NATS_URL: nats://nats:4222
+      RUNNER_TOOL_CACHE: /home/runner/toolcache
+    # 7.8GB 機で go build ./... が Docker Desktop ごと落とした前例がある。
+    # 上限を超えたらエンジンではなくジョブが OOM で死ぬようにする。
+    mem_limit: 3g
+    memswap_limit: 3g
+    cpus: 4
+    pids_limit: 4096
+    volumes:
+      - state:/home/runner/state
+      - work:/home/runner/actions-runner/_work
+      - toolcache:/home/runner/toolcache        # setup-go の取得は初回 8 分
+      - gocache:/home/runner/.cache
+      - gopath:/home/runner/go
+    networks: [egress, ci]
+    depends_on: [postgres, nats]
+
+  # 軽いジョブ専用（Heartbeat / Gitleaks / radar / Workflow Lint。Go をビルドしない）。
+  # 1 台だと数十秒のジョブが十数分の Go テストの後ろに並び、毎時の Heartbeat が
+  # 死活監視の役を果たさなかった（2026-10-22、キュー 29 本）。
+  # ★ラベルは edr-selfhosted-light だけ。edr-selfhosted を付けると重いジョブも来る。
+  runner-light:
+    logging: *capped-logging
+    build: .
+    restart: unless-stopped
+    environment:
+      REPO_URL: https://github.com/kizashi-labs/kizashi
+      RUNNER_LABELS: edr-selfhosted-light
+      RUNNER_NAME: edr-ci-light
+      RUNNER_TOKEN: ${RUNNER_TOKEN:-}
+    mem_limit: 768m
+    memswap_limit: 768m
+    cpus: 2
+    pids_limit: 1024
+    volumes:
+      - state-light:/home/runner/state
+      - work-light:/home/runner/actions-runner/_work
+    networks: [egress]
+
+  # 長いが Go も DB も要らないジョブ専用（いまは Mutation Harness だけ）。
+  #
+  # ★**なぜ軽量ランナーに相乗りさせないか。** Mutation Harness は 665 秒かかる
+  # （2026-10-27 実測）。軽量ランナーへ入れると、毎時の Heartbeat や 2 秒の
+  # Workflow Lint がその後ろに 11 分並ぶ —— 軽量ランナーを作って解消したはずの
+  # 問題が、そのまま再発する。
+  #
+  # ★**なぜ重いランナーを 2 台にしないか。** `runner` は 3g で、ホストは 7.8GB。
+  # 現状の合計は 3g + 768m + 1g + 256m = 5.0GB なので、もう 1 台 3g を置くと
+  # 8.0GB で足りない。Mutation Harness は `scripts/mutate_test.py`（純 Python。
+  # `['true']` / `['false']` / `sleep` を起こすだけで、go test は回さない）なので、
+  # 768m で足りる。
+  runner-slow:
+    logging: *capped-logging
+    build: .
+    restart: unless-stopped
+    environment:
+      REPO_URL: https://github.com/kizashi-labs/kizashi
+      RUNNER_LABELS: edr-selfhosted-slow
+      RUNNER_NAME: edr-ci-slow
+      RUNNER_TOKEN: ${RUNNER_TOKEN:-}
+    mem_limit: 768m
+    memswap_limit: 768m
+    # ★**1 ではなく 2。** 「中身はほぼ待ち」は誤りだった。promtool の単体試験
+    # （ci.yml「Alert rules fire on the regressions …」）は CPU を使い切る段で、
+    # 1 CPU では Mutation Harness が 15 分 06 秒かかり、その段が時間切れで
+    # main を 2 回赤にした（2026-11-30。`CI_RUNNER_SLOW` は同日取り消し）。
+    # その結果 Mutation Harness は重いランナーに戻り、**重いレーンの 31% を
+    # 占めていた**（2026-12-14〜15 の 23 時間で 385 / 1,237 分。重いレーンの
+    # 稼働率 89%、Targeted checks の待ちは中央値 210 分・最長 615 分）。
+    # 上限の合計は 4 + 2 + 2 = 8 でホストの 8 コアに収まる（cpus は予約では
+    # なく上限なので、空いていれば他は削られない）。メモリは実測 518/768 MiB。
+    cpus: 2
+    pids_limit: 1024
+    volumes:
+      - state-slow:/home/runner/state
+      - work-slow:/home/runner/actions-runner/_work
+    networks: [egress]
+
+  # eBPF のビルド専用（`agent-ebpf.yml`。`vars.CI_RUNNER_EBPF` で向ける）。
+  #
+  # ★**なぜ `runner-slow` に相乗りさせないか。** あちらの 768m は
+  # 「Mutation Harness は純 Python で go test を回さない」という理由で選ばれた
+  # 値（上のコメント）。eBPF のビルドは**性質が逆**で、clang で .bpf.c を 8 本
+  # 建て、`bpftool btf dump` で vmlinux.h を作り、そのうえで agent 本体を
+  # `go build` する。768m / 1 CPU では OOM か、現実的でない時間になる。
+  # しかも `memswap_limit` が同値なのでスワップに逃げられず、**落ち方は
+  # `::error::` ではなく OOM kill** —— ワークフロー側の「道具が無ければ名指しして
+  # 落ちる」仕掛けも効かない。
+  #
+  # ★**なぜ profile で分けるか（常駐させないか）。** ホストは 7.8GB で、常駐の
+  # 合計は既に 5.75GB（README の「メモリの収支」）。2.5g を足すと 8.25GB で
+  # **足りない**。このビルドは `workflow_dispatch` と agent/proto を触る main の
+  # push だけなので、常駐させる必要がない。
+  #
+  #   docker compose -p edr-ci -f deploy/ci-runner/compose.yml \
+  #     --profile ebpf up -d runner-ebpf
+  #
+  # **上げている間は重いランナー（`runner`、3g）を止める。** 5.75 - 3.0 + 2.5 =
+  # 5.25GB で収まる。eBPF のビルドと重いレーンは同時に使えない —— 7.8GB 機では
+  # そこが上限で、profile はその事実を運用の手順に落としたもの。手順は
+  # README の「eBPF のビルドを退避させる」。
+  #
+  # 上限は環境変数で上げられる（実測で足りなければ `EBPF_RUNNER_MEM=3g`）。
+  # **まだ実測していない** —— 2.5g は重いランナーの 3g（`go build ./...` が
+  # 7.8GB 機を落とした前例から決めた値）より下、`runner-slow` の 768m より上に
+  # 置いた見積もりで、最初の実走が最初の実測になる。
+  runner-ebpf:
+    logging: *capped-logging
+    build: .
+    # 既定の `up -d` では起動しない。--profile ebpf を付けたときだけ。
+    profiles: ["ebpf"]
+    restart: unless-stopped
+    environment:
+      REPO_URL: https://github.com/kizashi-labs/kizashi
+      RUNNER_LABELS: edr-selfhosted-ebpf
+      RUNNER_NAME: edr-ci-ebpf
+      RUNNER_TOKEN: ${RUNNER_TOKEN:-}
+      RUNNER_TOOL_CACHE: /home/runner/toolcache
+    mem_limit: ${EBPF_RUNNER_MEM:-2560m}
+    memswap_limit: ${EBPF_RUNNER_MEM:-2560m}
+    cpus: ${EBPF_RUNNER_CPUS:-2}
+    pids_limit: 4096
+    volumes:
+      - state-ebpf:/home/runner/state
+      - work-ebpf:/home/runner/actions-runner/_work
+      # setup-go の取得は初回 8 分。重いランナーと共有しない（同時に上げない
+      # 前提でも、ボリュームを跨ぐと片方の消し込みがもう片方に効く）。
+      - toolcache-ebpf:/home/runner/toolcache
+      - gocache-ebpf:/home/runner/.cache
+      - gopath-ebpf:/home/runner/go
+    networks: [egress]
+
+  postgres:
+    logging: *capped-logging
+    image: timescale/timescaledb:latest-pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: edr
+      POSTGRES_PASSWORD: testpassword
+      POSTGRES_DB: postgres
+    mem_limit: 1g
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [ci]
+
+  nats:
+    logging: *capped-logging
+    image: nats:2.10-alpine
+    restart: unless-stopped
+    # ci.yml の services と同じく JetStream 無しで起動する（条件を揃える）
+    mem_limit: 256m
+    networks: [ci]
+
+networks:
+  egress: {}
+  ci:
+    internal: true
+
+volumes:
+  state: {}
+  work: {}
+  toolcache: {}
+  gocache: {}
+  gopath: {}
+  pgdata: {}
+  state-light: {}
+  work-light: {}
+  state-slow: {}
+  work-slow: {}
+  state-ebpf: {}
+  work-ebpf: {}
+  toolcache-ebpf: {}
+  gocache-ebpf: {}
+  gopath-ebpf: {}

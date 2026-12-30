@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	tenantcrypto "github.com/edr-platform/server/internal/crypto"
@@ -275,4 +276,40 @@ func TestAnotherTenantsKeyCannotDecrypt(t *testing.T) {
 	if _, err := DecodeRawEvent(context.Background(), enc, tenantB, &stored); err == nil {
 		t.Error("別のテナントの鍵で復号できてしまいました")
 	}
+}
+
+// appRolePool は本番の実行時ロール（migration 325 の `edr_app`）で繋ぐプール。
+//
+// **RLS を測る検査は、RLS が効くロールで繋がないと何も測れません。**
+// `TEST_DATABASE_URL` が指すのは所有者ロール（スーパーユーザ）で、方針が
+// 正しくても無条件で素通りします。素通りしたまま「テナントで絞れている」
+// つもりの検査は、**他パッケージの走行が混ざった分だけ数字がずれ、
+// 対象と無関係な理由で赤くなります**。
+//
+// `PrepareConn` は roundtripDB と同じものを使うので、ctx に載せたテナントは
+// これまで通り `app.tenant_id` に届きます。
+func appRolePool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set - skipping DB integration tests")
+	}
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatalf("DSN を解釈できません: %v", err)
+	}
+	cfg.PrepareConn = prepareConnForTenant
+	cfg.AfterConnect = func(ctx context.Context, c *pgx.Conn) error {
+		_, err := c.Exec(ctx, "SET ROLE edr_app")
+		return err
+	}
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("接続できません: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	if err := pool.Ping(context.Background()); err != nil {
+		t.Skipf("edr_app で繋げません（migration 325 未適用かもしれません）: %v", err)
+	}
+	return pool
 }

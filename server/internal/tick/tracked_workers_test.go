@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"github.com/edr-platform/server/internal/tick"
+
+	"github.com/edr-platform/server/internal/srcscan"
 )
 
 // **周期的に回る仕事が、回ったことを残すこと。**
@@ -42,12 +44,23 @@ import (
 // 止まればその場で分かる）と、**メモリの掃除**（DB を触らず、
 // 止まっても静かに壊れることがない）です。
 var untrackedTickerReasons = map[string]string{
+	// ingestion / detection の起動時に 1 回だけ、api が DB パスワードを置くのを
+	// 待つ有界ポーリング（上限は呼び出し元が渡す。既定 2 分）。待ちきれなければ
+	// error を返し、呼び出し元が起動を止める（compose が再起動する）。
+	"store/ingest_role.go:RoleDSN": "起動時の 1 回きりの有界待ち。周期の仕事ではなく、" +
+		"失敗はプロセスの起動失敗として出る。",
+	// ingestion / detection の起動時に 1 回だけ、api が NATS のストリームを作るのを
+	// 待つ有界ポーリング（上限は呼び出し元の ctx。ingestion 5 分・detection 10 分）。
+	// 待ちきれなければ、まだ無いストリームの名前を並べた error を返す。detection は
+	// 起動を止め、ingestion は警告を出して素の NATS で続ける。
+	"natsstream/await.go:awaitStreams": "起動時の 1 回きりの有界待ち。周期の仕事ではなく、" +
+		"待ちきれなければ error が呼び出し元（起動処理）に返る。",
 	// ── 接続ごと・要求ごと ──────────────────────────────────────────
-	"notification/websocket.go:HandleCloudEvents":   "接続ごとの keepalive。切れれば利用者の画面に出ます。",
-	"notification/websocket.go:handleSSE":           "同上。",
-	"notification/websocket.go:HandleBillingEvents": "同上。",
-	"api/handlers/websocket_handler.go:Handle":      "同上。",
-	"ingestion/handler.go:EventStream":              "エージェントとの1本のストリームごと。",
+	// 4 本の SSE は serveSSE 1 つにまとめた（以前は handleSSE・HandleCloudEvents・
+	// HandleBillingEvents の 3 つの写し。技術見直し B9 でテナントの絞りを足すときに）。
+	"notification/websocket.go:serveSSE":       "接続ごとの keepalive。切れれば利用者の画面に出ます。",
+	"api/handlers/websocket_handler.go:Handle": "同上。",
+	"ingestion/handler.go:EventStream":         "エージェントとの1本のストリームごと。",
 
 	// ── メモリの掃除（DB を触りません） ─────────────────────────────
 	"auth/ratelimit.go:cleanupLoop":        "メモリ上のカウンタの掃除。DB を触りません。",
@@ -116,7 +129,7 @@ func TestEveryPeriodicWorkerRecordsThatItRan(t *testing.T) {
 		if d.IsDir() {
 			return nil
 		}
-		rel := filepath.ToSlash(strings.TrimPrefix(path, workerRoot+string(filepath.Separator)))
+		rel := strings.TrimPrefix(filepath.ToSlash(path), filepath.ToSlash(workerRoot)+"/")
 		if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
 			return nil
 		}
@@ -284,7 +297,7 @@ func tracked(body *ast.BlockStmt) bool {
 			//
 			// **`for` の中とは限りません。** `c.Stream(func(w io.Writer) bool {
 			// select { … } })` のように、繰り返すのが呼び出し先という形が
-			// あります（`api/handlers/event_stream_handler.go`）。`for` から
+			// あります（2026-11-25 に消した `api/handlers/event_stream_handler.go` がそうでした）。`for` から
 			// 辿る形にしたときに、この1つが走査から外れました。
 			if v.Comm == nil || !receivesFromTicker(v.Comm) {
 				return true
@@ -429,11 +442,22 @@ func branchDoesWork(body []ast.Stmt) bool {
 
 // callsTickRun — その枝が回を記録しているか。
 //
-// **綴りは2つあります。** `tick.Run(...)` と、`internal/scheduler` の中の
-// `trackRun(...)`（`tick.Run` への1行の委譲）。後者を知らないと、
-// **あちらの 39 の枝が全部「包んでいない」に数えられます。**
-// 委譲がほどけていないことは `TestTheOnlyTrackRunIsTheSchedulerDelegation`
-// が見ています。
+// **綴りは3つあります。** `tick.Run(...)`、`tick.Exclusive(...)`、そして
+// `internal/scheduler` の中の `trackRun(...)`（`tick.Run` への1行の委譲）。
+// どれかを知らないと、**その綴りを使った枝が全部「包んでいない」に
+// 数えられます。**
+//
+// ★**`tick.Exclusive` は語彙を緩めるために足したのではない。**
+// あれは「クラスタ全体で、1つの窓につき1回だけ走らせる」包み手で、
+// **窓を取れた回は `Run` に渡し、譲った回は何も記録しない**。譲った回まで
+// 「実行した」と数えると、走っていないのに健全に見える —— この検査が
+// 防ごうとしている状態そのものになる。だから「記録しない経路がある」
+// ことは正しい。
+//
+// 偽装できないことは `tick.Run` と同じ理由で守られている: どちらも
+// この package の中の1つの定義で、裸の名前ではないので、他所で同名の
+// 空実装を作って通すことができない。**裸の名前は `trackRun` だけ**で、
+// そちらは `TestTheOnlyTrackRunIsTheSchedulerDelegation` が見ている。
 func callsTickRun(n ast.Node) bool {
 	found := false
 	ast.Inspect(n, func(m ast.Node) bool {
@@ -449,7 +473,8 @@ func callsTickRun(n ast.Node) bool {
 		if !ok {
 			return true
 		}
-		if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "tick" && sel.Sel.Name == "Run" {
+		if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "tick" &&
+			(sel.Sel.Name == "Run" || sel.Sel.Name == exclusiveName) {
 			found = true
 		}
 		return true
@@ -459,6 +484,9 @@ func callsTickRun(n ast.Node) bool {
 
 // `internal/scheduler` の中の呼び名。
 const trackRunName = "trackRun"
+
+// クラスタ全体で、1つの窓につき1回だけ走らせる包み手（この package の中）。
+const exclusiveName = "Exclusive"
 
 // **`trackRun` が1つだけで、それが `tick.Run` への委譲であること。**
 //
@@ -490,7 +518,7 @@ func TestTheOnlyTrackRunIsTheSchedulerDelegation(t *testing.T) {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		rel := filepath.ToSlash(strings.TrimPrefix(path, workerRoot+string(filepath.Separator)))
+		rel := strings.TrimPrefix(filepath.ToSlash(path), filepath.ToSlash(workerRoot)+"/")
 		if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
 			return nil
 		}
@@ -1140,7 +1168,7 @@ func TestTrackedWorkersDoNotReportPastTheRun(t *testing.T) {
 		if d.IsDir() {
 			return nil
 		}
-		rel := filepath.ToSlash(strings.TrimPrefix(path, workerRoot+string(filepath.Separator)))
+		rel := strings.TrimPrefix(filepath.ToSlash(path), filepath.ToSlash(workerRoot)+"/")
 		if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
 			return nil
 		}
@@ -1245,7 +1273,7 @@ func trackedWorkerNames(t *testing.T, fset *token.FileSet) map[string]bool {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		rel := filepath.ToSlash(strings.TrimPrefix(path, workerRoot+string(filepath.Separator)))
+		rel := strings.TrimPrefix(filepath.ToSlash(path), filepath.ToSlash(workerRoot)+"/")
 		if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
 			return nil
 		}
@@ -1265,10 +1293,26 @@ func trackedWorkerNames(t *testing.T, fset *token.FileSet) map[string]bool {
 		}
 		ast.Inspect(f, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
-			if !ok || len(call.Args) != 3 || !isRunCall(call.Fun) {
+			if !ok || !isRunCall(call.Fun) {
 				return true
 			}
-			switch a := call.Args[2].(type) {
+			// **仕事の関数の位置は包み手ごとに違う。**
+			//
+			//	tick.Run(ctx, "名前", 仕事)                    → 3 引数
+			//	trackRun(ctx, "名前", 仕事)                    → 同上
+			//	tick.Exclusive(ctx, pool, "名前", 窓, 仕事)    → 5 引数
+			//
+			// ★ここは 3 引数だけを見ていたので、包み手を替えた検知の
+			// **仕事の関数が種に入らず、その先の枝が丸ごと走査から消えた**。
+			// 結果「理由は残っているのに箇所が無い」と出る（実際にそうなった）。
+			// **引数の数で分岐し直さない。** 包み手が増えるたびにここを直す
+			// ことになり、直し忘れが同じ形で再発する。どの綴りでも
+			// **仕事は最後の引数**なので、そう読む。
+			if len(call.Args) < 3 {
+				return true
+			}
+			workIdx := len(call.Args) - 1
+			switch a := call.Args[workIdx].(type) {
 			case *ast.SelectorExpr:
 				seeds[pkg+"|"+a.Sel.Name] = true
 			case *ast.FuncLit:
@@ -1341,12 +1385,20 @@ func calledNames(n ast.Node) []string {
 // に数えられていませんでした** —— そこに `metrics.BackgroundFailed` を
 // 書いても、この検査は何も言いません（いまは 0 件ですが、それは
 // 「見ていないから 0」でした）。
+// ★**包み手の綴りは、この1か所では済まない。** 同じ語彙を `callsTickRun` と
+// `heartbeat_coverage_test.go` の正規表現にも足してある。1 つ忘れると、そこだけ
+// 静かに「包んでいない」に数えられる（包み手を入れ替えたとき実際に 3 か所で
+// 起きた）。
+//
+// **下の if ブロックは変異仕様の錨でもある**（tracked_workers.py /
+// failure_spelling.py）。ブロックごと消せる形＝消してもコンパイルが通る形を
+// 保つこと。中にコメントを入れると錨が当たらなくなる。
 func isRunCall(fun ast.Expr) bool {
 	if id, ok := fun.(*ast.Ident); ok {
 		return id.Name == trackRunName
 	}
 	sel, ok := fun.(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != "Run" {
+	if !ok || (sel.Sel.Name != "Run" && sel.Sel.Name != exclusiveName) {
 		return false
 	}
 	pkg, ok := sel.X.(*ast.Ident)
@@ -1440,7 +1492,7 @@ func TestFailComponentMarksTheRunAsWellAsTheComponent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tick.go を読めません: %v", err)
 	}
-	body := funcSource(string(src), "FailComponent")
+	body := funcSource(srcscan.Code(src), "FailComponent")
 	if body == "" {
 		t.Fatal("FailComponent の定義が見つかりません")
 	}
@@ -1593,7 +1645,7 @@ func reachableLogSites(t *testing.T, level string, skip []string) []logSite {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		rel := filepath.ToSlash(strings.TrimPrefix(path, workerRoot+string(filepath.Separator)))
+		rel := strings.TrimPrefix(filepath.ToSlash(path), filepath.ToSlash(workerRoot)+"/")
 		if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
 			return nil
 		}
@@ -1746,30 +1798,76 @@ func TestTheSlogErrorDetectorRecognisesTheRealThing(t *testing.T) {
 //	threatintel        IOC の保存
 //	alert_enrichment   クエリ失敗 ×2
 var reachableSlogWarnReasons = map[string]string{
+	// Ubuntu Security が一時的に絞った（5xx・429・時間切れ）CVE を、取り直してもなお
+	// 引けなかったときの報告。**その回の仕事は続いている** —— 他の CVE は引いて
+	// 記録しており、引けなかった CVE は「まだ照会していない」扱いのまま残るので
+	// 次の回の pendingCVEs が拾い直す（持ち越し）。1 件でも落ちると tick.Fail にして
+	// いた間は、半分取れた回も「一度も成功していない」に見え、
+	// EDRSchedulerNeverSucceeded が鳴り続けた（2026-11-07〜）。**1 件も取れなかった
+	// 回は別に tick.Fail する。** 一時的でない失敗（400・DB に書けない等）も fail のまま。
+	"scheduler/distro_fix_sync.go:syncFeed": "Ubuntu Security・Red Hat の一時的な絞りで引けなかった CVE の持ち越し。" +
+		"他は引けており次の回に拾い直す。1 件も引けなかった回と一時的でない失敗は tick.Fail。",
+	// 上限を超えてオンライン端末が居たことの報告。**その回の仕事は
+	// 終わっています** —— 上限までは押し切れた。超えた分は
+	// ハートビート（30 秒）が拾うので、届かなくなるのではなく
+	// 遅れるだけです。tick.Fail にすると「ファンアウトが落ちている」と
+	// 読まれます。押せなかった端末がある場合は別に tick.Fail します。
+	"rulefanout/watcher.go:Tick": "上限を超えた端末が居たことの報告。" +
+		"押し切れた分は押しており、超えた分はハートビートが拾う。",
+	// 配布ディレクトリの中身が入れ替わったことの報告。**その回の仕事は
+	// 終わっています** —— 観測して記録もできた。tick.Fail にすると
+	// 「配布物の監視が落ちている」と読まれ、正規の差し替え（版据え置きの
+	// 配信は正規の操作）でも周期ワーカーが失敗扱いになります。
+	// 記録できなかったときだけ tick.Fail にしてあります。
+	"agentdist/content_log.go:Apply": "配布物の入れ替わり・消失・初回観測の報告。" +
+		"回の失敗ではなく、観測できた事実のほう。",
 	// #764: 絞り込みの弱い抑制ルールの注意喚起。適用はしている。
 	"detection/suppression_matcher.go:load": "絞り込みの弱い抑制ルールの注意喚起。" +
 		"適用はしており、回は完了している。",
+	// NVD のレート制限で 1 件を次の周回に回した、という throttling の通知。
+	// **絞られたことは失敗ではありません。** `cpe_sync` と `cve_catalog_sync`
+	// は NVD のレート枠を共有していて、API キーが無い構成では毎周回 429 が
+	// 返ることが設計どおりで、引けなかったぶんは次の周回に持ち越されます。
+	// ここを `tick.Fail` にすると、1 件でも絞られた回が成功として刻まれない
+	// ため **`last_success` が原理的に二度と進みません**（実測 2026-09-11
+	// 検証EC2: 12 件中 3 件を実際に取り込んだ回でも last_success は api
+	// 起動時のまま 8 時間止まり、`EDRSchedulerRunningWithoutSucceeding` が
+	// 両ワーカーで鳴り続けていた）。**ワーカーは仕事をしていて、指標の側が
+	// 間違っていました。** 1 件も通らなかった回は呼び出し側が `fail` に
+	// 落とすので、NVD が完全に落ちている状態は今まで通り赤になります。
+	// 件数は edr_scheduler_deferred_total に残るので、Warn を切っても消えません。
+	"scheduler/nvd_ratelimit.go:reportNVDItemFailure": "NVD のレート制限による" +
+		"次周回への持ち越し。回は完了しており、件数は " +
+		"edr_scheduler_deferred_total に残る。全滅した回は呼び出し側が fail に落とす。",
 	// 期限切れにした件数の通知。失敗ではなく、配送経路の健全性を示す指標
 	// そのもの（0 件なら何も出ない）。
 	"scheduler/response_action_timeout.go:sweep": "期限切れ件数の通知。" +
 		"回の失敗ではなく、継続的に鳴ること自体が配送経路の指標。",
+	// 同じ見回りで、結果の返らないフォレンジックのジョブを畳んだ件数。失敗は
+	// 上の case で fail に出している。
+	"scheduler/response_action_timeout.go:sweepForensics": "期限切れ件数の通知（sweep と同じ）。" +
+		"回の失敗は fail に出している。",
 	// ── すでに回に届いています（error を返す／直後に報告） ───────────
 
 	// ── 回の話ではないもの ───────────────────────────────────────────
 
 	// ── `internal/scheduler`（2026-08-12 に走査へ入れました） ────────
+	"scheduler/rules_input_observer.go:observe": "入力のイベント種別が届いていない" +
+		"有効ルールの**検出結果**。測定が失敗したときは `fail` に出し、系列も消す" +
+		"（P1-22）。見つけた本数はメトリクスと EDRGraveRulesWithoutInput が運ぶ。",
 	"scheduler/retro_ioc_hunter.go:hunt": "過去のイベントに IOC 一致を" +
 		"**検出**／読み切れなかったので watermark を進めない、という判断の" +
 		"記録（読めなかったこと自体は読み出し側が `fail` に出します）。",
 	"scheduler/retro_rule_hunter.go:hunt": "同上（ルール一致の検出）。",
 	"scheduler/darkweb_scheduler.go:syncRansomwareLive": "監視キーワードの" +
 		"**検出**。",
-	"scheduler/hunt_scheduler.go:runScheduledHunts": "`scheduled` 列が無い" +
-		"配置での案内。**この検査の元になった欠陥そのもの**で、" +
-		"「動いているが0件」を見えるようにするための行です。",
-	"scheduler/hunt_scheduler.go:executeHunt": "ハント結果0件の記録。",
 	"scheduler/report_scheduler.go:deliver": "SMTP 未設定のためメールを" +
 		"送らない、という設定の話。",
+	"ingestion/command_queue.go:Prune": "期限までに端末へ送れなかったコマンドを" +
+		"捨てた、という**結果**の名指し（黙って消さない）。端末が繋がらなかった" +
+		"だけで、掃除は終えている。件数は edr_ingestion_command_queue_total の " +
+		"expired_unsent が運ぶ。掃除そのものの失敗は error で返り、RunPrune が " +
+		"`tick.FailComponent` に出す。",
 
 	// `cert_expiry_checker.go:checkDomainCert` はここにありました。
 	// **error 値を持たない失敗が2つ**（TLS の型アサーション失敗と
@@ -1784,7 +1882,139 @@ var reachableSlogWarnReasons = map[string]string{
 // 24 → 25 (#764)。同上。
 // 25 → 26。updater の古いダンプ掃除の失敗。回は完了しているので `tick.Fail`
 // ではない（理由は上のマップに書いた）。
-const reachableSlogWarnSites = 10
+// 26 → 27。バックアップの見込み量を出すときの縮退の告知。
+//
+// **ここは最初 `return backup.MinDumpBytes`（512）で締めていて、この検査に
+// 引っかかりました。** 引っかかったのは Warn の数ですが、実際の欠陥は
+// その先にありました —— 見込みが 512 バイトになると空き容量検査は 666
+// バイトで通り、**どれだけディスクが埋まっていても通ります**。
+// 続けられなくなる側は error で返すよう直したので、残った Warn は
+// 「DB のサイズに落として続ける」という縮退の告知だけです。
+// ★★ **移設すると、この検査の視界から外れます（2026-09-08 実測）。**
+//
+// バックアップの周期を `internal/scheduler` から `internal/backup.Runner` へ
+// 移したところ、Warn の到達数が 27 → 25 に落ちました。**コードは消えて
+// いません** —— `estimateDumpBytes` の `slog.Warn` は `internal/backup/runner.go`
+// にそのままあります。
+//
+// 原因は `trackedWorkerNames` の展開が **同じパッケージの中しか辿らない**
+// ことです（`k := pkg + "|" + name`）。`scheduler` から
+// `backup.Runner.RunOnce` を呼ぶと、鍵が `scheduler|RunOnce` になって
+// `backup|RunOnce` に届きません。
+//
+// 巻き添えで `scheduler/baseline_rebuilder.go:Run` も外れました。`bodies` の
+// 鍵が `パッケージ|関数名` なので、`scheduler` の複数の `Run` が同じ鍵に
+// 潰れており、到達の可否が道連れになります。**こちらの Warn も消えて
+// いません。**
+//
+// **つまりこの数字は「Warn の総数」ではなく「この走査が届く範囲の Warn の数」
+// です。** パッケージを跨ぐ移設をすると、実装を直さなくても下がります。
+// 展開を「同じパッケージに無ければ他のパッケージの同名関数を見る」形に
+// すれば塞げますが、`Run` / `Close` のような名前で到達集合が大きく広がる
+// ため、**この検査を触る専用の変更として分けるべきです。**
+//
+// 27 → 25。上記の移設による（実装は減っていません）。
+//
+// 26 → 27 (2026-10-08): agent_rollout_promoter.go:considerOne。
+// 自動判定で配信を止めたときの 1 行（理由は DB・画面・アラートで届く）。
+//
+// 27 → 30: 配布ディレクトリの中身の監視（agentdist/content_log.go:Apply）で 3 件。
+// **観測の報告**なので Warn です（理由は reachableSlogWarnReasons に）。
+// 記録できなかったときだけ tick.Fail に上げてあります。
+//
+// ★**この行は PR ごとに必ず競合します。**（実測 2026-10-12: main が
+// 26 → 27、こちらが 26 → 29。片側を採ると相手の箇所が見張りから
+// 外れます。）**足した数ではなく、検査が数えた実測に合わせること。**
+// 31 → 30 (2026-10-22)。FetchURLhaus を周期の同期から外したため（下の
+// silentErrorBranchSites と同じ理由）。
+// 31 → 30 (2026-11-11)。hunt_scheduler.go:runScheduledHunts の「scheduled 列が
+// 無い」案内が消えた。定期ハントを saved_hunts（migration 550）の列で動かす
+// ようにしたので、確かめる必要が無くなった。
+// 30 → 31 (2026-11-16)。rules_input_observer.go:observe の「入力の来ない
+// ルールがある」は検出結果の報告（理由は上の表）。
+// 31 → 32 (2026-11-23)。response_action_timeout.go:sweepForensics の「結果の
+// 返らないフォレンジックのジョブを畳んだ件数」を足した（sweep と同じ扱い）。
+// 32 → 33 (2026-12-02)。canary_coverage_observer.go:observe の「カナリアが
+// 覆っていない OS 系統」は検出結果（理由は上の表）。
+// 33 → 34 (2026-12-23)。ingestion の command_queue.go:RunPrune を tick.Run で
+// 包んだので、Prune の「送れなかったコマンドを捨てた」が見えるようになった
+// （Warn は前からあった。理由は上の表）。
+// 34 → 33 (2026-12-24): retro_ioc_hunter.go:hunt の「IOC を読み切れない」警告を、
+// 「履歴を読み切れない」警告と 1 つにまとめた（どちらも watermark を進めない）。
+const reachableSlogWarnSites = 16
+
+// ─── 走査の外に出た Warn ────────────────────────────────────────────────
+//
+// `reachableSlogWarnSites` を 27 → 25 に下げた 2 件のうち、いま残っている分です。
+// （`backup/runner.go:estimateDumpBytes` は Warn をやめて error を返す形に
+// したので、この一覧から外しました。**検査がそう言ってくれました。**）**Warn は消えて
+// いません** —— 走査がパッケージを跨げないだけです（上の説明を参照）。
+//
+// **件数から外れると、以後その 2 か所は見張られません。** そこが
+// `tick.Fail` に上げるべき失敗に変わっても、上の検査は黙ったままになります。
+// 件数には入れないまま、**その 2 か所だけを名指しで固定します。**
+//
+// 消えたり形が変わったら落ちます。`tick.Fail` に変えたのなら喜ばしいので、
+// この一覧から外してください。走査の展開を直して視界が戻ったときも同じです
+// —— **そのとき件数が 26 や 27 に戻るのが「増えた」のか「見えるように
+// なった」のかを、この一覧が区別してくれます。**
+var warnSitesOutsideTheScan = map[string]string{
+	"scheduler/baseline_rebuilder.go:Run": "agent_behavioral_baselines が" +
+		"無い配置でスキップする、という設定の話。**この件は移設の巻き添えで" +
+		"視界から外れたもので、私の変更とは無関係の箇所。**",
+}
+
+func TestWarnSitesOutsideTheScanAreStillThere(t *testing.T) {
+	fset := token.NewFileSet()
+	for key, reason := range warnSitesOutsideTheScan {
+		if reason == "" {
+			t.Errorf("%s に理由が書かれていません", key)
+			continue
+		}
+		parts := strings.SplitN(key, ":", 2)
+		if len(parts) != 2 {
+			t.Errorf("%s の形式が違います（file.go:関数名）", key)
+			continue
+		}
+		relPath, fnName := parts[0], parts[1]
+		path := filepath.Join(workerRoot, filepath.FromSlash(relPath))
+		src, err := os.ReadFile(filepath.Clean(path))
+		if err != nil {
+			t.Errorf("%s を読めません: %v。**移設か削除なら、この一覧からも"+
+				"外してください**", relPath, err)
+			continue
+		}
+		f, parseErr := parser.ParseFile(fset, relPath, src, 0)
+		if parseErr != nil {
+			t.Errorf("%s を解析できません: %v", relPath, parseErr)
+			continue
+		}
+		found := false
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil || fn.Name.Name != fnName {
+				continue
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Warn" {
+					if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "slog" {
+						found = true
+					}
+				}
+				return true
+			})
+		}
+		if !found {
+			t.Errorf("%s に `slog.Warn` がありません。**消したか、`tick.Fail` に"+
+				"変えたのなら喜ばしいので、warnSitesOutsideTheScan から外して"+
+				"ください。** 関数ごと移したのなら鍵を新しい場所に直してください", key)
+		}
+	}
+}
 
 func TestTrackedWorkersDoNotDowngradeToWarn(t *testing.T) {
 	found := reachableLogSites(t, "Warn", warnScanSkip)
@@ -1840,6 +2070,12 @@ func TestTrackedWorkersDoNotDowngradeToWarn(t *testing.T) {
 // `FetchURLhaus` だけは形が違い、飛ばした行を `skipped` に数えて、
 // 最後に `tick.FailComponent` で件数ごと報告しています。
 var silentErrorBranchReasons = map[string]string{
+	// 1 台ぶんの publish 失敗。**ここでは報告しないが捨ててもいない** ——
+	// 件数と最後の誤りを集めて、ループの後に tick.Fail で 1 回だけ
+	// 報告します。1 台ごとに出すと、NATS が落ちた瞬間に端末数ぶんの
+	// Error がログを埋めます。
+	"rulefanout/watcher.go:Tick": "1 台ごとの失敗は数えて、ループの後に " +
+		"tick.Fail で件数とともに 1 回報告する。",
 	"scheduler/agent_health_alerter.go:resolveRecoveredSensorAlerts": "`rows.Scan` の" +
 		"失敗。**pgx はそこで結果セットを終えるので**、直後の `rows.Err()` が " +
 		"`fail` に出します。",
@@ -1872,11 +2108,8 @@ var silentErrorBranchReasons = map[string]string{
 	"scheduler/heartbeat_monitor.go:check":               "同上。",
 	"scheduler/mdm_credential_expiry_checker.go:check":   "同上。",
 	"scheduler/report_scheduler.go:generateReport":       "同上（5 か所）。",
-	"scheduler/vulnerability_scanner.go:scan":            "同上。",
 
 	// ── 形が違うもの ─────────────────────────────────────────────────
-	"scheduler/hunt_scheduler.go:executeHunt": "`execErr = err` で受けて" +
-		"います。**捨てていません** —— 呼び出し側がそれを記録します。",
 	"scheduler/darkweb_scheduler.go:syncRansomwareLive": "発見日時の" +
 		"パース失敗を「古いデータ」として飛ばす、という判断（コメントに" +
 		"書いてあります）。",
@@ -1886,7 +2119,18 @@ var silentErrorBranchReasons = map[string]string{
 // すべて理由つきです。
 // 26 → 28 (#543)。増えた 2 件は agent_health_alerter の行走査で、
 // どちらも直後の rows.Err() が fail に出す（理由は上の一覧）。
-const silentErrorBranchSites = 19
+// 28 → 27。バックアップの周期を internal/backup へ移したため。
+// **上の reachableSlogWarnSites と同じ理由**で、実装は減っていません。
+// 28 → 27 (2026-10-22)。FetchURLhaus を周期の同期から外したため（abuse.ch の
+// キー無しの取得口が 410。public_feeds.go の注記）。関数は残っています。
+// 27 → 26 (2026-11-11)。hunt_scheduler.go:executeHunt の execErr の分岐が消えた
+// （保存した SQL 文を流す旧経路ごと）。
+// 26 → 30 (2026-12-08、台帳 P3-7)。network_anomaly_detector.go を消して 2 減り、
+// 同名の `detect` で隠れていた insider_threat_detector の 6 か所が現れて 6 増えた。
+// 増えた 6 つは上の一覧のとおり rows.Err() が fail に出す。
+// 30 → 29 (2026-12-23、台帳 P5-56)。vulnerability_scanner.go:scan が在庫の行の Scan の
+// 失敗を continue で捨てていたのを、loadInventory が err で返す形にしたため。
+const silentErrorBranchSites = 18
 
 func TestTrackedWorkersDoNotSwallowErrorsSilently(t *testing.T) {
 	found := reachableSilentErrorBranches(t)
@@ -1928,7 +2172,7 @@ func reachableSilentErrorBranches(t *testing.T) []logSite {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		rel := filepath.ToSlash(strings.TrimPrefix(path, workerRoot+string(filepath.Separator)))
+		rel := strings.TrimPrefix(filepath.ToSlash(path), filepath.ToSlash(workerRoot)+"/")
 		if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
 			return nil
 		}
@@ -2131,7 +2375,7 @@ func discardedWritesUnder(root string, fset *token.FileSet, names map[string]boo
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		rel := filepath.ToSlash(strings.TrimPrefix(path, root+string(filepath.Separator)))
+		rel := strings.TrimPrefix(filepath.ToSlash(path), filepath.ToSlash(root)+"/")
 		if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
 			return nil
 		}

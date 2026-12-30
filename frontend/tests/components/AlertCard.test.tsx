@@ -116,6 +116,23 @@ describe('AlertCard (フルサイズ)', () => {
     expect(screen.queryByTestId('icon-message')).toBeNull()
   })
 
+  // 重複排除で畳まれた回数 (#1256)。畳まれた行は resolved になり一覧から
+  // 消えるので、これが無いと「1 回」と「12 秒に 3 回」が同じカードに見える。
+  it('occurrences > 1 で ×N が表示されること', () => {
+    render(<AlertCard alert={makeAlert({ occurrences: 3 })} />)
+    expect(screen.getByTestId('occurrence-badge')).toHaveTextContent('×3')
+  })
+
+  it('compact 表示でも ×N が表示されること', () => {
+    render(<AlertCard compact alert={makeAlert({ occurrences: 3 })} />)
+    expect(screen.getByTestId('occurrence-badge')).toHaveTextContent('×3')
+  })
+
+  it.each([1, 0, undefined])('occurrences = %s では ×N を出さないこと', (n) => {
+    render(<AlertCard alert={makeAlert({ occurrences: n })} />)
+    expect(screen.queryByTestId('occurrence-badge')).toBeNull()
+  })
+
   it('resolved ステータスで AlertAge が表示されないこと', () => {
     render(<AlertCard alert={makeAlert({ status: 'resolved' })} />)
     // AlertAge は resolved のとき null を返す → Clock アイコンなし

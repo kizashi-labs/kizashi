@@ -492,3 +492,53 @@ func TestShortRef_MultibyteTruncation(t *testing.T) {
 		})
 	}
 }
+
+// 同じランクで一致したアラートが複数あるとき、matched_by は入力の順番に依らず
+// 「実行開始の後で最も早く出たもの」を代表にする(2026-11-03 ENDPOINT-02 の T1059.001 で、
+// 3 秒遅れて出た汎用ルールが代表になっていた)。
+func TestScore_MatchedByPicksEarliestSameRank(t *testing.T) {
+	c := &client{offline: true}
+	run := runEntry{Technique: "T1059.001", Start: baseT, End: baseT.Add(time.Second)}
+	generic := mkAlert("generic", "T1059.001", 4, "")
+	generic.Title = "Suspicious WSMAN Provider Image Loads"
+	specific := mkAlert("specific", "T1059.001", 1, "")
+	specific.Title = "Encoded PowerShell Command Execution"
+	early := mkAlert("before-start", "T1059", -2, "") // 単一技なので窓外。代表にならない
+	for _, order := range [][]Alert{{generic, specific, early}, {early, specific, generic}} {
+		res := c.attribute([]runEntry{run}, order, 60*time.Second, "")
+		if res[0].rank != rankTechnique {
+			t.Fatalf("rank = %d", res[0].rank)
+		}
+		if !strings.Contains(res[0].matchedBy, "Encoded PowerShell") {
+			t.Errorf("order %s: matchedBy = %q, want the earliest specific alert", order[0].ID, res[0].matchedBy)
+		}
+		if got := res[0].latency.Seconds(); got != 1 {
+			t.Errorf("latency = %v, want 1", got)
+		}
+	}
+}
+
+func TestBetterRepresentative(t *testing.T) {
+	at := func(id string, sec, sev int) Alert {
+		a := mkAlert(id, "T1003", sec, "")
+		a.Severity = sev
+		return a
+	}
+	tests := []struct {
+		name string
+		a, c Alert
+		want bool
+	}{
+		{"開始後は開始前より良い", at("a", 5, 1), at("c", -1, 9), true},
+		{"開始後同士は早い方", at("a", 2, 1), at("c", 3, 9), true},
+		{"開始前同士は開始に近い方", at("a", -1, 1), at("c", -5, 9), true},
+		{"同時刻は重大度", at("a", 2, 9), at("c", 2, 5), true},
+		{"同時刻同重大度は ID", at("b", 2, 5), at("a", 2, 5), false},
+	}
+	for _, tt := range tests {
+		c := tt.c
+		if got := betterRepresentative(tt.a, &c, baseT); got != tt.want {
+			t.Errorf("%s: got %v", tt.name, got)
+		}
+	}
+}

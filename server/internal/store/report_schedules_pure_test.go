@@ -279,3 +279,14 @@ func TestComputeNextRun_AlwaysAfterInput(t *testing.T) {
 		}
 	}
 }
+
+// 曜日が範囲外でも次回の計算が戻ること（以前は一致する曜日を探して止まらなかった）。
+func TestComputeNextRun_WeeklyOutOfRangeDayTerminates(t *testing.T) {
+	bad := 9
+	sc := &ReportSchedule{Frequency: "weekly", DayOfWeek: &bad, Hour: 0}
+	after := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	got := ComputeNextRun(sc, after)
+	if got.Weekday() != time.Sunday || !got.After(after) {
+		t.Fatalf("got %v, want the next Sunday", got)
+	}
+}

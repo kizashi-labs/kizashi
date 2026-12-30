@@ -38,6 +38,21 @@ export function regexCanStartHere(before: string): boolean {
 
 export function blankNoise(src: string): string {
   const out: string[] = []
+  // 正規表現の判定（regexCanStartHere）に渡す「ここまでの出力」の末尾だけを持つ。
+  //
+  // **以前は `/` が来るたびに out.join('') で先頭からつなぎ直していた。** TSX は
+  // `</div>` の `/` だらけなので、1 ファイルの処理がファイル長の 2 乗に比例し、
+  // tests/lib の走査系 10 本で CI の 800 秒を使っていた（2026-10-13 実測）。
+  // 判定が見るのは「末尾の空白を除いた最後の文字」と「最後の単語」だけなので、
+  // 末尾の空白を 1 文字に畳んで後ろ 1024 文字を残せば、結果は変わらない。
+  let tail = ''
+  const emit = (...parts: string[]) => {
+    for (const part of parts) {
+      out.push(part)
+      tail += part
+    }
+    if (tail.length > 2048) tail = tail.replace(/\s+$/, ' ').slice(-1024)
+  }
   // Replace per UTF-16 code unit, not per code point. `[...s]` iterates code
   // points, so '🇨🇳' (four units, two code points) came back as two spaces and
   // every offset after it shifted — silently, because the scan still ran and
@@ -50,14 +65,14 @@ export function blankNoise(src: string): string {
     if (c === '/' && src[i + 1] === '/') {
       let j = src.indexOf('\n', i)
       if (j < 0) j = src.length
-      out.push(keepNewlines(src.slice(i, j)))
+      emit(keepNewlines(src.slice(i, j)))
       i = j
       continue
     }
     if (c === '/' && src[i + 1] === '*') {
       let j = src.indexOf('*/', i + 2)
       j = j < 0 ? src.length : j + 2
-      out.push(keepNewlines(src.slice(i, j)))
+      emit(keepNewlines(src.slice(i, j)))
       i = j
       continue
     }
@@ -72,7 +87,27 @@ export function blankNoise(src: string): string {
     // どの判定も違反0件として通ります。
     //
     // `/` が除算か正規表現かは、直前の意味のあるトークンで決まります。
-    if (c === '/' && regexCanStartHere(out.join(''))) {
+    //
+    // **ただし JSX の自己閉じタグは、直前だけでは見分けられません。**
+    //
+    //   { icon: <Globe size={10} />, color: 'bg-blue-500/20 …' }
+    //
+    // `/>` の直前は `}` で、`}` は正規表現が始まってよい位置です
+    // （`{a:1}` の後に `/` が来ることは無いので、そう置いてありました）。
+    // それでここが正規表現の開始と読まれ、`'bg-blue-500/` の `/` まで、
+    // つまり引用符をまたいで飲み込みます。**開いた引用符の対応がそこで
+    // 反転し、以降のファイル全体が空白になります。**
+    //
+    // 実測 **466 file 中 433 file** が壊れていました。多くは数十文字ですが、
+    // 上位は丸ごとです —— app/threat-intel/page.tsx は 13,689 文字、
+    // つまり**そのページはどのゲートからも見えていませんでした**。
+    // 認証ヘッダを付けずに API を叩いて必ず 401 になる箇所が6つあり、
+    // 素の fetch を数える判定がすぐ隣にあったのに、1件も出ていません。
+    //
+    // `/>` で始まる正規表現（`/>/` = 「>」に一致）は書けますが、JSX の
+    // 木でその綴りが出てくることはありません。取り違えたときの被害が
+    // 桁違いに非対称なので、`/>` は正規表現の開始として読みません。
+    if (c === '/' && src[i + 1] !== '>' && regexCanStartHere(tail)) {
       let j = i + 1
       let inClass = false
       while (j < src.length) {
@@ -85,7 +120,7 @@ export function blankNoise(src: string): string {
       }
       // フラグ
       while (j < src.length && /[gimsuyvd]/.test(src[j])) j += 1
-      out.push(keepNewlines(src.slice(i, j)))
+      emit(keepNewlines(src.slice(i, j)))
       i = j
       continue
     }
@@ -96,7 +131,7 @@ export function blankNoise(src: string): string {
         if (src[j] === c) { j += 1; break }
         j += 1
       }
-      out.push(keepNewlines(src.slice(i, j)))
+      emit(keepNewlines(src.slice(i, j)))
       i = j
       continue
     }
@@ -108,11 +143,11 @@ export function blankNoise(src: string): string {
     // and a scanner that blanks the whole template cannot see that at all —
     // the fabrication is in the interpolation, which is code.
     if (c === '`') {
-      out.push(' ')
+      emit(' ')
       let j = i + 1
       while (j < src.length) {
-        if (src[j] === '\\') { out.push('  '); j += 2; continue }
-        if (src[j] === '`') { out.push(' '); j += 1; break }
+        if (src[j] === '\\') { emit('  '); j += 2; continue }
+        if (src[j] === '`') { emit(' '); j += 1; break }
         if (src[j] === '$' && src[j + 1] === '{') {
           let depth = 0
           let k = j + 1
@@ -121,17 +156,17 @@ export function blankNoise(src: string): string {
             else if (src[k] === '}' && --depth === 0) break
           }
           // `${` and `}` blanked, the expression between them recursed into.
-          out.push('  ', blankNoise(src.slice(j + 2, k)), ' ')
+          emit('  ', blankNoise(src.slice(j + 2, k)), ' ')
           j = k + 1
           continue
         }
-        out.push(src[j] === '\n' ? '\n' : ' ')
+        emit(src[j] === '\n' ? '\n' : ' ')
         j += 1
       }
       i = j
       continue
     }
-    out.push(c)
+    emit(c)
     i += 1
   }
   return out.join('')

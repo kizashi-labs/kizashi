@@ -26,7 +26,7 @@ func TestCooldownKey_DistinctPerAgent(t *testing.T) {
 // 1台しか対応できないバグになる。
 func TestTriggerOnAlert_CooldownIsPerAgent(t *testing.T) {
 	e := NewEngine(nil, nil) // pool/nats は nil: Actions 空ルールは副作用なく log を返す
-	e.AddRule(&RemediationRule{
+	e.addInMemory(&RemediationRule{
 		ID:       "r-iso",
 		Name:     "Isolate on Critical",
 		Enabled:  true,

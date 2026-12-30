@@ -105,8 +105,9 @@ CASES = [
      '件数を 0 に落とす（**走査が何も見つけなくても緑になります**）'),
 
     # ── Warn の一覧が古くならないこと ────────────────────────────────────
-    (W, 'const reachableSlogWarnSites = 10', 'const reachableSlogWarnSites = 27',
-     '`fail` に移した2つを、まだ Warn だったことにする'),
+    (W, 'const reachableSlogWarnSites = 16', 'const reachableSlogWarnSites = 34',
+     '実測より1つ多く留める（**`fail` に移した箇所を、まだ Warn だったことに'
+     'できます**）'),
 ]
 
 RUN = ('TestGivingUpOnADomainShowsInBothPlaces|TestTheGivingUpRuleActuallyFires|'

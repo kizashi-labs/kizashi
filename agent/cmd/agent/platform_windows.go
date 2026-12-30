@@ -204,6 +204,13 @@ func newPlatformEventLogClearCollector() eventLogClearStarter {
 	return winplatform.NewWindowsEventLogClearCollector()
 }
 
+// disablePlatformFileActor tells the Windows platform that no file collector will
+// consume file-actor lookups (file monitoring is off), so the ETW pipe session
+// stops shelving every file create on the host for nobody.
+func disablePlatformFileActor() {
+	winplatform.DisableFileActorRecording()
+}
+
 // newPlatformServiceInstallCollector returns the service-install collector
 // (System EID 7045 → T1543.003). Always on; polling is read-only over the
 // System log.

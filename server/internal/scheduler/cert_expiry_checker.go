@@ -13,6 +13,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
+
+	"github.com/edr-platform/server/internal/notification"
 )
 
 // The statuses monitored_certificates.status may hold. The column carries a
@@ -46,6 +48,18 @@ var (
 type CertExpiryChecker struct {
 	pool *pgxpool.Pool
 	nc   *nats.Conn
+	// notifier は通知チャンネル（台帳 P4-18）。nil なら通知しない。
+	notifier Notifier
+}
+
+// WithNotifier は作ったアラートの通知先を設定する（台帳 P4-18）。
+//
+// 期限切れ（深刻度 9）は TLS の接続が止まる事象で、画面を開くまで誰も
+// 気づかない形にしておく理由が無い。量は「ドメインごと・同じ深刻度以上は
+// 24 時間に 1 件」（maybeCreateCertAlert の重複確認）なので嵐にはならない。
+func (c *CertExpiryChecker) WithNotifier(n Notifier) *CertExpiryChecker {
+	c.notifier = n
+	return c
 }
 
 // NewCertExpiryChecker creates a new CertExpiryChecker.
@@ -285,14 +299,19 @@ func (c *CertExpiryChecker) maybeCreateCertAlert(
 	daysLeft int,
 ) {
 	var existing int
-	_ = c.pool.QueryRow(ctx,
+	// 読めなかったときに 0 件（重複なし）と読むと、同じ通知をもう一度出す（P4-23）。
+	// 記録して今回は見送る。周期実行なので次の回で確かめ直す。
+	if err := c.pool.QueryRow(ctx,
 		`SELECT COUNT(*) FROM alerts
 		 WHERE source = $1
 		   AND title LIKE $2
 		   AND severity >= $3
 		   AND created_at > NOW() - INTERVAL '24 hours'`,
 		certAlertSource, fmt.Sprintf("%%%s%%", cert.domain), verdict.severity,
-	).Scan(&existing)
+	).Scan(&existing); err != nil {
+		fail(ctx, err, "証明書アラートの重複確認を読めません。今回は出さず、次の周期で確かめ直します", "domain", cert.domain)
+		return
+	}
 
 	if existing > 0 {
 		slog.Debug("証明書アラートは重複のためスキップします", "domain", cert.domain)
@@ -306,8 +325,8 @@ func (c *CertExpiryChecker) maybeCreateCertAlert(
 
 	var alertID string
 	err := c.pool.QueryRow(ctx,
-		`INSERT INTO alerts (title, description, severity, status, source)
-		 VALUES ($1, $2, $3, 'open', $4)
+		`INSERT INTO alerts (rule_key, title, description, severity, status, source)
+		 VALUES ('detector:cert_expiry', $1, $2, $3, 'open', $4)
 		 RETURNING id::text`,
 		verdict.title, description, verdict.severity, certAlertSource,
 	).Scan(&alertID)
@@ -322,6 +341,13 @@ func (c *CertExpiryChecker) maybeCreateCertAlert(
 		"days_left", daysLeft,
 		"severity", verdict.severity,
 	)
+	sendAlertNotification(c.notifier, "CertExpiryChecker", &notification.AlertNotification{
+		AlertID:  alertID,
+		Title:    verdict.title,
+		Severity: verdict.severity,
+		RuleName: "証明書の有効期限",
+		Summary:  description,
+	})
 
 	// Publish NATS notification so consumers can react immediately.
 	if c.nc != nil {

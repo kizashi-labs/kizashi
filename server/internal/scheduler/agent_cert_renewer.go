@@ -74,7 +74,14 @@ func (r *AgentCertRenewer) checkAndRenew(ctx context.Context) {
 }
 
 func (r *AgentCertRenewer) renewAgent(ctx context.Context, agent *store.ExpiringAgentRow) {
-	daysLeft := int(time.Until(agent.CertNotAfter).Hours() / 24)
+	// 期限が記録されていない行は「残り 0 日」ではなく「不明」。-1 と "unknown"
+	// で出す（0 と書くと、切れる寸前の端末と区別が付かない）。
+	daysLeft := -1
+	expires := "unknown"
+	if !agent.ExpiryUnknown() {
+		daysLeft = int(time.Until(agent.CertNotAfter).Hours() / 24)
+		expires = agent.CertNotAfter.Format(time.RFC3339)
+	}
 
 	// Generate a one-time renewal token.
 	token := uuid.New().String()
@@ -102,6 +109,6 @@ func (r *AgentCertRenewer) renewAgent(ctx context.Context, agent *store.Expiring
 		"agent_id", agent.ID,
 		"hostname", agent.Hostname,
 		"days_left", daysLeft,
-		"cert_expires", agent.CertNotAfter.Format(time.RFC3339),
+		"cert_expires", expires,
 	)
 }

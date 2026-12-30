@@ -1,0 +1,23 @@
+# 画面が送る項目を、担当するハンドラのファイルが一度も読まない書き込み。
+# request_shape_gate_test.go が両方向で突き合わせる。**減らすだけ。**
+# 形式: メソッド パス<TAB>ハンドラ<TAB>読まれない項目<TAB>画面のファイル
+#
+# 2026-10-28 に作った時点で 16 件。#1675 で 6 件、#1679 で 2 件、2026-10-29 に 0 件。
+# 2026-11-05、変数を送る書き込み（JSON.stringify(form) など）も、同じファイルの
+# 型注釈か直前の代入から項目を解いて突き合わせるようにした（110 件が解けた。
+# 解けない 101 件は数だけログに出る）。広げた時点で 17 件見つかった。うち 3 件
+# （network-captures・api-keys の期限・SSO の IdP Entity ID）は同じ PR で直し、
+# 1 件（テナントのクォータ）は型を Partial<Tenant> にしていた誤検知で、型を狭めた。
+# 型注釈から解いた項目は「送り得る項目」で、実際に送る項目より広いことがある。
+# 行が型の広さによる誤検知なら、型を送るものだけに狭めて消すこと。
+# 2026-11-05、レポートの定期配信を frequency で送るようにして 12 件。保存されない
+# 項目（グループの色・テナント作成・プレイブック・SSO・フォレンジック・脅威アクター）を
+# 直して 5 件（残りは表示用の項目を一緒に送っているだけ）。
+
+# ── 表示用の項目を一緒に送っているだけ（サーバが持つ値で上書きされる・別名で送っている）
+# subject_user（名前）も一緒に送っており、サーバはそちらを読む。
+POST /api/v1/insider-threat/investigations	InsiderThreatHandler.CreateInvestigation	subject_user_id	frontend/app/insider-threat/page.tsx
+POST /api/v1/knowledge-base	KnowledgeBaseHandler.Create	author,helpful_votes,unhelpful_votes	frontend/app/knowledge-base/page.tsx
+POST /api/v1/patches	PatchHandler.CreateDeployment	progress	frontend/app/admin/patch-management/page.tsx
+POST /api/v1/soc/tickets	SOCTicketHandler.Create	comment_count	frontend/app/soc/tickets/page.tsx
+PUT /api/v1/knowledge-base/:	KnowledgeBaseHandler.Update	author,helpful_votes,unhelpful_votes	frontend/app/knowledge-base/page.tsx

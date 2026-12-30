@@ -1,0 +1,60 @@
+# EDRIngestionPlaintext の単体検査。
+#
+# **鳴る側と鳴らない側の両方**を固定します。片側だけだと、expr を
+# `vector(0)` に潰しても緑のままになります。
+#
+# さらに「系列が無い」場合も見ます。edr_ingestion_mtls_enabled は
+# 起動時に必ず 0 か 1 を入れる約束なので、**系列が無いのは「平文」では
+# なく「まだ起動していない／取れていない」**。ここで鳴らせると、
+# 収集が落ちた瞬間に平文だと誤報します。
+rule_files:
+  - ../rules/edr-infra-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ── mTLS が有効なら鳴らない ───────────────────────────────
+  - interval: 1m
+    name: "mTLS 有効（1）では鳴らない"
+    input_series:
+      - series: 'edr_ingestion_mtls_enabled{job="edr-ingestion",instance="ingestion:8082"}'
+        values: '1+0x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: EDRIngestionPlaintext
+        exp_alerts: []
+
+  # ── 平文なら 15 分後に鳴る ────────────────────────────────
+  - interval: 1m
+    name: "平文（0）が 15 分続くと鳴る"
+    input_series:
+      - series: 'edr_ingestion_mtls_enabled{job="edr-ingestion",instance="ingestion:8082"}'
+        values: '0+0x60'
+    alert_rule_test:
+      # for: 15m の手前では鳴らない
+      - eval_time: 10m
+        alertname: EDRIngestionPlaintext
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EDRIngestionPlaintext
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: "edr-ingestion"
+              instance: "ingestion:8082"
+            exp_annotations:
+              summary: "取り込み口が平文で動いています（誰でもどの端末にもなれます）"
+              description: >-
+                ingestion がクライアント証明書を要求していません。9091 に到達できる者は、
+                x-agent-id を名乗るだけで他の端末のハートビートやイベントを送れます。
+                切り替えには INGESTION_TLS_ENABLED=true と、端末側への CA 証明書の
+                配布が両方必要です（agent は Server.CACert が空なら平文で繋ぎます）。
+
+  # ── 系列が無いときは鳴らない（収集が落ちただけを平文と誤報しない）──
+  - interval: 1m
+    name: "系列が無いときは鳴らない"
+    input_series: []
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: EDRIngestionPlaintext
+        exp_alerts: []

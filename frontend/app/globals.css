@@ -1,46 +1,46 @@
 @import 'tailwindcss';
 
 @theme {
-  --color-falcon-bg: #080c14;
-  --color-falcon-surface: #0d1220;
-  --color-falcon-card: #111827;
-  --color-falcon-raised: #161f33;
-  --color-falcon-border: #1e2d42;
-  --color-falcon-hover: #19253d;
-  --color-falcon-active: #1d2f4a;
-  --color-falcon-red: #e8002d;
-  --color-falcon-red-dark: #a80020;
-  --color-falcon-red-dim: rgba(232, 0, 45, 0.12);
-  --color-falcon-blue: #1a6bff;
-  --color-falcon-blue-dim: rgba(26, 107, 255, 0.12);
-  --color-falcon-cyan: #00b8d4;
-  --color-falcon-green: #00c853;
-  --color-falcon-green-dim: rgba(0, 200, 83, 0.12);
-  --color-falcon-amber: #ff9800;
-  --color-falcon-amber-dim: rgba(255, 152, 0, 0.12);
-  --color-falcon-text: #e2e8f4;
-  --color-falcon-muted: #7d92b0;
-  --color-falcon-subtle: #3d5068;
+  --color-kizashi-bg: #080c14;
+  --color-kizashi-surface: #0d1220;
+  --color-kizashi-card: #111827;
+  --color-kizashi-raised: #161f33;
+  --color-kizashi-border: #1e2d42;
+  --color-kizashi-hover: #19253d;
+  --color-kizashi-active: #1d2f4a;
+  --color-kizashi-red: #e8002d;
+  --color-kizashi-red-dark: #a80020;
+  --color-kizashi-red-dim: rgba(232, 0, 45, 0.12);
+  --color-kizashi-blue: #1a6bff;
+  --color-kizashi-blue-dim: rgba(26, 107, 255, 0.12);
+  --color-kizashi-cyan: #00b8d4;
+  --color-kizashi-green: #00c853;
+  --color-kizashi-green-dim: rgba(0, 200, 83, 0.12);
+  --color-kizashi-amber: #ff9800;
+  --color-kizashi-amber-dim: rgba(255, 152, 0, 0.12);
+  --color-kizashi-text: #e2e8f4;
+  --color-kizashi-muted: #7d92b0;
+  --color-kizashi-subtle: #3d5068;
 
   --font-mono: JetBrains Mono, Fira Code, Consolas, monospace;
 
-  --shadow-falcon-card:
+  --shadow-kizashi-card:
     0 1px 3px rgba(0, 0, 0, 0.4), 0 1px 2px rgba(0, 0, 0, 0.6);
-  --shadow-falcon-modal:
+  --shadow-kizashi-modal:
     0 25px 50px rgba(0, 0, 0, 0.7), 0 10px 20px rgba(0, 0, 0, 0.5);
-  --shadow-falcon-glow-red: 0 0 12px rgba(232, 0, 45, 0.3);
-  --shadow-falcon-glow-blue: 0 0 12px rgba(26, 107, 255, 0.3);
+  --shadow-kizashi-glow-red: 0 0 12px rgba(232, 0, 45, 0.3);
+  --shadow-kizashi-glow-blue: 0 0 12px rgba(26, 107, 255, 0.3);
 
   --animate-pulse-slow: pulse 3s cubic-bezier(0.4, 0, 0.6, 1) infinite;
   --animate-fade-in: fadeIn 0.15s ease-out;
   --animate-slide-in: slideIn 0.2s ease-out;
 
-  --background-image-falcon-gradient: linear-gradient(
+  --background-image-kizashi-gradient: linear-gradient(
     180deg,
     #0d1220 0%,
     #080c14 100%
   );
-  --background-image-falcon-card-gradient: linear-gradient(
+  --background-image-kizashi-card-gradient: linear-gradient(
     145deg,
     #111827 0%,
     #0d1220 100%
@@ -91,11 +91,11 @@
 
 @utility fc-card {
   /* Cards */
-  @apply bg-[#111827] border border-[#1e2d42] rounded-md shadow-falcon-card;
+  @apply bg-[#111827] border border-[#1e2d42] rounded-md shadow-kizashi-card;
 }
 
 @utility fc-card-raised {
-  @apply bg-[#161f33] border border-[#1e2d42] rounded-md shadow-falcon-card;
+  @apply bg-[#161f33] border border-[#1e2d42] rounded-md shadow-kizashi-card;
 }
 
 @utility fc-table {
@@ -141,7 +141,7 @@
 
 @utility fc-btn-primary {
   @apply fc-btn bg-linear-to-r from-[#e8002d] to-[#a80020] text-white
-           hover:shadow-falcon-glow-red hover:brightness-110;
+           hover:shadow-kizashi-glow-red hover:brightness-110;
 }
 
 @utility fc-btn-secondary {
@@ -164,7 +164,7 @@
 }
 
 @layer utilities {
-  /* ── Falcon Design System ─────────────────────────────────── */
+  /* ── Kizashi Design System ─────────────────────────────────── */
 
   :root {
     /* System font stack — replaces Google Fonts Inter (no network required) */
@@ -172,22 +172,22 @@
       ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI',
       Roboto, Helvetica, Arial, sans-serif;
 
-    --falcon-bg: #080c14;
-    --falcon-surface: #0d1220;
-    --falcon-card: #111827;
-    --falcon-raised: #161f33;
-    --falcon-border: #1e2d42;
-    --falcon-hover: #19253d;
-    --falcon-active: #1d2f4a;
-    --falcon-red: #e8002d;
-    --falcon-red-dark: #a80020;
-    --falcon-blue: #1a6bff;
-    --falcon-cyan: #00b8d4;
-    --falcon-green: #00c853;
-    --falcon-amber: #ff9800;
-    --falcon-text: #e2e8f4;
-    --falcon-muted: #7d92b0;
-    --falcon-subtle: #3d5068;
+    --kizashi-bg: #080c14;
+    --kizashi-surface: #0d1220;
+    --kizashi-card: #111827;
+    --kizashi-raised: #161f33;
+    --kizashi-border: #1e2d42;
+    --kizashi-hover: #19253d;
+    --kizashi-active: #1d2f4a;
+    --kizashi-red: #e8002d;
+    --kizashi-red-dark: #a80020;
+    --kizashi-blue: #1a6bff;
+    --kizashi-cyan: #00b8d4;
+    --kizashi-green: #00c853;
+    --kizashi-amber: #ff9800;
+    --kizashi-text: #e2e8f4;
+    --kizashi-muted: #7d92b0;
+    --kizashi-subtle: #3d5068;
 
     color-scheme: dark;
   }
@@ -200,8 +200,8 @@
 
   html,
   body {
-    background-color: var(--falcon-bg);
-    color: var(--falcon-text);
+    background-color: var(--kizashi-bg);
+    color: var(--kizashi-text);
     font-feature-settings:
       'kern' 1,
       'liga' 1;
@@ -237,14 +237,14 @@
     height: 5px;
   }
   ::-webkit-scrollbar-track {
-    background: var(--falcon-surface);
+    background: var(--kizashi-surface);
   }
   ::-webkit-scrollbar-thumb {
-    background: var(--falcon-border);
+    background: var(--kizashi-border);
     border-radius: 2px;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: var(--falcon-subtle);
+    background: var(--kizashi-subtle);
   }
 
   /* ── Selection ────────────────────────────────────────────── */
@@ -254,7 +254,7 @@
     color: #fff;
   }
 
-  /* ── Falcon UI Components ─────────────────────────────────── */
+  /* ── Kizashi UI Components ─────────────────────────────────── */
 }
 
 /* ── Severity left-border accent on rows ──────────────────── */
@@ -271,6 +271,21 @@
 }
 .critical-pulse {
   animation: critical-pulse 2s ease-in-out infinite;
+}
+
+/* ── Icon rail scrollbar ──────────────────────────────────── */
+/* アイコンレール（幅 52px）は、スクロールバーが占める幅の分だけ中身が
+   縮む。ボタンの padding を差し引くとアイコンに残るのは 16px ちょうどで、
+   スクロールバーが 1px でも幅を取ると lucide の SVG が flex-shrink で
+   潰れて「点」になる。レール内のスクロールは幅ゼロで行う。 */
+.scrollbar-none {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.scrollbar-none::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
 }
 
 /* ── Top-bar backdrop blur ────────────────────────────────── */
@@ -302,4 +317,62 @@
 @keyframes toast-drain {
   from { width: 100%; }
   to   { width: 0%; }
+}
+
+/* ── 印刷用の見た目（.print-light） ─────────────────────────
+   画面は暗い背景に明るい文字なので、そのまま印刷すると、背景を印刷しない
+   設定では見出しが薄い灰色になり、背景色で描いた棒グラフが消える。背景を
+   印刷する設定では紙全体が黒くなる。window.print() を出す画面は、いちばん
+   外側に print-light を付ける。どちらの設定でも白地に黒文字になる。
+
+     print-keep   色そのものが情報の部品（棒・点）。背景を印刷しない設定でも出す
+     print-track  棒の下地
+
+   画面での見た目は変わらない。確かめるときは PDF にして見ること
+   （jsdom は @media print を当てない）。 */
+@media print {
+  html:has(.print-light),
+  body:has(.print-light),
+  body:has(.print-light) :has(.print-light) {
+    background: #fff !important;
+  }
+  .print-light {
+    padding: 0 !important;
+  }
+  .print-light,
+  .print-light :not(.print-keep, .print-track) {
+    background: transparent !important;
+    color: #111 !important;
+    border-color: #c4c9d1 !important;
+    box-shadow: none !important;
+  }
+  .print-light .print-keep,
+  .print-light .print-track {
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+    opacity: 1 !important;
+  }
+  .print-light .print-track {
+    background: #e5e7eb !important;
+  }
+  /* SVG の文字は color ではなく fill で塗るので、別に黒くする */
+  .print-light svg text {
+    fill: #111 !important;
+  }
+  .print-light svg [stroke='#1e2d42'] {
+    stroke: #d5d9e0 !important;
+  }
+  .print-light svg * {
+    filter: none !important;
+  }
+  /* 紙の上では押せない */
+  .print-light button {
+    display: none !important;
+  }
+  /* 枠の途中でページを切らない */
+  .print-light .rounded-xl,
+  .print-light .rounded-lg,
+  .print-light tr {
+    break-inside: avoid;
+  }
 }

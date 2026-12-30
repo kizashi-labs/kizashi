@@ -137,35 +137,85 @@ detection:
 		}
 	}
 
-	events := map[string]map[string]interface{}{
-		"image_load": {"type": "image_load", "agent_id": "h", "platform": "windows",
-			"ImageLoaded": `C:\Windows\System32\ntdll.dll`, "Image": `C:\Windows\System32\svchost.exe`},
-		"file": {"type": "file", "agent_id": "h", "platform": "windows",
-			"TargetFilename": `C:\Users\u\Documents\report.docx`},
-		"dns": {"type": "dns", "agent_id": "h", "platform": "windows", "QueryName": "www.example.com"},
-		"process": {"type": "process", "agent_id": "h", "platform": "windows",
-			"Image": `C:\Windows\System32\svchost.exe`, "CommandLine": `svchost.exe -k netsvcs`},
+	// **map ではなくスライスで持ちます。** map を range すると Go は順序を
+	// 意図的に散らすので、実行するたびにサブベンチマークの並びが変わり、
+	// 2 回の出力を並べて比べられません（benchstat は名前で対応を取るので
+	// 集計は通りますが、目で読むときに毎回並べ替えることになります）。
+	events := []struct {
+		name string
+		evt  map[string]interface{}
+	}{
+		{"image_load", map[string]interface{}{"type": "image_load", "agent_id": "h", "platform": "windows",
+			"ImageLoaded": `C:\Windows\System32\ntdll.dll`, "Image": `C:\Windows\System32\svchost.exe`}},
+		{"file", map[string]interface{}{"type": "file", "agent_id": "h", "platform": "windows",
+			"TargetFilename": `C:\Users\u\Documents\report.docx`}},
+		{"dns", map[string]interface{}{"type": "dns", "agent_id": "h", "platform": "windows", "QueryName": "www.example.com"}},
+		{"process", map[string]interface{}{"type": "process", "agent_id": "h", "platform": "windows",
+			"Image": `C:\Windows\System32\svchost.exe`, "CommandLine": `svchost.exe -k netsvcs`}},
 	}
 
-	for _, on := range []bool{false, true} {
-		label := "index_off"
-		if on {
-			label = "index_on"
+	// ★**所有権を軸に足しました（2026-09-11）。**
+	//
+	// 既存の 2 本はどちらも所有権を設定しておらず、既定は「この engine が
+	// 所有する」です。**検証EC2 の実配備（api が DB Sigma を所有）は一度も
+	// 測られていませんでした。**
+	//
+	// なぜ要るか。detect 側の起動ログは
+	//
+	//     logsource インデックスを構築しました 総ルール=2333 常時評価=2333 category別=0
+	//
+	// と出ます。この「2333」を「1 イベントあたり 2,333 ルールを評価している」と
+	// 読み、CPU 100% の原因だと結論しかけた事例が 2026-09-10 に **2 セッション分**
+	// ありました（#1112 がログの内訳を直し、テストで固定した経緯）。
+	// **候補に並ぶ数と、評価される数は別です。** それを言葉ではなく数字にします。
+	//
+	// 実測 (2026-09-11, 2,326 ルール, -benchtime 500x -count 5):
+	//
+	//	                        B/op        allocs/op
+	//	detect_owns/index_off   1,442,221      39,542
+	//	detect_owns/index_on       93,016       2,550   ← インデックスが効く
+	//	api_owns  /index_off            0           0   ← **評価していない**
+	//	api_owns  /index_on             0           0
+	//
+	// **api が所有する側は割り当てが 0 です。** つまり候補が 2,326 件並んでいても、
+	// `evaluateSigma` は `e.sigma` を引けずに即 return しており、**インデックスに
+	// 絞らせるものが残っていません。** ログの大きい数字はコストの根拠になりません。
+	//
+	// ns/op も測りましたが、**この機（Windows, 他の測定と並走）では同一条件の
+	// min と max が 3〜8 倍ぶれ、api_owns の index 有無の差はノイズに埋もれます。**
+	// 数字を載せないのはそのためです。割り当て回数は決定的なので、そちらを根拠に
+	// しています。detect_owns 側の index off→on は image_load 129ms→4.0ms、
+	// file 168ms→1.4ms、dns 81ms→1.5ms、process 65ms→55ms と桁で違うので、
+	// この差だけはノイズを超えて読めます（process が 1.18 倍どまりなのは、
+	// 下の分布のとおり process_creation ルールが 1,624 件と過半で、
+	// 絞り込む先が無いためです）。
+	for _, owned := range []bool{true, false} {
+		ownLabel := "detect_owns"
+		if !owned {
+			ownLabel = "api_owns"
 		}
-		for et, evt := range events {
-			b.Run(label+"/"+et, func(b *testing.B) {
-				e := NewRuleEngine()
-				e.LoadRules(rules)
-				e.SetLogsourceIndex(on)
-				ctx := context.Background()
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					if _, err := e.Evaluate(ctx, evt); err != nil {
-						b.Fatalf("Evaluate: %v", err)
+		for _, on := range []bool{false, true} {
+			label := "index_off"
+			if on {
+				label = "index_on"
+			}
+			for _, ev := range events {
+				et, evt := ev.name, ev.evt
+				b.Run(ownLabel+"/"+label+"/"+et, func(b *testing.B) {
+					e := NewRuleEngine()
+					e.SetDBSigmaEvaluation(owned)
+					e.LoadRules(rules)
+					e.SetLogsourceIndex(on)
+					ctx := context.Background()
+					b.ReportAllocs()
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						if _, err := e.Evaluate(ctx, evt); err != nil {
+							b.Fatalf("Evaluate: %v", err)
+						}
 					}
-				}
-			})
+				})
+			}
 		}
 	}
 }

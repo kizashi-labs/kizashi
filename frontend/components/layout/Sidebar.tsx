@@ -12,33 +12,31 @@ import {
   Users, ClipboardList, Archive, Layers,
   Crosshair, AlertOctagon, Siren, ShieldOff, Workflow, CalendarClock,
   Target, Bug, Rss, Network, FolderOpen, Search, KeyRound,
-  ShieldCheck, TrendingUp, TrendingDown, GitBranch, Download, Package, Tag, GitMerge, Crown, ShoppingBag, MessageSquare,
+  ShieldCheck, TrendingUp, TrendingDown, GitBranch, Download, Package, Tag, GitMerge, MessageSquare,
   ScanSearch, Radio, Terminal, Brain, Wifi,
-  HardDrive, Cloud, Building2, Database, Usb, RefreshCw, Box, Code2,
+  HardDrive, Cloud, Building2, Database, Usb, Code2,
   Map, HeartPulse, FileInput, Sliders, BellRing, Wrench, Server,
   FileCode, Webhook, HelpCircle, CheckCircle,
-  Gauge, PackageCheck, MonitorSmartphone, Settings2, CheckSquare,
+  Gauge, MonitorSmartphone, Settings2, CheckSquare,
   SlidersHorizontal,
-  FileSearch, Lock, Boxes, Ticket,
+  FileSearch, Lock, Ticket,
   LayoutTemplate, Timer,
   FlaskConical, Waves, Mail, Key,
   Eye, EyeOff, ClipboardCheck, UserX, ScanLine,
-  GraduationCap, CalendarRange, PenTool, CalendarDays,
-  Star, BarChart2, Send, AppWindow,
+  GraduationCap, CalendarRange, PenTool,
+  Star, BarChart2, AppWindow,
   BellDot, ServerCog, Flag, Tags,
-  RadioTower, MailOpen,
-  UserCheck, BookmarkCheck, FileBarChart,
+  MailOpen,
+  BookmarkCheck, FileBarChart,
   DollarSign, ArrowUpCircle, Scale,
   Award, Bot,
   Share2, Cpu, Zap,
-  Flame, Video, Calculator,
-  GitFork, Fish,
+  Video, Calculator,
+  Fish,
   NotebookPen, BookMarked,
   Radar, CloudLightning, Code,
   Printer, PlayCircle, Briefcase,
   Fingerprint,
-  PieChart,
-  Megaphone,
   Link as LinkIcon,
   FileCog,
   ChevronLeft,
@@ -49,12 +47,13 @@ import {
 import { useAuth } from '@/lib/auth'
 import { useQuery } from '@tanstack/react-query'
 import { apiFetch } from '@/lib/api'
+import { inEdition } from '@/lib/edition'
 import { TenantSwitcher } from './TenantSwitcher'
 import { useState, useCallback, useEffect, useMemo } from 'react'
 import { usePlan } from '@/lib/usePlan'
 import { useFavorites } from '@/lib/useFavorites'
 
-type NavItem = { href: string; label: string; icon: React.ElementType; feature?: string }
+type NavItem = { href: string; label: string; icon: React.ElementType; feature?: string; adminOnly?: boolean }
 type NavGroup = { label: string; icon?: React.ElementType; items: NavItem[] }
 
 // ── Navigation Groups ──────────────────────────────────────────
@@ -99,17 +98,12 @@ const navGroups: NavGroup[] = [
     label: '監視',
     icon: Radar,
     items: [
+      // コンテナ監視は畳んだ（P3-1、2026-12-10）。k8s の収集器が製品に無く、表に入れる側が無かった。
     ],
   },
   {
     label: '対応',
     icon: Siren,
-    items: [
-    ],
-  },
-  {
-    label: 'アセット',
-    icon: Package,
     items: [
     ],
   },
@@ -170,6 +164,8 @@ const adminNavGroups: NavGroup[] = [
     label: 'セキュリティ運用',
     icon: Shield,
     items: [
+      // EDR ポリシー管理（/admin/edr-policies）は P3-1（2026-12-10）で畳んだ。保存したポリシーは端末へ
+      // 届いていなかった。端末へ届くのは agent_policies で、それを編集するのがこの画面。
     ],
   },
   {
@@ -194,6 +190,8 @@ const adminNavGroups: NavGroup[] = [
     label: 'システム',
     icon: Server,
     items: [
+      // バージョン管理は畳んだ（P3-1、2026-12-10）。部品の版は画面の固定値で、更新の確認は無い口へ送っていた。
+      // 現在の版と更新はシステム更新 (自動) が実物で出す。
     ],
   },
   {
@@ -206,6 +204,8 @@ const adminNavGroups: NavGroup[] = [
     label: 'クラウド & インフラ',
     icon: Cloud,
     items: [
+      // コンテナセキュリティは畳んだ（P3-1、2026-12-10）。イメージ・実行時イベントの表に書く処理が無く、
+      // スキャンは状態を scanning にするだけ、ポリシーは誰も読んでいなかった。
     ],
   },
   {
@@ -246,8 +246,10 @@ const adminNavGroups: NavGroup[] = [
   },
 ]
 
-const bottomNav = [
+const bottomNav: NavItem[] = [
   { href: '/faq',                     label: 'よくある質問',       icon: HelpCircle },
+  // 通知チャンネルの管理画面。API 側の `/notifications/channels` は
+  // adminMiddleware() 付きなので、admin 以外は開いても 403 になる。
   { href: '/settings',                label: '設定',               icon: Settings },
   { href: '/profile',                 label: 'プロフィール',       icon: User },
   { href: '/help',                    label: 'ヘルプ',             icon: HelpCircle },
@@ -273,6 +275,7 @@ export function Sidebar({ onSearchOpen }: { onSearchOpen?: () => void }) {
     queryFn: () => apiFetch('/api/v1/incidents?status=active&per_page=1'),
     refetchInterval: 60_000,
     staleTime: 30_000,
+    enabled: inEdition('incidents'),
   })
 
   const { data: notifUnread } = useQuery<{ count: number; urgent_alerts: number; new_incidents: number }>({
@@ -370,9 +373,13 @@ export function Sidebar({ onSearchOpen }: { onSearchOpen?: () => void }) {
 
   const [openGroup, setOpenGroup] = useState<string | null>(() => findActiveGroupLabel())
 
+  // ページを移ったら、その画面が属する分類のサブペインを開く。どの分類にも
+  // 属さない画面（プロフィールなど下部ナビの画面）へ移ったら閉じる。以前は
+  // 属する分類が無いと何もしなかったので、直前に開いていた別の分類（例:
+  // 「インストーラー & 展開」）がプロフィール画面の横に出たままになっていた。
+  // 同じ画面の中でアイコンを押して開いた分類は、ページを移るまでそのまま。
   useEffect(() => {
-    const g = findActiveGroupLabel()
-    if (g) setOpenGroup(g)
+    setOpenGroup(findActiveGroupLabel())
   }, [pathname]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const subPaneGroup = openGroup?.startsWith('admin:')
@@ -393,7 +400,7 @@ export function Sidebar({ onSearchOpen }: { onSearchOpen?: () => void }) {
 
   return (
     <aside
-      className={`h-full shrink-0 flex bg-falcon-gradient border-r border-[#1e2d42] overflow-hidden transition-all duration-200 ${
+      className={`h-full shrink-0 flex bg-kizashi-gradient border-r border-[#1e2d42] overflow-hidden transition-all duration-200 ${
         openGroup ? 'w-[260px]' : 'w-[52px]'
       }`}
     >
@@ -403,7 +410,7 @@ export function Sidebar({ onSearchOpen }: { onSearchOpen?: () => void }) {
         {/* Logo */}
         <div className="flex items-center justify-center h-[54px] border-b border-[#1e2d42] shrink-0">
           <div className="relative" title="Kizashi">
-            <div className="w-8 h-8 rounded-sm flex items-center justify-center bg-linear-to-br from-[#e8002d] to-[#a80020] shadow-falcon-glow-red">
+            <div className="w-8 h-8 rounded-sm flex items-center justify-center bg-linear-to-br from-[#e8002d] to-[#a80020] shadow-kizashi-glow-red">
               <Shield className="w-4 h-4 text-white" strokeWidth={2.5} />
             </div>
             <span className="absolute -bottom-0.5 -right-0.5 w-2 h-2 bg-[#00c853] rounded-full border border-[#0d1220]" />
@@ -417,13 +424,15 @@ export function Sidebar({ onSearchOpen }: { onSearchOpen?: () => void }) {
             title="検索 (Ctrl+K)"
             className="w-full flex items-center justify-center p-2 rounded-sm bg-[#0d1220] border border-[#1e2d42] text-[#7d92b0] hover:text-[#e2e8f4] hover:border-[#7d92b0]/40 transition-all"
           >
-            <Search className="w-3.5 h-3.5" />
+            <Search className="w-3.5 h-3.5 shrink-0" />
           </button>
         </div>
 
         {/* Nav group icons */}
-        <nav className="overflow-y-auto min-h-0 px-2 py-2 space-y-0.5 scrollbar-thin">
-          {navGroups.map(group => {
+        <nav className="overflow-y-auto min-h-0 px-2 py-2 space-y-0.5 scrollbar-none">
+          {/* 項目が 1 つも無い分類は出さない。押しても空のサブペインが開くだけになる
+              （「アセット」の分類が中身の無いまま残っていた）。 */}
+          {navGroups.filter(g => g.items.length > 0).map(group => {
             const GroupIcon = group.icon!
             const hasActive = group.items.some(i => isActive(i.href))
             const isOpen = openGroup === group.label
@@ -449,7 +458,7 @@ export function Sidebar({ onSearchOpen }: { onSearchOpen?: () => void }) {
                 {(hasActive || isOpen) && (
                   <span className="absolute left-0 top-1 bottom-1 w-0.5 rounded-r bg-[#e8002d]" />
                 )}
-                <GroupIcon className={`w-4 h-4 ${hasActive || isOpen ? 'text-[#e8002d]' : ''}`} />
+                <GroupIcon className={`w-4 h-4 shrink-0 ${hasActive || isOpen ? 'text-[#e8002d]' : ''}`} />
                 {(alertBadge || incidentBadge) && (
                   <span className={`absolute top-0.5 right-0.5 w-2 h-2 rounded-full ${alertBadge ? 'bg-[#e8002d] critical-pulse' : 'bg-orange-500'}`} />
                 )}
@@ -461,7 +470,7 @@ export function Sidebar({ onSearchOpen }: { onSearchOpen?: () => void }) {
           {isAdmin && (
             <>
               <div className="border-t border-[#1e2d42] my-1.5" />
-              {adminNavGroups.map(group => {
+              {adminNavGroups.filter(g => g.items.length > 0).map(group => {
                 const GroupIcon = group.icon!
                 const hasActive = group.items.some(i => isActive(i.href))
                 const isOpen = openGroup === groupKey(group.label, true)
@@ -487,7 +496,7 @@ export function Sidebar({ onSearchOpen }: { onSearchOpen?: () => void }) {
                     {(hasActive || isOpen) && (
                       <span className="absolute left-0 top-1 bottom-1 w-0.5 rounded-r bg-[#e8002d]" />
                     )}
-                    <GroupIcon className={`w-4 h-4 ${hasActive || isOpen ? 'text-[#e8002d]' : ''}`} />
+                    <GroupIcon className={`w-4 h-4 shrink-0 ${hasActive || isOpen ? 'text-[#e8002d]' : ''}`} />
                     {(alertBadge || incidentBadge) && (
                       <span className={`absolute top-0.5 right-0.5 w-2 h-2 rounded-full ${alertBadge ? 'bg-[#e8002d] critical-pulse' : 'bg-orange-500'}`} />
                     )}
@@ -500,10 +509,14 @@ export function Sidebar({ onSearchOpen }: { onSearchOpen?: () => void }) {
 
         {/* Bottom: settings + language switcher */}
         <div className="border-t border-[#1e2d42] px-2 py-2 space-y-0.5 shrink-0">
-          {bottomNav.map(({ href, label, icon: Icon }) => {
+          {bottomNav.filter(item => !item.adminOnly || isAdmin).map(({ href, label, icon: Icon }) => {
             const active = isActive(href)
+            // 未読バッジは全ロールに関係する情報 (未対応の重大アラート +
+            // 24h の新規インシデント) で、API の /notifications/unread も
+            // admin 限定ではない。バッジが付いていた '通知設定' が admin
+            // 限定になったので、全ロールに出る '通知プリファレンス' に移した。
             // href.slice(1) 比較なのは trim-frontend 対策 — 上の HREFS 定数のコメント参照
-            const showBadge = href.slice(1) === 'notifications' && unreadCount > 0
+            const showBadge = href.slice(1) === 'profile/notifications' && unreadCount > 0
             return (
               <NextLink
                 key={href}
@@ -515,7 +528,7 @@ export function Sidebar({ onSearchOpen }: { onSearchOpen?: () => void }) {
                     : 'text-[#3d5068] hover:bg-[#19253d] hover:text-[#7d92b0]'
                 }`}
               >
-                <Icon className="w-4 h-4" />
+                <Icon className="w-4 h-4 shrink-0" />
                 {showBadge && (
                   <span className="absolute top-0.5 right-0.5 min-w-[14px] h-[14px] px-0.5 bg-[#e8002d] rounded-full text-white text-[9px] font-bold flex items-center justify-center leading-none">
                     {unreadCount > 99 ? '99+' : unreadCount}
@@ -556,7 +569,7 @@ export function Sidebar({ onSearchOpen }: { onSearchOpen?: () => void }) {
           </div>
 
           {/* Tenant switcher — only for admin groups */}
-          {isAdmin && openGroupIsAdmin && <TenantSwitcher />}
+          {isAdmin && openGroupIsAdmin && inEdition('tenants') && <TenantSwitcher />}
 
           {/* Items */}
           <div className="flex-1 overflow-y-auto px-2 py-2 space-y-0.5 scrollbar-thin">
@@ -656,7 +669,7 @@ export function Sidebar({ onSearchOpen }: { onSearchOpen?: () => void }) {
                       </span>
                     )}
                   </NextLink>
-                  {!locked && (
+                  {!locked && inEdition('favorites') && (
                     <button
                       onClick={(e) => { e.preventDefault(); e.stopPropagation(); toggleFavorite(href, itemLabel) }}
                       title={starred ? 'お気に入りから削除' : 'お気に入りに追加'}

@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	sigma "github.com/bradleyjkemp/sigma-go"
 	"github.com/bradleyjkemp/sigma-go/evaluator"
@@ -23,7 +24,12 @@ import (
 
 // RuleMatch represents a detection rule match.
 type RuleMatch struct {
-	RuleID      string
+	RuleID string
+	// RuleKey は alerts.rule_key に入る「どの規則・検知器か」の安定した鍵
+	// （store.AlertRuleKey*、台帳 P4-28）。RuleID のある一致（rules 表の行）は
+	// 空でよい —— 書くときに rule:<RuleID> を導く。RuleID の無い Go の検知器は
+	// detector:<名前> を必ず入れる（detection/alert_rule_key_gate_test.go）。
+	RuleKey     string
 	RuleName    string
 	RuleType    string // yara|sigma|behavioral
 	Severity    int
@@ -42,6 +48,21 @@ type RuleMatch struct {
 	// changing set set DedupKey to that set; identical repeats still collapse, and
 	// the title stays free of observed values so it keeps a stable identity.
 	DedupKey string
+	// DedupWindow overrides the 5-minute (agent, title[, DedupKey]) dedup window
+	// for this match. Zero keeps the default. Used to fold a finding that is
+	// structurally expected on every host (the .NET JIT's RWX pages in
+	// powershell.exe) to one alert per agent per day instead of one per process.
+	DedupWindow time.Duration
+	// CorrelationOnly は「相関器の入力にだけ使い、アラートとしては書かない」一致。
+	// DB の Sigma を api が持つ構成（既定）でも、server-detect は相関器の入力になる
+	// 技法（CorrelationInputTechniques）の Sigma だけは評価する。アラートは api が
+	// 書くので、ここで書くと同じ事象が 2 行になる。detection の束（statefulDetectors.observe）
+	// が入口でこれを取り分け、ランサムウェア相関器にだけ渡す。
+	CorrelationOnly bool
+	// Sequence は SequenceEngine（時間窓の振る舞いルール）の一致であることを示す。
+	// api の待機系（detection/stateful_standby.go、台帳 P5-25）は、RuleEngine の一致の
+	// うちこれだけを書く。ルール名は DB の行なので、名前の一覧では見分けられない。
+	Sequence bool
 }
 
 // DetectionRule defines a single detection rule.
@@ -56,6 +77,9 @@ type DetectionRule struct {
 	AutoIsolate bool
 	AutoKill    bool
 	MITRETags   []string
+	// TenantID は持ち主のテナント（rules.tenant_id、段階 2）。"" は全テナント共有。
+	// テナントのルールは、そのテナントの端末のイベントにだけ当てる（EvaluateForTenant）。
+	TenantID string
 }
 
 // compiledSigmaRule holds a rule and its pre-compiled evaluator.
@@ -65,6 +89,42 @@ type compiledSigmaRule struct {
 	// category は logsource.category をそのまま持つ("" = 未指定)。
 	// これが評価対象を絞るインデックスの鍵になる(logsource_index.go)。
 	category string
+	// correlationOnly: DB の Sigma を api が持つ構成で、相関器の入力のためだけに
+	// コンパイルしたルール。一致は RuleMatch.CorrelationOnly で返る。
+	correlationOnly bool
+	// nullFields: ルールが `Field: null` で問う欄。評価の直前に「欄が無いか」を
+	// 合成の欄としてイベントへ足す（sigma_compat.go の absentFieldsOverlay）。
+	nullFields []string
+}
+
+// CorrelationInputTechniques は、DB の Sigma を api が持つ構成でも server-detect が
+// 評価し続ける技法（前方一致。"T1222" は "T1222.002" も含む）。
+//
+// ランサムウェア相関器（detection/ransomware_correlator.go）は server-detect の中にあり、
+// 前兆の軸（復旧妨害 T1490・サービス停止 T1489・広範囲の権限付与 T1222）を
+// **RuleEngine の Sigma の一致**から受け取る。ところが DB の Sigma の所有権を api へ
+// 移して（PR #671）から、server-detect は Sigma を 1 本もコンパイルしていなかった
+// （起動ログ `compiled=0 skipped_owned_by_api=2291`）。相関器に届くのは file_burst の
+// 暗号化の軸だけになり、2 軸を要る相関は構造的に鳴らなくなっていた（検証 EC2 で
+// 90 日間 0 件。2026-12-10 に chmod 777 と file_burst を 15 分以内に揃えても出なかった）。
+//
+// 一覧は detection の classifyRansomwareSignal と一致していること
+// （detection/ransomware_correlation_input_test.go が両方向を確かめる）。
+var CorrelationInputTechniques = []string{"T1490", "T1489", "T1222"}
+
+// isCorrelationInput は、ルールの MITRE の札が相関器の入力になる技法を含むかを返す。
+// 札は "T1222.002" の形（rules.mitre_tags）だが、"attack.t1222.002" の形も受ける。
+func isCorrelationInput(tags []string) bool {
+	for _, tag := range tags {
+		u := strings.ToUpper(strings.TrimSpace(tag))
+		u = strings.TrimPrefix(u, "ATTACK.")
+		for _, t := range CorrelationInputTechniques {
+			if strings.HasPrefix(u, t) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // RuleEngine loads and evaluates detection rules.
@@ -92,6 +152,9 @@ type RuleEngine struct {
 	// logsourceIndexGate が false なら index を使わず全ルールを評価する。
 	// 絞り込みが原因で検知が落ちたと疑ったときに切り分けるためのエスケープハッチ。
 	logsourceIndexGate bool
+	// tenantRules はテナントのルール（TenantID あり）の数。0 なら呼び手は端末の
+	// テナントを引かずに済む（HasTenantRules）。
+	tenantRules int
 }
 
 // NewRuleEngine creates a RuleEngine with the default Sigma field mapping.
@@ -117,13 +180,17 @@ func NewRuleEngine() *RuleEngine {
 		config: sigma.Config{
 			FieldMappings: map[string]sigma.FieldMapping{
 				// Process events
-				"Image":             {TargetNames: []string{"imagePath", "Image", "image_path"}},
-				"CommandLine":       {TargetNames: []string{"commandLine", "CommandLine", "command_line"}},
-				"ParentImage":       {TargetNames: []string{"parentImagePath", "parent_image_path"}},
+				// process_image_path は image_load の「読み込んだ側」の実体（AlertPipeline と同じ別名）。
+				"Image":       {TargetNames: []string{"imagePath", "Image", "image_path", "process_image_path"}},
+				"CommandLine": {TargetNames: []string{"commandLine", "CommandLine", "command_line"}},
+				// ingestion は parent_image で書く（parent_name は名前だけなので使わない）。
+				"ParentImage":       {TargetNames: []string{"parentImagePath", "parent_image_path", "parent_image"}},
 				"ParentCommandLine": {TargetNames: []string{"parentCommandLine", "parent_command_line"}},
-				"ProcessName":       {TargetNames: []string{"processName", "process_name", "ProcessName"}},
-				"User":              {TargetNames: []string{"username", "User", "SubjectUserName"}},
-				"ProcessId":         {TargetNames: []string{"pid", "ProcessId"}},
+				// 祖先の系統（api 側の AlertPipeline と同じく結合した文字列で見る）。
+				"AncestorImages": {TargetNames: []string{"ancestry"}},
+				"ProcessName":    {TargetNames: []string{"processName", "process_name", "ProcessName"}},
+				"User":           {TargetNames: []string{"username", "User", "SubjectUserName"}},
+				"ProcessId":      {TargetNames: []string{"pid", "ProcessId"}},
 				// File events
 				"TargetFilename": {TargetNames: []string{"path", "TargetFilename", "file_path"}},
 				"FileName":       {TargetNames: []string{"path", "fileName"}},
@@ -146,6 +213,9 @@ func NewRuleEngine() *RuleEngine {
 				"SignatureStatus":  {TargetNames: []string{"signature_status", "signatureStatus", "SignatureStatus"}},
 				"Signature":        {TargetNames: []string{"signer", "signature", "Signature"}},
 				"OriginalFileName": {TargetNames: []string{"original_file_name", "originalFileName", "OriginalFileName"}},
+				// 作業ディレクトリ（P4-38）。api が DB Sigma を持つ今は AlertPipeline 側で
+				// 解決されるが、EDR_SIGMA_DB_RULES=0 の切り戻しで黙って落ちないよう揃える。
+				"CurrentDirectory": {TargetNames: []string{"current_directory", "currentDirectory", "CurrentDirectory"}},
 				// Auth events — LogonType-derived method and the failure status code.
 				"auth_method":    {TargetNames: []string{"auth_method", "authMethod"}},
 				"failure_reason": {TargetNames: []string{"failure_reason", "failureReason"}},
@@ -196,9 +266,14 @@ func (e *RuleEngine) LoadRules(rules []*DetectionRule) {
 	compiled := 0
 	failed := 0
 	skipped := 0
+	correlationOnly := 0
+	e.tenantRules = 0
 
 	for _, r := range rules {
 		e.rules[r.ID] = r
+		if r.TenantID != "" {
+			e.tenantRules++
+		}
 
 		if r.Type == "sigma" {
 			// Ownership gate. Since P4-6 the api server's AlertPipeline also loads
@@ -216,9 +291,16 @@ func (e *RuleEngine) LoadRules(rules []*DetectionRule) {
 			// e.rules lookups are untouched — those have no counterpart on the api
 			// side, and dropping them would be a coverage loss rather than a
 			// de-duplication.
+			//
+			// 例外は相関器の入力になる技法（CorrelationInputTechniques）。所有権が
+			// api にあっても評価するが、一致は CorrelationOnly で返し、書かない。
+			corrOnly := false
 			if !e.dbSigmaOwned {
-				skipped++
-				continue
+				if !isCorrelationInput(r.MITRETags) {
+					skipped++
+					continue
+				}
+				corrOnly = true
 			}
 			cs, err := compileSigmaRule(r, e.config)
 			if err != nil {
@@ -230,20 +312,36 @@ func (e *RuleEngine) LoadRules(rules []*DetectionRule) {
 				failed++
 				continue
 			}
+			cs.correlationOnly = corrOnly
 			e.sigma[r.ID] = cs
-			compiled++
+			if corrOnly {
+				correlationOnly++
+			} else {
+				compiled++
+			}
 		}
 	}
 
 	slog.Info("Sigmaルールをロードしました",
 		"compiled", compiled, "failed", failed,
-		"skipped_owned_by_api", skipped, "db_sigma_owner", ownerName(e.dbSigmaOwned))
+		"skipped_owned_by_api", skipped, "correlation_only", correlationOnly,
+		"db_sigma_owner", ownerName(e.dbSigmaOwned))
 
 	// 評価対象を絞るインデックスを張り直す。ルール集合が変わるたびに必要。
 	e.index = buildLogsourceIndex(e.rules, e.sigma)
 
-	// Load sequence rules (behavioral rules with window+threshold directives)
+	// Load sequence rules (behavioral rules with window+threshold directives).
+	// テナントのルールも読む（段階 2）。SequenceEngine はテナントのルールに、その
+	// テナントのイベントだけを数える（ObserveForTenant → groupKeyFor）。
 	e.sequence.LoadRules(rules)
+}
+
+// HasTenantRules はテナントのルールが 1 本でも読み込まれているかを返す。false なら
+// 呼び手は端末のテナントを引かなくてよい（EvaluateForTenant に "" を渡すのと同じ）。
+func (e *RuleEngine) HasTenantRules() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.tenantRules > 0
 }
 
 // SetPlatformGate toggles the OS-scoping gate. It is on by default; the detection
@@ -279,6 +377,8 @@ func (e *RuleEngine) SetPlatformGate(on bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.platformGate = on
+	// 時間窓の規則（SequenceEngine）にも同じスイッチを効かせる。
+	e.sequence.setPlatformGate(on)
 }
 
 // SetLogsourceIndex toggles the event-type narrowing. It is on by default; the
@@ -301,6 +401,23 @@ func (e *RuleEngine) GetRule(id string) *DetectionRule {
 // Evaluate runs all applicable rules against a flat event map.
 // evt must be a map[string]interface{} produced by EventEnvelope.FlatMap().
 func (e *RuleEngine) Evaluate(ctx context.Context, evt interface{}) ([]*RuleMatch, error) {
+	return e.EvaluateForTenant(ctx, evt, "")
+}
+
+// EvaluateForTenant は Evaluate と同じ。共有のルールに加えて、tenant のルールも当てる
+// （段階 2）。tenant が "" ならテナントのルールはどれも当てない。
+func (e *RuleEngine) EvaluateForTenant(ctx context.Context, evt interface{}, tenant string) ([]*RuleMatch, error) {
+	return e.EvaluateForTenantAt(ctx, evt, tenant, time.Time{})
+}
+
+// EvaluateForTenantAt は EvaluateForTenant に、イベントが端末で起きた時刻を足したもの。
+// 時間窓の規則（SequenceEngine）は窓をこの時刻で数える。ゼロなら処理した時刻で数える。
+//
+// ★**処理した時刻で数えると、溜まったイベントを流し直すたびに窓が潰れる。**
+// 実測（2026-12-03、検証 EC2）: detection を 1 分半止めて戻すと、止まっていた間の
+// RHEL のプロセス起動が数秒で流し直され、「5 秒以内に 100 件以上のプロセス生成」が
+// 実際には起きていないのに鳴った（待機系は同じイベントを実時間で受けて鳴らさなかった）。
+func (e *RuleEngine) EvaluateForTenantAt(ctx context.Context, evt interface{}, tenant string, at time.Time) ([]*RuleMatch, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
@@ -324,12 +441,18 @@ func (e *RuleEngine) Evaluate(ctx context.Context, evt interface{}) ([]*RuleMatc
 	eventType, _ := flatMap["type"].(string)
 	candidates := e.index.all
 	if e.logsourceIndexGate {
-		candidates = e.index.candidates(eventType)
+		// 終了イベントは process_termination で引く（process_creation を当てない）。
+		// 下の時間窓の規則には元の eventType を渡す（process_termination.go の注記）。
+		candidates = e.index.candidates(SigmaEventType(flatMap))
 	}
 
 	for _, id := range candidates {
 		rule := e.rules[id]
 		if rule == nil || !rule.Enabled {
+			continue
+		}
+		// ほかのテナントのルールは当てない（段階 2）。
+		if rule.TenantID != "" && rule.TenantID != tenant {
 			continue
 		}
 		// Counted, not just skipped. Until 2026-08-04 the agent never stamped
@@ -379,6 +502,8 @@ func (e *RuleEngine) Evaluate(ctx context.Context, evt interface{}) ([]*RuleMatc
 			MITRETags:   rule.MITRETags,
 			AutoIsolate: rule.AutoIsolate,
 			AutoKill:    rule.AutoKill,
+			// 相関にだけ使う Sigma の一致（上の CorrelationInputTechniques）。
+			CorrelationOnly: rule.Type == "sigma" && e.sigma[id] != nil && e.sigma[id].correlationOnly,
 		})
 	}
 
@@ -386,7 +511,7 @@ func (e *RuleEngine) Evaluate(ctx context.Context, evt interface{}) ([]*RuleMatc
 	// The sequence engine is lock-free internally; call outside the read lock.
 	agentID, _ := flatMap["agent_id"].(string)
 	// eventType は上のインデックス絞り込みで取得済み。
-	seqMatches := e.sequence.Observe(agentID, eventType, flatMap)
+	seqMatches := e.sequence.ObserveForTenantAt(agentID, eventType, tenant, flatMap, at)
 	matches = append(matches, seqMatches...)
 
 	// Network periodicity (C2 beacon) detection — process signature-free call-home.
@@ -397,8 +522,21 @@ func (e *RuleEngine) Evaluate(ctx context.Context, evt interface{}) ([]*RuleMatc
 		dst := beaconDstIP(flatMap)
 		e.c2fusion.ObserveTI(agentID, dst, tiSignalFromEvent(flatMap))
 		e.c2fusion.ObserveNetwork(agentID, dst) // S5 fleet-rarity bookkeeping
-		if bm := e.beacon.Observe(agentID, dst, beaconBytesSent(flatMap)); bm != nil {
-			matches = append(matches, e.c2fusion.Fuse(bm))
+		// **DNS リゾルバ宛ては数えない。** 名前解決は定期的で当然だし、
+		// **リゾルバ自体は C2 の宛先ではない**（C2 のドメインは問い合わせの
+		// 中身に在る）。DNS を使った C2 はクエリのパターンを見る別の検知器
+		// （DNSトンネリング）の担当で、ここで数えるのは二重計上。
+		//
+		// 実測 (2026-09-06、検証EC2): 残っていたビーコン誤検知のうち
+		// `10.0.0.2` 宛ては**全件 53/udp**、つまり VPC のリゾルバだった。
+		//
+		// **接続元が決まった置き場所の SSM エージェント**も数えない（実測
+		// 2026-10-23: 残っていたビーコン誤検知は全 4 台とも ssm-agent-worker）。
+		// 判定は実行ファイルのフルパスだけ。詳細は beacon_exclude_image.go。
+		if e.beaconCounts(flatMap) {
+			if bm := e.beacon.Observe(agentID, dst, beaconBytesSent(flatMap)); bm != nil {
+				matches = append(matches, e.c2fusion.Fuse(bm))
+			}
 		}
 	}
 
@@ -476,6 +614,42 @@ func (e *RuleEngine) ObserveDNSForFusion(agentID string, answers []string, dgaSu
 	e.c2fusion.ObserveDNS(agentID, answers, dgaSuspicious)
 }
 
+// beaconDstIsDNS は宛先が DNS（ポート 53）かを返す。
+//
+// **ポートが取れないときは false**（DNS だと決めつけない）。取れないものを
+// 「たぶん DNS」と読んで外すと、検知が黙って減る。
+func beaconDstIsDNS(flatMap map[string]interface{}) bool {
+	for _, k := range []string{"dstPort", "dst_port", "DestinationPort", "destinationPort"} {
+		switch v := flatMap[k].(type) {
+		case string:
+			if v == "53" {
+				return true
+			}
+		case float64:
+			if v == 53 {
+				return true
+			}
+		case int:
+			if v == 53 {
+				return true
+			}
+		case int64:
+			if v == 53 {
+				return true
+			}
+		case uint32:
+			if v == 53 {
+				return true
+			}
+		case uint64:
+			if v == 53 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func beaconDstIP(flatMap map[string]interface{}) string {
 	for _, k := range []string{"dstIp", "dst_ip", "DestinationIp", "destinationIp"} {
 		if s, ok := flatMap[k].(string); ok && s != "" {
@@ -530,6 +704,9 @@ func (e *RuleEngine) evaluateSigma(ctx context.Context, ruleID string, event map
 		}
 	}()
 
+	if len(cs.nullFields) > 0 {
+		event = absentFieldsOverlay(event, cs.nullFields, e.config)
+	}
 	result, err := cs.evaluator.Matches(ctx, event)
 	if err != nil {
 		return false, err
@@ -619,15 +796,24 @@ func compileSigmaRule(rule *DetectionRule, config sigma.Config) (*compiledSigmaR
 		}
 	}
 
+	// sigma-go が評価できない書き方（`Field: null`・`|windash`）を書き換え、
+	// それでも読めない修飾子はここで落とす（sigma_compat.go）。
+	nullFields, err := adaptSigmaRule(&parsed)
+	if err != nil {
+		return nil, fmt.Errorf("sigma rule '%s': 評価器が読めない書き方です: %w", rule.Name, err)
+	}
+
 	// Default behavior is case-insensitive (standard Sigma v2 behavior).
 	// WithConfig applies field name mappings from our canonical map above.
 	eval := evaluator.ForRule(parsed,
 		evaluator.WithConfig(config),
+		evaluator.WithPlaceholderExpander(literalPlaceholder),
 	)
 
 	return &compiledSigmaRule{
-		rule:      rule,
-		evaluator: eval,
-		category:  strings.ToLower(strings.TrimSpace(parsed.Logsource.Category)),
+		rule:       rule,
+		evaluator:  eval,
+		nullFields: nullFields,
+		category:   strings.ToLower(strings.TrimSpace(parsed.Logsource.Category)),
 	}, nil
 }

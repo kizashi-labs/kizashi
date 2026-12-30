@@ -63,6 +63,9 @@ type Alert struct {
 	Mitre         *string   `json:"mitre_technique"`
 	AIMitreTags   []string  `json:"ai_mitre_tags"`
 	CreatedAt     time.Time `json:"created_at"`
+	// RawEvent は元のイベント。一覧の API は返さないので、計測の仕組みのアラートを
+	// 見分けるときに詳細から引く（harness.go）。fixture に入っていればそれを使う。
+	RawEvent json.RawMessage `json:"raw_event,omitempty"`
 }
 
 // blockMarkers are substrings that mark an alert as a PREVENTION (the technique
@@ -126,21 +129,25 @@ type client struct {
 	token   string
 	hc      *http.Client
 	offline bool // -alerts 指定時: サーバへ問い合わせず events 判定をスキップ(Telemetry非区別)
+
+	lastDetail time.Time // 詳細（raw_event）を最後に引いた時刻。間隔を空けるため（harness.go）
 }
 
 func main() {
 	var (
-		server     = flag.String("server", "", "サーバのベースURL (例 https://host)")
-		token      = flag.String("token", "", "JWT または edr_ APIキー")
-		runlog     = flag.String("runlog", "", "Atomic 実行ログ CSV のパス")
-		caldera    = flag.String("caldera", "", "Caldera オペレーションレポート JSON のパス(-runlog の代わり。多段エミュレーションをチェーン採点)")
-		agentID    = flag.String("agent", "", "突合対象を絞るエージェントID(任意)")
-		window     = flag.Int("window", 120, "実行終了から検知を許容する秒数")
-		outPath    = flag.String("out", "scorecard.csv", "スコアカード CSV 出力先")
-		insecure   = flag.Bool("insecure", false, "TLS 検証をスキップ(検証環境のみ)")
-		baseline   = flag.String("baseline", "", "過去のスコアカードCSV。率がbaselineを下回ったら非ゼロ終了(定点観測/CI回帰ゲート)")
-		baseTol    = flag.Float64("baseline-tol", 0, "許容する率低下(ポイント)。これを超える低下を回帰扱い")
-		alertsFile = flag.String("alerts", "", "オフライン採点用アラートJSON(配列)。指定時は -server に問い合わせず fixture で採点(決定的・CI向け)")
+		server      = flag.String("server", "", "サーバのベースURL (例 https://host)")
+		token       = flag.String("token", "", "JWT または edr_ APIキー")
+		runlog      = flag.String("runlog", "", "Atomic 実行ログ CSV のパス")
+		caldera     = flag.String("caldera", "", "Caldera オペレーションレポート JSON のパス(-runlog の代わり。多段エミュレーションをチェーン採点)")
+		agentID     = flag.String("agent", "", "突合対象を絞るエージェントID(任意)")
+		window      = flag.Int("window", 120, "実行終了から検知を許容する秒数")
+		outPath     = flag.String("out", "scorecard.csv", "スコアカード CSV 出力先")
+		insecure    = flag.Bool("insecure", false, "TLS 検証をスキップ(検証環境のみ)")
+		baseline    = flag.String("baseline", "", "過去のスコアカードCSV。率がbaselineを下回ったら非ゼロ終了(定点観測/CI回帰ゲート)")
+		baseTol     = flag.Float64("baseline-tol", 0, "許容する率低下(ポイント)。これを超える低下を回帰扱い")
+		alertsFile  = flag.String("alerts", "", "オフライン採点用アラートJSON(配列)。指定時は -server に問い合わせず fixture で採点(決定的・CI向け)")
+		exclHarness = flag.Bool("exclude-harness", true, "計測の仕組み自身（SSM による起動・起動スクリプト）が出したアラートを根拠にしない（harness.go）")
+		harnessMark = flag.String("harness-marker", strings.Join(defaultHarnessScriptMarkers, ","), "計測の起動スクリプトを見分ける文字列（ScriptBlockText に含まれる。カンマ区切り）")
 	)
 	flag.Parse()
 
@@ -209,6 +216,21 @@ func main() {
 			len(alerts), from.Format(time.RFC3339), to.Format(time.RFC3339))
 	}
 
+	// 計測の仕組み自身が出したアラートを外す（harness.go の注記）。
+	if *exclHarness {
+		hf := harnessFilter{markers: splitNonEmpty(*harnessMark)}
+		var fetch func(string) (json.RawMessage, error)
+		if !c.offline {
+			fetch = c.fetchRawEvent
+		}
+		alerts = hf.apply(alerts, fetch)
+		fmt.Fprintf(os.Stderr, "計測の仕組みのアラートを根拠から外しました: %d 件（raw_event を読めず判定しなかったもの %d 件）\n",
+			len(hf.excluded), hf.unread)
+		for _, e := range hf.excluded {
+			fmt.Fprintf(os.Stderr, "  - %s\n", e)
+		}
+	}
+
 	results := c.attribute(runs, alerts, win, *agentID)
 
 	printScorecard(results, win)
@@ -238,6 +260,7 @@ type result struct {
 	run       runEntry
 	rank      int
 	matchedBy string        // 一致したアラートのID/タイトル(根拠)
+	matched   *Alert        // matchedBy の元。同ランクの中から代表を選び直すために持つ
 	latency   time.Duration // 実行開始→最初の検知アラートまで。未検知は -1
 	blocked   bool          // 一致アラートが防御で阻止(Protection軸)を示した
 }
@@ -299,8 +322,10 @@ func (c *client) attribute(runs []runEntry, alerts []Alert, win time.Duration, a
 			if cat == rankNone {
 				continue // このアラートはこの run に無関係。
 			}
-			if cat > res[i].rank {
+			if cat > res[i].rank || (cat == res[i].rank && betterRepresentative(a, res[i].matched, r.Start)) {
 				res[i].rank = cat
+				a := a
+				res[i].matched = &a
 				res[i].matchedBy = shortRef(a)
 			}
 			if a.isBlocking() {
@@ -325,6 +350,36 @@ func (c *client) attribute(runs []runEntry, alerts []Alert, win time.Duration, a
 		}
 	}
 	return res
+}
+
+// betterRepresentative は、同じランクで一致したアラートのうち matched_by に載せる
+// 代表として a が cur より良いかを返す。以前は「最初にそのランクへ届いたアラート」を
+// 代表にしていたので、API の返す順番しだいで、技法固有のルールより後に出た汎用の
+// ルールが代表になった(2026-11-03 ENDPOINT-02 の T1059.001: 14:54:10 の `Encoded
+// PowerShell Command Execution` ではなく、14:54:13 の `Suspicious WSMAN Provider
+// Image Loads` が載った)。ランクも MTTD も変わらないが、matched_by だけを見ると
+// 「汎用ルールで拾っただけ」と読めてしまう。
+//
+// 順番: 実行開始より後に出たもの(遅延が非負)を先に、その中で早く出たものを、
+// 同時刻なら重大度の高いものを、最後に ID で決める(入力の順番に依らないように)。
+func betterRepresentative(a Alert, cur *Alert, start time.Time) bool {
+	if cur == nil {
+		return true
+	}
+	aNeg, cNeg := a.CreatedAt.Before(start), cur.CreatedAt.Before(start)
+	if aNeg != cNeg {
+		return !aNeg
+	}
+	if !a.CreatedAt.Equal(cur.CreatedAt) {
+		if aNeg { // どちらも開始前(相関アラート): 開始に近い方
+			return a.CreatedAt.After(cur.CreatedAt)
+		}
+		return a.CreatedAt.Before(cur.CreatedAt)
+	}
+	if a.Severity != cur.Severity {
+		return a.Severity > cur.Severity
+	}
+	return a.ID < cur.ID
 }
 
 func shortRef(a Alert) string {

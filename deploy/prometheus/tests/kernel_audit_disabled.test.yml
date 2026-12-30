@@ -1,0 +1,126 @@
+# EDRKernelAuditDisabled / EDRAuditWatchMissing / EDRAuditCheckStale の検査。
+#
+# 実測 (2026-10-16〜11-17、検証 EC2): journald の再起動で audit_enabled=0 になり、
+# auditd は active・ルールも載ったまま、/srv/downloads の見張りが 32 日無記録だった。
+# **鳴る側と鳴らない側の両方**を固定する。
+rule_files:
+  - ../rules/edr-infra-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ── 有効のまま → 鳴らない ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_audit_enabled{job="node", instance="node-exporter:9100"}'
+        values: '1x120'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: EDRKernelAuditDisabled
+        exp_alerts: []
+
+  # ── 無効になった → 15 分で鳴る ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_audit_enabled{job="node", instance="node-exporter:9100"}'
+        values: '1x10 0x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: EDRKernelAuditDisabled
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: EDRKernelAuditDisabled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "カーネル監査が無効です（auditd のルールは載っていても何も記録されません）"
+              description: "`auditctl -s` が enabled 0 です。auditd が active でも、この間 /srv/downloads などの見張りは**何も記録しません**。 journald の再起動（systemd の更新）が原因なら `/etc/systemd/journald.conf.d/50-edr-audit.conf`（Audit=yes）があるか確かめ、 `sudo auditctl -e 1` で戻して `edr-change add` で記録する。 手順は deploy/auditd/edr-dist.rules。"
+
+  # ── 見張りが載っていない → 鳴る／載っている → 鳴らない ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_audit_watch_present{key="edr_dist", job="node", instance="node-exporter:9100"}'
+        values: '0x60'
+      - series: 'kizashi_drift_audit_watch_present{key="other", job="node", instance="node-exporter:9100"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: EDRAuditWatchMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              key: edr_dist
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "監査の見張り edr_dist が載っていません"
+              description: "`auditctl -l` に key=edr_dist のルールがありません。 rules.d に置いてあっても `augenrules --load` されていなければ効きません。 `sudo augenrules --load && sudo auditctl -l` で確かめる（deploy/auditd/）。"
+
+  # ── 初回から読めない（enabled の系列が一度も立たない）→ probe_ok=0 で 3 時間後に鳴る ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_audit_probe_ok{job="node", instance="node-exporter:9100"}'
+        values: '0x300'
+      - series: 'kizashi_drift_audit_last_run_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '0+60x300'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: EDRAuditProbeFailing
+        exp_alerts: []
+      - eval_time: 4h
+        alertname: EDRAuditProbeFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "カーネル監査の状態を 3 時間以上読めていません"
+              description: "`auditctl -s` を読めていません。この間、EDRKernelAuditDisabled と EDRAuditWatchMissing は**鳴りません**。 `journalctl -u edr-drift-check -n 50` の [audit] 行を見てください。"
+      # 走ってはいるので Stale は鳴らない（読めないのと走っていないのを分ける）
+      - eval_time: 4h
+        alertname: EDRAuditCheckStale
+        exp_alerts: []
+
+  # ── 読めている → ProbeFailing は鳴らない ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_audit_probe_ok{job="node", instance="node-exporter:9100"}'
+        values: '1x300'
+    alert_rule_test:
+      - eval_time: 4h
+        alertname: EDRAuditProbeFailing
+        exp_alerts: []
+
+  # ── 毎時測れている → Stale は鳴らない ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_audit_last_run_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '0+60x480'
+    alert_rule_test:
+      - eval_time: 8h
+        alertname: EDRAuditCheckStale
+        exp_alerts: []
+
+  # ── 測れなくなった（時刻が進まない）→ 3 時間＋15 分で鳴る ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_audit_last_run_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '0x300'
+    alert_rule_test:
+      - eval_time: 3h
+        alertname: EDRAuditCheckStale
+        exp_alerts: []
+      - eval_time: 3h30m
+        alertname: EDRAuditCheckStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "カーネル監査の状態が 3 時間以上測れていません"
+              description: "/var/lib/edr-drift/edr_audit.prom が 3h 30m 0s 更新されていません。この間、EDRKernelAuditDisabled は**鳴りません**。 `journalctl -u edr-drift-check -n 50` の [audit] 行を見てください。"

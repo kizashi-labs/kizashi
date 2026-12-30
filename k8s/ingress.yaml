@@ -4,7 +4,8 @@ metadata:
   name: edr-platform-ingress
   namespace: edr-platform
   annotations:
-    nginx.ingress.kubernetes.io/proxy-body-size: "50m"
+    # 設定バックアップの復元（サーバの上限 50MB）より少し上。ほかの要求はサーバが 10MB で断る。
+    nginx.ingress.kubernetes.io/proxy-body-size: "51m"
     nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
     nginx.ingress.kubernetes.io/ssl-redirect: "true"
     cert-manager.io/cluster-issuer: letsencrypt-prod
@@ -19,6 +20,14 @@ spec:
       http:
         paths:
           - path: /api/
+            pathType: Prefix
+            backend:
+              service:
+                name: server-api
+                port:
+                  number: 8080
+          # TAXII 2.1（/taxii2/…）は /api/ の外にある。サーバ側で認証つき。
+          - path: /taxii2
             pathType: Prefix
             backend:
               service:

@@ -2,9 +2,11 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -41,16 +43,26 @@ const iocAlertTitleMatch = `(a.title LIKE '` + IOCAlertTitlePrefixEN + `%' OR a.
 
 // IOCEntry represents a single indicator of compromise.
 type IOCEntry struct {
-	ID          string    `json:"id"`
-	Type        string    `json:"type"`
-	Value       string    `json:"value"`
-	Description string    `json:"description,omitempty"`
-	Severity    int       `json:"severity"`
-	IsActive    bool      `json:"is_active"`
-	AddedBy     *string   `json:"added_by,omitempty"`
-	AddedByName string    `json:"added_by_name,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID          string  `json:"id"`
+	Type        string  `json:"type"`
+	Value       string  `json:"value"`
+	Description string  `json:"description,omitempty"`
+	Severity    int     `json:"severity"`
+	IsActive    bool    `json:"is_active"`
+	AddedBy     *string `json:"added_by,omitempty"`
+	AddedByName string  `json:"added_by_name,omitempty"`
+	// MatchScope は照合する向き（migration 543）。"" は "any"。
+	// "source" は「攻撃してきた送信元」の一覧（Blocklist.de・CINS）で、宛先とは照合しない。
+	MatchScope string `json:"match_scope,omitempty"`
+	// FeedHost は取り込んだ配布元のホスト名（FeedHost(フィードURL)）。BulkInsert が
+	// feed_hosts（migration 556）に足す。手入力・ファイルの取り込みでは空のまま。
+	FeedHost string `json:"-"`
+	// TenantID は持ち主のテナント（migration 564）。nil は**全テナント共有**
+	// （運用者・脅威フィード）。テナントの管理者が足した IOC はそのテナントの行になり、
+	// そのテナントの端末の照合にだけ使われる（段階 1）。
+	TenantID  *string   `json:"tenant_id"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // IOCStore handles persistence of IOC entries.
@@ -90,6 +102,10 @@ func iocListWhere(iocType, search string, activeOnly bool) (string, []interface{
 	return where, args
 }
 
+// iocListOrder は idx_ioc_entries_created（migration 618）と同じ並び。変えると、1 ページ
+// ごとに表を全部読んで並べ直すことになる。
+const iocListOrder = " ORDER BY i.created_at DESC, i.id"
+
 func (s *IOCStore) List(ctx context.Context, iocType, search string, activeOnly bool, limit, offset int) ([]*IOCEntry, int, error) {
 	where, args := iocListWhere(iocType, search, activeOnly)
 	argIdx := len(args) + 1
@@ -109,10 +125,10 @@ func (s *IOCStore) List(ctx context.Context, iocType, search string, activeOnly 
 		SELECT i.id, i.type, i.value, COALESCE(i.description,''),
 		       i.severity, i.is_active, i.added_by::text,
 		       COALESCE(NULLIF(u.full_name,''), u.email, ''),
-		       i.created_at, i.updated_at
+		       i.created_at, i.updated_at, i.tenant_id::text
 		FROM ioc_entries i
 		LEFT JOIN users u ON u.id = i.added_by
-		`+where+fmt.Sprintf(" ORDER BY i.created_at DESC LIMIT $%d OFFSET $%d", argIdx, argIdx+1),
+		`+where+fmt.Sprintf(iocListOrder+" LIMIT $%d OFFSET $%d", argIdx, argIdx+1),
 		args...,
 	)
 	if err != nil {
@@ -127,7 +143,7 @@ func (s *IOCStore) List(ctx context.Context, iocType, search string, activeOnly 
 		if err := rows.Scan(
 			&e.ID, &e.Type, &e.Value, &e.Description,
 			&e.Severity, &e.IsActive, &addedBy, &e.AddedByName,
-			&e.CreatedAt, &e.UpdatedAt,
+			&e.CreatedAt, &e.UpdatedAt, &e.TenantID,
 		); err != nil {
 			continue
 		}
@@ -146,16 +162,21 @@ func (s *IOCStore) List(ctx context.Context, iocType, search string, activeOnly 
 // Insert adds a new IOC entry. Returns ErrDuplicate if the type+value already exists.
 func (s *IOCStore) Insert(ctx context.Context, e *IOCEntry) error {
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO ioc_entries (type, value, description, severity, is_active, added_by)
-		VALUES ($1, $2, $3, $4, $5, $6::uuid)`,
-		e.Type, e.Value, e.Description, e.Severity, e.IsActive, nilIfEmpty(e.AddedBy),
+		INSERT INTO ioc_entries (type, value, description, severity, is_active, added_by, tenant_id)
+		VALUES ($1, $2, $3, $4, $5, $6::uuid, $7::uuid)`,
+		e.Type, e.Value, e.Description, e.Severity, e.IsActive, nilIfEmpty(e.AddedBy), nilIfEmpty(e.TenantID),
 	)
 	return err
 }
 
 // Delete removes an IOC entry by ID.
-func (s *IOCStore) Delete(ctx context.Context, id string) error {
-	result, err := s.pool.Exec(ctx, "DELETE FROM ioc_entries WHERE id = $1", id)
+//
+// onlyTenant が空でなければ、そのテナントの行だけを消す（テナントの管理者が共有の
+// IOC やほかの行を消せないように。段階 1）。空なら RLS が見せる行のどれでも（運用者）。
+func (s *IOCStore) Delete(ctx context.Context, id, onlyTenant string) error {
+	result, err := s.pool.Exec(ctx,
+		"DELETE FROM ioc_entries WHERE id = $1 AND (NULLIF($2::text, '') IS NULL OR tenant_id = NULLIF($2::text, '')::uuid)",
+		id, onlyTenant)
 	if err != nil {
 		return err
 	}
@@ -165,13 +186,20 @@ func (s *IOCStore) Delete(ctx context.Context, id string) error {
 	return nil
 }
 
-// SetActive toggles the is_active flag.
-func (s *IOCStore) SetActive(ctx context.Context, id string, active bool) error {
-	_, err := s.pool.Exec(ctx,
-		"UPDATE ioc_entries SET is_active = $2, updated_at = NOW() WHERE id = $1",
-		id, active,
+// SetActive toggles the is_active flag. onlyTenant は Delete と同じ。
+// 当たる行が無ければ ErrNotFound（以前は 0 行でも成功と答えていた）。
+func (s *IOCStore) SetActive(ctx context.Context, id string, active bool, onlyTenant string) error {
+	result, err := s.pool.Exec(ctx,
+		"UPDATE ioc_entries SET is_active = $2, updated_at = NOW() WHERE id = $1 AND (NULLIF($3::text, '') IS NULL OR tenant_id = NULLIF($3::text, '')::uuid)",
+		id, active, onlyTenant,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // Check looks up a value across all active IOC entries of the given type.
@@ -247,7 +275,10 @@ func (s *IOCStore) Stats(ctx context.Context) (*IOCStats, error) {
 	return stats, nil
 }
 
-// BulkInsert inserts multiple IOC entries, skipping duplicates (ON CONFLICT DO NOTHING).
+// BulkInsert inserts multiple IOC entries. An existing value is left alone,
+// except that its match scope is widened, its feed host recorded, and — for an
+// entry that came from a feed (FeedHost set) — its last_seen and 30-day expiry
+// refreshed (below).
 // Returns the number of newly inserted rows.
 func (s *IOCStore) BulkInsert(ctx context.Context, entries []*IOCEntry) (int, error) {
 	if len(entries) == 0 {
@@ -261,16 +292,59 @@ func (s *IOCStore) BulkInsert(ctx context.Context, entries []*IOCEntry) (int, er
 
 	inserted := 0
 	for _, e := range entries {
-		ct, err := tx.Exec(ctx, `
-			INSERT INTO ioc_entries (type, value, description, severity, is_active, added_by)
-			VALUES ($1, $2, $3, $4, TRUE, $5::uuid)
-			ON CONFLICT (type, value) DO NOTHING`,
-			e.Type, e.Value, e.Description, e.Severity, nilIfEmpty(e.AddedBy),
-		)
+		var isNew bool
+		err := tx.QueryRow(ctx, `
+			INSERT INTO ioc_entries (type, value, description, severity, is_active, added_by, match_scope, feed_hosts,
+			                         first_seen, last_seen, expires_at, tenant_id)
+			VALUES ($1, $2, $3, $4, TRUE, $5::uuid, COALESCE(NULLIF($6::TEXT, ''), 'any'),
+			        CASE WHEN $7::TEXT = '' THEN '{}'::text[] ELSE ARRAY[$7::TEXT] END,
+			        CASE WHEN $7::TEXT = '' THEN NULL ELSE NOW() END,
+			        CASE WHEN $7::TEXT = '' THEN NULL ELSE NOW() END,
+			        CASE WHEN $7::TEXT = '' THEN NULL ELSE NOW() + INTERVAL '30 days' END,
+			        $8::uuid)
+			ON CONFLICT (tenant_id, type, value) DO UPDATE SET
+			    match_scope = CASE WHEN COALESCE(NULLIF($6::TEXT, ''), 'any') = 'any'
+			                       THEN 'any' ELSE ioc_entries.match_scope END,
+			    feed_hosts  = CASE WHEN $7::TEXT = '' OR $7::TEXT = ANY(ioc_entries.feed_hosts)
+			                       THEN ioc_entries.feed_hosts
+			                       ELSE array_append(ioc_entries.feed_hosts, $7::TEXT) END,
+			    last_seen   = CASE WHEN $7::TEXT = '' THEN ioc_entries.last_seen ELSE NOW() END,
+			    expires_at  = CASE WHEN $7::TEXT = '' OR ioc_entries.added_by IS NOT NULL
+			                       THEN ioc_entries.expires_at
+			                       ELSE NOW() + INTERVAL '30 days' END,
+			    is_active   = CASE WHEN $7::TEXT <> '' AND ioc_entries.added_by IS NULL
+			                            AND ioc_entries.expires_at IS NOT NULL AND ioc_entries.expires_at < NOW()
+			                       THEN TRUE ELSE ioc_entries.is_active END,
+			    updated_at  = NOW()
+			WHERE (ioc_entries.match_scope <> 'any' AND COALESCE(NULLIF($6::TEXT, ''), 'any') = 'any')
+			   OR $7::TEXT <> ''
+			RETURNING (xmax = 0)`,
+			// 既にある値は従来どおり触らない。ただし次は更新する:
+			//   - 「送信元だけ」で入っていた値が、宛先でも照合すべき一覧（C2 など）に
+			//     載ったら any に広げる —— 狭いまま残すとその一覧の検知を落とす
+			//   - 別の配布元に載ったら feed_hosts に足す（migration 556）—— 先に入れた
+			//     経路だけが出どころとして残ると、配布元ごとの条件で行を選り分けられない
+			//   - フィードに載っていたら（FeedHost あり）last_seen を今にし、期限を
+			//     30 日先へ延ばす。scheduler.FeedScheduler.upsertIOC と同じ「載り続ける
+			//     限り生きる」期限（migration 559）。以前はどちらも書かず、フィードから
+			//     消えた IOC も永久に有効のまま残った（2026-11-20 検証EC2: 期限なしで
+			//     有効な行が約 103 万。ThreatFox は 10-21 以降だれも更新していない
+			//     51.8 万行が有効だった）。失効した行がまた載れば有効に戻す
+			// 手入力の行（added_by あり）の期限には触らない —— 分析者が入れた IOC が
+			// たまたまフィードにも載ったからといって、30 日で失効させない。
+			// xmax = 0 は「この文で新しく入れた行」。更新した行は数えない。
+			e.Type, e.Value, e.Description, e.Severity, nilIfEmpty(e.AddedBy), e.MatchScope, e.FeedHost,
+			nilIfEmpty(e.TenantID),
+		).Scan(&isNew)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue // 既にあり、変えるものも無かった
+		}
 		if err != nil {
 			return inserted, fmt.Errorf("insert %s %s: %w", e.Type, e.Value, err)
 		}
-		inserted += int(ct.RowsAffected())
+		if isNew {
+			inserted++
+		}
 	}
 	return inserted, tx.Commit(ctx)
 }
@@ -310,15 +384,31 @@ func (s *IOCStore) TopHits(ctx context.Context, limit int) ([]IOCTopHit, error) 
 	//
 	// プレフィックスは IOCAlertTitlePrefixEN / JA に一本化した。生成側も
 	// この定数から title を組み立てるので、もう片方だけが変わることはない。
+	//
+	// **数えるのは alerts の側から始める。** 以前は有効な IOC を全部並べて
+	// alerts と結合していたので、IOC の件数（検証 EC2 で有効 189,139 件）だけ
+	// alerts を引き直し、1 回 15 分かかっていた（2026-12-11 実測、
+	// pg_stat_statements で 3 回・平均 922 秒）。逆プロキシは 60 秒で切るので、
+	// IOC 画面とファイルハッシュ画面には一度も結果が届かず、DB だけが読み続けていた。
+	// 直近 30 日の IOC アラートは数千件なので、題から値を取り出して先に数え、
+	// 有効な IOC だけを値の索引で引く。数え方（値と種別ごと・30 日・有効な IOC
+	// だけ）は以前と同じ。
 	rows, err := s.pool.Query(ctx, `
-		SELECT i.value, i.type, COUNT(DISTINCT a.id) AS hit_count, MAX(a.created_at) AS last_seen
-		FROM ioc_entries i
-		JOIN alerts a
-		  ON a.title = ANY (ARRAY[$2 || i.value, $3 || i.value])
-		WHERE i.is_active = true
-		  AND a.created_at >= NOW() - INTERVAL '30 days'
-		GROUP BY i.value, i.type
-		ORDER BY hit_count DESC
+		WITH hits AS (
+			SELECT CASE WHEN starts_with(a.title, $2)
+			            THEN substr(a.title, length($2) + 1)
+			            ELSE substr(a.title, length($3) + 1) END AS value,
+			       COUNT(*) AS hit_count, MAX(a.created_at) AS last_seen
+			FROM alerts a
+			WHERE a.created_at >= NOW() - INTERVAL '30 days'
+			  AND (starts_with(a.title, $2) OR starts_with(a.title, $3))
+			GROUP BY 1
+		)
+		SELECT h.value, i.type, h.hit_count, h.last_seen
+		FROM hits h
+		JOIN (SELECT DISTINCT value, type FROM ioc_entries WHERE is_active = true) i
+		  ON i.value = h.value
+		ORDER BY h.hit_count DESC, h.value
 		LIMIT $1`, limit, IOCAlertTitlePrefixEN, IOCAlertTitlePrefixJA)
 	if err != nil {
 		return nil, err

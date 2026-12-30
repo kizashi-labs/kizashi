@@ -14,7 +14,7 @@ spec:
   selector:
     {{- include "kizashi.componentSelectorLabels" (dict "root" . "component" "detection") | nindent 4 }}
   ports:
-    - name: grpc
-      port: {{ .Values.detection.service.grpcPort }}
-      targetPort: grpc
+    - name: metrics
+      port: {{ .Values.detection.service.metricsPort }}
+      targetPort: metrics
       protocol: TCP

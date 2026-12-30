@@ -49,6 +49,25 @@ WATCHDOG_BIN="${INSTALL_BIN_DIR}/edr-watchdog"
 # does not flag itself as tampered.
 SIDECAR_FILE="${CONFIG_DIR}/agent.sha256"
 
+# Staged-update leftovers the agent's self-updater keeps in the data directory.
+# They are moved aside (never deleted) whenever the binaries are swapped:
+#   - the watchdog applies .update-pending at startup WITHOUT checking the
+#     version, so a stale one overwrites the binary this script just installed
+#     with the old staged edr-agent.new;
+#   - a stale .update-attempts makes the updater refuse the next real update
+#     ("3 回試して中止"). On 2026-10-01 a manual swap left both behind and the
+#     endpoint logged that every hour for four days.
+# Same names the server installer drops (place_binaries in
+# server/internal/api/handlers/installer_linux_script.go);
+# agent/internal/installbinary/staged_files_test.go keeps the lists in sync.
+STAGED_UPDATE_FILES=(.update-pending .update-attempts edr-agent.new
+                     .watchdog-update-pending .watchdog-update-attempts edr-watchdog.new)
+# Only the agent's own — used when the binary is already current and the
+# watchdog is not being replaced.
+AGENT_STAGED_FILES=(.update-pending .update-attempts edr-agent.new)
+ASIDE_DIR=""
+MOVED_ASIDE=()
+
 WATCHDOG_SERVICE="edr-watchdog"
 LAUNCHD_LABEL="com.kizashi.edr"
 
@@ -177,6 +196,45 @@ The download may be corrupted or tampered with."
     step "Checksum verified: ${actual:0:16}..."
 }
 
+# ─── Staged-update leftovers ─────────────────────────────────────────────────
+# set_aside_staged NAME... moves each NAME present in CONFIG_DIR into
+# CONFIG_DIR/update-<UTC time>/ (a rename within one directory tree, so no
+# cross-device move). Returns non-zero instead of exiting so callers can roll
+# back first.
+set_aside_staged() {
+    local name base n
+    for name in "$@"; do
+        [ -e "${CONFIG_DIR}/${name}" ] || [ -L "${CONFIG_DIR}/${name}" ] || continue
+        if [ -z "$ASIDE_DIR" ]; then
+            base="${CONFIG_DIR}/update-$(date -u '+%Y%m%dT%H%M%SZ')"
+            ASIDE_DIR="$base"; n=2
+            # Never mix into (or overwrite) an earlier run's directory.
+            while ! mkdir -m 700 "$ASIDE_DIR" 2>/dev/null; do
+                if [ ! -e "$ASIDE_DIR" ] || [ "$n" -gt 100 ]; then
+                    warn "Cannot create ${ASIDE_DIR}"; ASIDE_DIR=""; return 1
+                fi
+                ASIDE_DIR="${base}-${n}"; n=$((n + 1))
+            done
+        fi
+        if ! mv "${CONFIG_DIR}/${name}" "${ASIDE_DIR}/${name}"; then
+            warn "Cannot move ${CONFIG_DIR}/${name} aside"; return 1
+        fi
+        MOVED_ASIDE+=("$name")
+        step "Set aside: ${name} -> ${ASIDE_DIR}/"
+    done
+    return 0
+}
+
+# restore_staged puts back what set_aside_staged moved (used on rollback, so
+# the endpoint returns to exactly the state it was in).
+restore_staged() {
+    local name
+    for name in "${MOVED_ASIDE[@]+"${MOVED_ASIDE[@]}"}"; do
+        mv -f "${ASIDE_DIR}/${name}" "${CONFIG_DIR}/${name}" || warn "Could not restore ${name} from ${ASIDE_DIR}"
+    done
+    MOVED_ASIDE=()
+}
+
 # ─── Service control ─────────────────────────────────────────────────────────
 stop_service() {
     if [ "$OS" = "linux" ]; then systemctl stop "$WATCHDOG_SERVICE"
@@ -215,7 +273,18 @@ main() {
 
     # Idempotent: skip the swap (and restart) if the agent is already current.
     if [ -f "$AGENT_BIN" ] && [ "$(sha256_of "$AGENT_BIN")" = "$(sha256_of "$tmp_agent")" ]; then
-        info "Agent binary is already up to date — nothing to do."
+        # The binary is current, but an earlier manual swap may have left the
+        # staged update and a stale sidecar behind (the 2026-10-01 case).
+        # Repair those; nothing needs a restart (the sidecar is read at startup).
+        section "Agent binary is already up to date — checking leftovers"
+        set_aside_staged "${AGENT_STAGED_FILES[@]}" || error "Could not move the staged update aside. Nothing else was changed."
+        if [ -f "$SIDECAR_FILE" ] && [ "$(tr -d '[:space:]' < "$SIDECAR_FILE")" != "$(sha256_of "$AGENT_BIN")" ]; then
+            printf '%s' "$(sha256_of "$AGENT_BIN")" > "$SIDECAR_FILE"
+            chmod 600 "$SIDECAR_FILE"
+            step "Repaired integrity sidecar: ${SIDECAR_FILE}"
+        fi
+        info "Agent binary is already up to date — no swap needed."
+        [ -n "$ASIDE_DIR" ] && printf "  Set aside: %s\n" "$ASIDE_DIR"
         exit 0
     fi
 
@@ -255,6 +324,16 @@ main() {
         step "Refreshed integrity sidecar: ${SIDECAR_FILE}"
     fi
 
+    if ! set_aside_staged "${STAGED_UPDATE_FILES[@]}"; then
+        warn "Could not move the staged update aside — restoring previous."
+        restore_staged
+        [ -f "$bak_agent" ]    && mv -f "$bak_agent"    "$AGENT_BIN"
+        [ -f "$bak_watchdog" ] && mv -f "$bak_watchdog" "$WATCHDOG_BIN"
+        [ -f "$bak_sidecar" ]  && mv -f "$bak_sidecar"  "$SIDECAR_FILE"
+        start_service || true
+        error "Update aborted; previous binaries restored."
+    fi
+
     section "Starting service"
     start_service
 
@@ -275,6 +354,7 @@ main() {
         [ -f "$bak_agent" ]    && mv -f "$bak_agent"    "$AGENT_BIN"
         [ -f "$bak_watchdog" ] && mv -f "$bak_watchdog" "$WATCHDOG_BIN"
         [ -f "$bak_sidecar" ]  && mv -f "$bak_sidecar"  "$SIDECAR_FILE"
+        restore_staged
         start_service || true
         error "Rolled back to previous binaries. Investigate before retrying."
     fi
@@ -282,6 +362,7 @@ main() {
     printf "\n${BOLD}${GREEN}Update complete.${NC}\n"
     printf "  Server:  %s\n" "$SERVER_URL"
     printf "  Agent:   %s\n" "$AGENT_BIN"
+    [ -n "$ASIDE_DIR" ] && printf "  Set aside: %s\n" "$ASIDE_DIR"
     if [ "$OS" = "linux" ]; then
         printf "  Verify:  journalctl -u %s -n 30 --no-pager\n\n" "$WATCHDOG_SERVICE"
     else

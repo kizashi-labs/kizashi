@@ -9,12 +9,12 @@ func TestAggregate(t *testing.T) {
 		want Mode
 	}{
 		{
-			// Platforms whose collectors never register (Windows/macOS today) must
-			// report nothing rather than "off", which would read as "no telemetry"
-			// for agents that are collecting fine over ETW/ESF.
-			name: "no sensors recorded reports nothing, not off",
+			// Nothing degraded reports "ok" — not "" (the server keeps a stale
+			// "failed" when it receives nothing) and not "off" (reads as "no
+			// telemetry" for agents collecting fine over ETW/ESF).
+			name: "no sensors recorded reports ok",
 			in:   map[string]SensorState{},
-			want: "",
+			want: ModeOK,
 		},
 		{
 			name: "all eBPF",

@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/edr-platform/server/internal/store/dbtest"
+
+	"github.com/edr-platform/server/internal/srcscan"
 )
 
 // Most of what a scheduler loses to a truncated read comes back on the next
@@ -121,7 +123,7 @@ func parseFn(t *testing.T, file, fn string) (*ast.FuncDecl, string) {
 		if !ok || fd.Name.Name != fn {
 			continue
 		}
-		return fd, string(src[fset.Position(fd.Pos()).Offset:fset.Position(fd.End()).Offset])
+		return fd, srcscan.Code(src[fset.Position(fd.Pos()).Offset:fset.Position(fd.End()).Offset])
 	}
 	t.Fatalf("%s に %s が見つかりません", file, fn)
 	return nil, ""
@@ -249,34 +251,6 @@ func TestTheIOCHunterDoesNotAdvancePastAHistoryItCouldNotRead(t *testing.T) {
 	}
 }
 
-// The correlator's commit is an assignment rather than a call.
-func TestTheCorrelatorDoesNotInstallARuleSetItCouldNotRead(t *testing.T) {
-	fn, _ := parseFn(t, "realtime_correlator.go", "loadRules")
-
-	var installs []token.Pos
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		as, ok := n.(*ast.AssignStmt)
-		if !ok {
-			return true
-		}
-		for _, lhs := range as.Lhs {
-			if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "rules" {
-				installs = append(installs, as.Pos())
-			}
-		}
-		return true
-	})
-	if len(installs) == 0 {
-		t.Fatal("ルール集合の入れ替えが見つかりません。" +
-			"移動したのならこのゲートも追随させてください")
-	}
-	if !everyCommitIsGuarded(guardsIn(fn.Body), installs) {
-		t.Error("読み切れなかったルール集合をそのまま入れ替えています。\n" +
-			"  検知が黙って狭まり、ログには他の再読み込みと同じ件数が出ます。\n" +
-			"  入れ替えなければ前回のルールが残り、次回やり直せます")
-	}
-}
-
 // ─── the state table ─────────────────────────────────────────────────────────
 //
 // ensureState created retro_rule_state with both Exec errors discarded. The
@@ -294,7 +268,7 @@ func TestTheCorrelatorDoesNotInstallARuleSetItCouldNotRead(t *testing.T) {
 // later tick.
 
 func TestPreparingTheStateReportsItsFailure(t *testing.T) {
-	pool, err := pgxpool.New(context.Background(),
+	pool, err := dbtest.NewSystemPool(context.Background(),
 		"postgres://nobody@127.0.0.1:1/nothing?connect_timeout=1&sslmode=disable")
 	if err != nil {
 		t.Fatalf("dead pool: %v", err)

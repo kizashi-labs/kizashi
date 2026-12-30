@@ -9,7 +9,23 @@
 
 package windows
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
+
+// authQueryMaxWindow は 1 回のクエリが遡る上限。
+//
+// run() の lastSeen は**イベントが来たときにしか進まない**。無人の端末では
+// 対象アカウントのログオンが何日も起きないため、窓 (time.Since(lastSeen)) は
+// 際限なく伸びる。実測 (2026-10-08, ENDPOINT-02) では最後のイベントから 1.6 日
+// 経っており、**10 秒ごとに 1.6 日分の Security ログを走査していた**。
+// ドメインコントローラなら致命的になる。
+//
+// 上限を掛けると、これより長く停止したあとの古いイベントは取れない。ただし
+// それは今でも同じである——エージェントを再起動すれば lastSeen は now-60s から
+// 始まり、それ以前は最初から取らない。1 時間はその既定より厳密に広い。
+const authQueryMaxWindow = time.Hour
 
 // authEventIDPredicate は収集対象の Windows Security イベントID。
 // 4624 ログオン成功 / 4625 ログオン失敗 / 4634 ログオフ / 4672 特権付与 /
@@ -47,6 +63,9 @@ const authEventIDPredicate = "EventID=4624 or EventID=4625 or EventID=4634 or Ev
 func buildAuthQuery(windowMillis int64) string {
 	if windowMillis < 1 {
 		windowMillis = 1
+	}
+	if max := authQueryMaxWindow.Milliseconds(); windowMillis > max {
+		windowMillis = max
 	}
 	return fmt.Sprintf(
 		`*[System[(%s) and TimeCreated[timediff(@SystemTime) <= %d]]]`,

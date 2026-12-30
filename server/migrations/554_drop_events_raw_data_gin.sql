@@ -1,0 +1,49 @@
+-- 554: events_raw の GIN 索引（raw_data jsonb_path_ops）を落とす
+--
+-- **どのコード経路からも使えない索引に、1,449 MB と毎挿入の維持費を払っていた。**
+--
+-- ── 測った内容（2026-11-18、検証 EC2。表 10 GB / 索引 7,193 MB / 6,726 万行）──
+--
+--   events_raw_data_idx   gin (raw_data jsonb_path_ops)   1,449 MB   走査 0 回
+--
+-- 0 回は**統計の起点から一度も**という意味である（`pg_stat_database.stats_reset`
+-- が空 = リセットされていない。データは 2026-08-20 から約 3 か月ぶん）。
+--
+-- ★**統計だけを根拠にしていない。** `jsonb_path_ops` が支えるのは封じ込め演算子
+-- `@>` だけで、コードが `raw_data` に対して出しているのは次の 2 つしかない:
+--
+--   e.raw_data->>'<鍵>'   ハンティング（internal/hunting/query_engine.go の
+--                         allowedFields）・UEBA・ほか大半
+--                         → **式の索引が別に必要。GIN は使えない**
+--   e.raw_data ? '<鍵>'   internal/cloudruntime/monitor.go:271
+--                         internal/memforensics/analyzer.go:217
+--                         → **`?` は jsonb_path_ops が支えていない**（jsonb_ops が必要）
+--
+-- `@>` は**実行される SQL に 1 つも無い**（grep して migration 469 の注記だけ）。
+--
+-- ── 469 の注記は古い ────────────────────────────────────────────────────
+--
+-- 469 のヘッダは「ハンティングが `raw_data @> '{...}'` を出し、barrier を外すと
+-- GIN の Index Cond になる」と 2026-09 の実測付きで書いている。**当時は本当
+-- だったが、query_engine は `->>` に変わっている。** 469 側にもその旨を足した。
+--
+-- ── 落とす範囲 ──────────────────────────────────────────────────────────
+--
+-- hypertable の親に対する DROP INDEX は、全チャンクの索引も落とす（14 チャンク、
+-- うち 8 つは圧縮済みで索引は 16 kB まで縮んでいる。残りが 1,449 MB の大半）。
+-- 新しいチャンクは親の索引定義から作られるので、**親から消せば以後も作られない。**
+--
+-- ── 戻し方 ──────────────────────────────────────────────────────────────
+--
+-- `raw_data @> '{...}'` を使う機能を足すなら、戻すのはこの 1 行:
+--
+--   CREATE INDEX events_raw_data_idx ON events_raw USING GIN (raw_data jsonb_path_ops);
+--
+-- ★**`?` を使うなら `jsonb_path_ops` では駄目**で、`USING GIN (raw_data)`
+-- （既定の `jsonb_ops`）が必要になる。上の 2 か所（cloudruntime / memforensics）は
+-- どちらも `?` なので、**この索引を戻しても速くならない。**
+--
+-- `server/internal/envcheck/events_gin_index_is_gone_test.go` が、`@>` を
+-- 足したときに「索引はもう無い」と気づけるようにしている。
+
+DROP INDEX IF EXISTS events_raw_data_idx;

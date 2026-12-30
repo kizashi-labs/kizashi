@@ -13,6 +13,9 @@ import (
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/mem"
+
+	"github.com/edr-platform/server/internal/agentstatus"
+	"github.com/edr-platform/server/internal/alertstatus"
 )
 
 // hostResources returns host CPU/memory/disk utilisation percentages via
@@ -73,7 +76,8 @@ func (h *DetailedHealthHandler) DetailedHealth(c *gin.Context) {
 		dbMsg = err.Error()
 		overallOK = false
 	}
-	dbLatency := time.Since(dbStart).Milliseconds()
+	// 手元の DB への ping は 1ms 未満なので、整数のミリ秒だと 0 になる。
+	dbLatency := roundTo2dp(float64(time.Since(dbStart).Microseconds()) / 1000.0)
 	poolStats := h.pool.Stat()
 	services["database"] = map[string]interface{}{
 		"status":            dbStatus,
@@ -131,10 +135,10 @@ func (h *DetailedHealthHandler) DetailedHealth(c *gin.Context) {
 	if !ReadOK(c, h.pool.QueryRow(ctx, `SELECT COUNT(*) FROM agents WHERE status='online'`).Scan(&cntAgents)) {
 		return
 	}
-	if !ReadOK(c, h.pool.QueryRow(ctx, `SELECT COUNT(*) FROM alerts WHERE status='open'`).Scan(&cntAlerts)) {
+	if !ReadOK(c, h.pool.QueryRow(ctx, `SELECT COUNT(*) FROM alerts al WHERE `+agentstatus.AlertNotOfGoneAgentSQL+` AND status='open'`).Scan(&cntAlerts)) {
 		return
 	}
-	if !ReadOK(c, h.pool.QueryRow(ctx, `SELECT COUNT(*) FROM incidents WHERE status NOT IN ('resolved','closed')`).Scan(&cntIncidents)) {
+	if !ReadOK(c, h.pool.QueryRow(ctx, `SELECT COUNT(*) FROM incidents WHERE status NOT IN (`+alertstatus.IncidentClosedSQL+`)`).Scan(&cntIncidents)) {
 		return
 	}
 	counts["agents_online"] = cntAgents

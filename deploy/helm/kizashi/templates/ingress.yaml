@@ -35,14 +35,18 @@ spec:
                 name: {{ include "kizashi.fullname" . }}-api
                 port:
                   number: {{ .Values.api.service.httpPort }}
-          # --- WebSocket / gRPC-Web upgrade path (if exposed via HTTP) ---
-          - path: /grpc/
+          # TAXII 2.1（/taxii2/…）は /api/ の外にある。サーバ側で認証つき。
+          # Prefix は要素単位なので /taxii2 と /taxii2/… の両方に当たる。
+          - path: /taxii2
             pathType: Prefix
             backend:
               service:
                 name: {{ include "kizashi.fullname" . }}-api
                 port:
-                  number: {{ .Values.api.service.grpcPort }}
+                  number: {{ .Values.api.service.httpPort }}
+          # /grpc/ の経路は外しました。api は gRPC を待ち受けないので、
+          # ここへ来た要求は api の 9090 で接続拒否になるだけでした。
+          # エージェントの gRPC は ingestion の 9091 へ mTLS で直接繋ぎます。
           # --- Frontend (catch-all; must be last) ---
           - path: /
             pathType: Prefix

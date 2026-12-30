@@ -1,0 +1,61 @@
+name: Skip CI Guard
+
+# PR のコミットメッセージに、CI を止める指示が紛れ込んでいないか見る。
+#
+# GitHub はコミットメッセージのどこかに `[skip ci]` 等があると、push と
+# pull_request のワークフローを 1 つも起動しない。件名でも本文でも、引用の
+# つもりの 1 か所でも同じ。#1694（2026-11-01）は v1.4.27 の経緯を説明する本文に
+# その文字列を引用し、PR でも main への push でも Docs Gate を含む検査が
+# 1 本も走らなかった。PR は Sync Guard だけ緑で「通った」ように見えた。
+#
+# ## なぜ pull_request_target なのか
+#
+# **止められる側（pull_request）に置くと、まさにこの事故のときに起動しない。**
+# pull_request_target は指示の対象外で、base 側（main）の定義で走る。
+#
+# ## PR の木は取らない
+#
+# pull_request_target は base の権限で走る。この検査は PR の木を checkout も
+# ダウンロードもせず、API から**コミットメッセージの文字列だけ**を受け取って
+# 照合する（scripts/skip_ci_guard.py）。checkout するのは base 側で、
+# この検査自身のコードはそこから来る。
+
+on:
+  pull_request_target:
+    branches: [main]
+    # edited: タイトルを書き換えたときも見直す（squash の件名になるため）
+    types: [opened, synchronize, reopened, edited]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  messages:
+    name: No commit message skips CI
+    runs-on: ${{ vars.CI_RUNNER_LIGHT || vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      # base 側（main）。PR の ref は指定しない。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+
+      # 照合が空振りしていないこと。壊れた検査は「指示はありません」と
+      # 言い続け、それは正しく見える。
+      - name: The guard still catches the #1694 shape
+        run: python3 -I scripts/skip_ci_guard_test.py
+
+      - name: PR commit messages and title carry no skip instruction
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -I scripts/skip_ci_guard.py

@@ -161,3 +161,36 @@ func TestProcessChainEngine_BaseProcess(t *testing.T) {
 		}
 	}
 }
+
+// chain-T1547.001 は名前のとおり Run キーへの書き込みでだけ鳴る。PowerShell から
+// reg.exe を起動しただけで鳴っていたので、2026-11-03 の ENDPOINT-02 の CI 計測で
+// `reg save HKLM\SAM`（T1003.002）が「Run キーの永続化」sev 8 として出ていた。
+func TestProcessChainEngine_RunKeyNeedsRunKey(t *testing.T) {
+	fires := func(childCmd string) bool {
+		e := NewProcessChainEngine()
+		e.Analyze("agent-run", 10, 0, "powershell.exe", "")
+		for _, h := range e.Analyze("agent-run", 11, 10, "reg.exe", childCmd) {
+			if h.RuleID == "chain-T1547.001" {
+				return true
+			}
+		}
+		return false
+	}
+	for _, cmd := range []string{
+		`reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v evil /d C:\Users\Public\evil.exe /f`,
+		`"C:\Windows\system32\reg.exe" ADD "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce" /v x /d c:\x.exe`,
+	} {
+		if !fires(cmd) {
+			t.Errorf("Run キーへの書き込みで鳴らない: %s", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		`"C:\Windows\system32\reg.exe" save HKLM\SAM C:\Users\x\AppData\Local\Temp\edrval_sam.hiv /y`,
+		`reg query HKLM\SYSTEM\CurrentControlSet\Services\WinDefend`,
+		``,
+	} {
+		if fires(cmd) {
+			t.Errorf("Run キーではない reg.exe で鳴っている: %q", cmd)
+		}
+	}
+}

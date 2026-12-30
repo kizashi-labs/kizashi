@@ -79,7 +79,8 @@ const (
 // 鍵は `パス:関数名` です。
 var backgroundFailedSites = map[string]string{
 	// ── 起動時（プロセス起動時に一度だけ。次の回はありません） ───────
-	"detection/alert_pipeline.go:Start":            catStartup,
+	"detection/alert_pipeline.go:Start": catStartup,
+	// 状態付き検知器の待機系の購読（台帳 P5-25、#2185）。作れなければ待機系は動かない。
 	"detection/alert_pipeline.go:ReloadSigmaRules": catStartup,
 	"notification/dispatcher.go:LoadChannels":      catStartup,
 	"notification/email_notifier.go:Start":         catStartup,
@@ -88,24 +89,33 @@ var backgroundFailedSites = map[string]string{
 	// #865 の監査ヘルパ 3 本: 要求処理の中から fire-and-forget で監査行を書く。
 	// 書けなくても要求は成立し、次の要求がまた書く。
 	"api/handlers/auth_handler.go:auditLoginFailed": catPerReq,
-	"api/handlers/users_handler.go:auditRoleChange": catPerReq,
+	// 役割を変える 3 経路が共有する（#2144 で auditRoleChange から移した）
+	"api/handlers/users_handler.go:recordRoleChange": catPerReq,
 
 	// ── イベントごと（呼び出し側は次のイベントです） ─────────────────
 	"detection/alert_pipeline.go:handleEvent":               catPerEvent,
 	"detection/alert_pipeline.go:createAlertFromCustomRule": catPerEvent,
+	"correlation/engine.go:findOpenIncident":                catPerEvent,
 	"detection/engine.go:runAIAnalysis":                     catPerEvent,
 	"detection/engine.go:monitorConsumerLag":                catPerEvent,
 	"detection/playbook_runner.go:Run":                      catPerEvent,
 	"ingestion/handler.go:publishEventBatch":                catPerEvent,
-	"notification/webhook.go:dispatch":                      catPerEvent,
-	"scheduler/realtime_correlator.go:handleAlertMessage":   catPerEvent,
+	// 処理した通の ID の記録（#2548）。端末 1 台のストリームの途中（数秒ごと）と
+	// 終わりに書く。途中の合図は EventStream の接続ごとの ticker で、プロセスの
+	// 周期の仕事ではない。通は処理済みなので、欠けるのは再接続先での重複の照合だけ。
+	// 戻り値は bool で誤りを運ばず、途中の書き足しは答える相手のいない goroutine。
+	"ingestion/batch_dedup.go:insertBatchIDs": catPerEvent,
+	"notification/webhook.go:dispatch":        catPerEvent,
 
 	// ── error を返す（呼び出し側が受け取ります） ─────────────────────
-	"detection/anomaly_detector.go:SaveBaselinesToDB":  catReturns,
-	"detection/custom_rules.go:compileRegexConditions": catReturns,
-	"detection/rules/rule_engine.go:Evaluate":          catReturns,
-	"store/alerts.go:SaveAlert":                        catReturns,
-	"store/alerts.go:autoInvestigateThreshold":         catReturns,
+	"detection/anomaly_detector.go:saveBaselineRows": catReturns,
+	// 端末のテナントを引けない（#2552）。handleEvent が誤りを受け取り、一時失敗として
+	// 再配信させる。件数は「ルールを当てられなかった」を外から見えるようにするため。
+	"detection/alert_pipeline.go:customTenant":           catReturns,
+	"detection/custom_rules.go:compileRegexConditions":   catReturns,
+	"detection/rules/rule_engine.go:EvaluateForTenantAt": catReturns,
+	"store/alerts.go:SaveAlert":                          catReturns,
+	"store/alerts.go:autoInvestigateThreshold":           catReturns,
 
 	// ── 仕組み ───────────────────────────────────────────────────────
 	"tick/tick.go:FailComponent": catMechanism,
@@ -119,13 +129,31 @@ var backgroundFailedSites = map[string]string{
 	// 済んでいて、応答もそれを答えています —— 残るのは記録で、
 	// それが書けたかどうかは別の話です。
 	"api/handlers/agents_handler.go:noteResponseAction": catPerReq,
-	"api/handlers/agents_handler.go:Heartbeat":          catPerReq,
-	"api/handlers/auth_handler.go:Login":                catPerReq,
-	"api/handlers/users_handler.go:UpdatePassword":      catPerReq,
+	// 届いたスキャン結果で元の指示の行を閉じる（#2621）。結果は記録済みなので端末には
+	// 200 を返す（断ると再送されて結果とアラートが重複する）。閉じられなかった指示の
+	// 行は期限切れで終わる。
+	"api/handlers/agents_handler.go:linkScanResult": catPerReq,
+	"api/handlers/agents_handler.go:Heartbeat":      catPerReq,
+	"api/handlers/auth_handler.go:Login":            catPerReq,
+	// refresh で古いトークンの失効を保存できなかった。このプロセスでは効いて
+	// いて新しいトークンも出すので 500 にはしない（応答に warning を書く。P1-29）
+	"api/handlers/auth_handler.go:Refresh":         catPerReq,
+	"api/handlers/users_handler.go:UpdatePassword": catPerReq,
+	// メールでの再設定の後、変更の要求（期限切れ・管理者の要求）を解く。
+	// 再設定そのものは済んでいるので 500 にはしない（UpdatePassword と同じ）。
+	"api/handlers/password_reset_handler.go:ConfirmReset": catPerReq,
 
 	// **要求は別のことを答えています。** 取り込みの応答はアラートの
 	// ことなので、端末の last_seen が書けなかったのは件数にだけ出ます。
 	"api/handlers/ingest_handler.go:upsertAgent": catPerReq,
+
+	// **他人の二要素を外したことの記録**です (2026-09-08)。解除そのものは
+	// 済んでいて、応答もそれを答えています。**記録だけが欠けても解除は
+	// 戻せません** —— 誰がいつ外したかを後から問えなくなるので、
+	// 件数には必ず出します。`noteResponseAction` と同じ形。
+	// 2026-12-16 から、ロック・解除とパスワード変更の強制（P3-1、#2470）も
+	// 同じ関数で残す（以前は auditMFAClear と別の関数で、分類が無いまま入った）。
+	"api/handlers/users_handler.go:auditAdminUserAction": catPerReq,
 
 	// ── イベントごと ─────────────────────────────────────────────────
 	"detection/engine.go:noteSuppressionHit": catPerEvent,
@@ -135,6 +163,18 @@ var backgroundFailedSites = map[string]string{
 	// いません ---アラートは通知が届かなくても画面に残り、定期実行は
 	// 人が見ていない。件数に出す以外に伝える手段がありません。
 	"notification/dispatcher.go:Notify": catPerEvent,
+	// **遮断そのもの**です (2026-09-03、#991)。連続失敗が続いたチャンネルへの
+	// 送信を止めた、という 1 回きりの事実で、送信 1 件ごとの失敗とは別ものです
+	// （送信側の失敗は Notify が数えています）。呼び出し元は Notify の
+	// ファンアウトの中で、ここも答える相手がいません —— **止めたことを
+	// 件数に出さないと、「通知が来ない」と「止めた」が外から区別できません。**
+	"notification/circuit.go:recordFailure": catPerEvent,
+	// **アラートのルーティング**です (2026-12-07、#2293)。どちらも通知 1 回の
+	// 中で起き、答える相手がいません（呼び手は Notify のファンアウト）。
+	// NewStoreRouter は読めないルール 1 本を外したこと、Decide は一致件数を
+	// 書けなかったこと。**既定へ落とした回は Notify 側（上）が数えます。**
+	"notification/routing.go:NewStoreRouter": catPerEvent,
+	"notification/routing.go:Decide":         catPerEvent,
 }
 
 // 実測 (2026-08-12): 58 か所 / 47 の宛先 → `correlation.upsertCase` で
@@ -154,9 +194,52 @@ var backgroundFailedSites = map[string]string{
 // `notification.Dispatcher.Notify` に 2 か所（全滅 / 一部失敗）。
 // センダーを作れなかった側 (`LoadChannels` = `notification_channels`) と
 // 分けてあるので、宛先は 1 つ増えて 2 か所になっています。
+// → **Webhook 設定の読み出しを報告し始めて 86 / 64** (2026-09-01、#884)。
+// 起動時に `webhook_configs` を読む経路が、Scan の失敗を握り潰し `rows.Err()` も
+// 見ていませんでした。`LoadConfigs` は配信先の集合を丸ごと差し替えるので、短い
+// 読み出しはその起動の間ずっと続く恒久的な欠落になります。**3 か所とも
+// `WireNoncore` の中**（Scan 失敗 / `rows.Err()` / クエリ失敗）なので、
+// 宛先は 64 のままです。
+// → **通知チャンネルの遮断を報告し始めて 87 / 65** (2026-09-03、#991)。
+// 資格情報を誤ったチャンネルが約 2 分おきに再試行を続け、相手のメール
+// サーバから送信元 IP をブロックされました。`recordFailure` は遮断した
+// ことそのものを 1 回だけ報告します。**送信の失敗（`Notify`）とは別の
+// 宛先**にしてあるのは、「届かない」と「こちらが止めた」で運用者のすべき
+// ことが違うからです。
+// → **管理者による MFA 解除の監査と、保存済み検索の実行回数を報告し始めて
+// 89 / 67** (2026-09-08)。どちらも**操作そのものは成功していて応答も
+// それを答えている**ので、欠けるのは記録だけです。前者は「誰が他人の
+// 二要素を外したか」、後者は「その検索が使われているか」で、**どちらも
+// 黙って落とすと後から問えなくなります。**
+// → **BAS の `simulateRun` を撤去して 87 / 65** (2026-10-16)。
+// 攻撃シミュレーションは一度も実装されておらず、この goroutine は
+// 何も実行せずに「完了・検知率 0%」と書いていました。**報告先が
+// いない失敗ではなく、報告すべき仕事が無かった**ということです。
+// → **パスワードの有効期限とメールでの再設定を報告し始めて 90 / 67**
+// (2026-11-04、migration 544)。期限切れで「変更を求める」を記録できなかった
+// とき（`Authenticate`、既に分類済み）と、メールで再設定した後に要求を解けな
+// かったとき（`ConfirmReset`）。どちらも要求そのものは成功しているので、
+// 欠けるのは記録だけです。
+// → **状態付き検知器の待機系の購読を報告し始めて 93 / 68**（2026-12-02、#2185）。
+// 起動時に api 側の ordered consumer を作れない・始められないとき（2 か所）。
+// 待機系は動かないので、server-detect が止まったときの穴が埋まらないことを外へ出す。
+// → **待機系のルールの読み直しを報告し始めて 94 / 69**（2026-12-03、P5-25 の残り）。
+// 起動時と rules.invalidate（ReloadSigmaRules）の読み直しで rules 表を読めないとき。
+// 5 分ごとの読み直しは tick.Run の中なので tick.FailComponent で数える（ここには来ない）。
+// → **起動時の版の記録で、記録済みかの確認が読めなかったことを報告し始めて 95 / 69**
+// （2026-12-04、P4-23）。宛先は既存の `RecordStartup`（要求ごと）。以前は読み捨てて
+// count=0 と読み、UNIQUE に断られた INSERT を「記録失敗」として報告していた。
+// → **相関エンジンが開いた事案を DB から読めないことを報告し始めて 100 / 72**
+// （2026-12-11、#2446）。アラート 1 件ごとに聞くので「イベントごと」。読めない間は
+// メモリで決めるので、続くと入れ替えのたびに事案を立て直す元の壊れ方に戻る。
+// → **ユーザー定義ルールのテナントを引けないこと（#2552）と、処理した通の ID を
+// 記録できないこと（#2548）を分類して 102 / 74**（2026-12-23）。どちらも分類の
+// 無いまま main に入っていた。どちらにも「回」は無い（理由は表の中）。
+// → **スキャン結果で指示の行を閉じられないこと（#2621）を分類して 103 / 75**
+// （2026-12-24）。これも分類の無いまま main に入っていた。
 const (
-	backgroundFailedCount = 34
-	backgroundFailedFuncs = 28
+	backgroundFailedCount = 47
+	backgroundFailedFuncs = 37
 )
 
 func TestEveryBackgroundFailedSiteIsClassified(t *testing.T) {
@@ -351,7 +434,7 @@ func backgroundFailedCallSites(t *testing.T) []bgSite {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		rel := filepath.ToSlash(strings.TrimPrefix(path, workerRoot+string(filepath.Separator)))
+		rel := strings.TrimPrefix(filepath.ToSlash(path), filepath.ToSlash(workerRoot)+"/")
 		if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
 			return nil
 		}

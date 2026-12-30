@@ -23,10 +23,12 @@ type fakeSender struct {
 	calls  atomic.Int32
 	err    error
 	typeID string
+	last   atomic.Pointer[AlertNotification] // 最後に受け取った通知（リンク先などを見る試験用）
 }
 
 func (f *fakeSender) Send(ctx context.Context, n *AlertNotification) error {
 	f.calls.Add(1)
+	f.last.Store(n)
 	return f.err
 }
 func (f *fakeSender) Type() string { return f.typeID }

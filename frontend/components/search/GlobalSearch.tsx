@@ -220,7 +220,7 @@ export function GlobalSearch({ open, onClose }: Props) {
 
       {/* Modal */}
       <div
-        className="relative w-full max-w-2xl bg-[#111827] border border-[#1e2d42] rounded-md shadow-falcon-modal overflow-hidden animate-slide-in"
+        className="relative w-full max-w-2xl bg-[#111827] border border-[#1e2d42] rounded-md shadow-kizashi-modal overflow-hidden animate-slide-in"
         onClick={e => e.stopPropagation()}
       >
         {/* Header with input */}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/edr-platform/server/internal/email"
 	"github.com/edr-platform/server/internal/license"
+	"github.com/edr-platform/server/internal/notification"
 	"github.com/edr-platform/server/internal/store"
 )
 
@@ -26,6 +27,7 @@ type CommercialDeps struct {
 	NATS         *nats.Conn
 	AlertStore   *store.AlertStore
 	AgentStore   *store.AgentStore
+	UserStore    *store.UserStore
 	LicenseMgr   *license.Manager
 	Mailer       *email.Sender
 	JWTSecret    string
@@ -39,6 +41,12 @@ type CommercialDeps struct {
 	AgentLatestURL      string
 	AgentLatestChecksum string
 	AgentBinDir         string
+
+	AgentRolloutStart string
+	AgentCanaryHosts  []string
+
+	// Notifier は通知チャンネル（台帳 P4-18）。公開版では使わない。
+	Notifier *notification.Dispatcher
 }
 
 // WireCommercial is a no-op in the open source edition.

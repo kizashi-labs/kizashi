@@ -1,43 +1,134 @@
 # gitleaks 設定 — EDR Platform
 #
-# CI の Security Scan (gitleaks-action@v2) が履歴全体を走査し 46 件を検出していたが、
-# 全て偽陽性（テストフィクスチャ・例示用プレースホルダ・ドキュメント・.env.example・
-# E2E 認証フィクスチャ）であることを確認済み。本番シークレットは含まれない
-# （実シークレットは .env に置かれ .gitignore 済み・コミット履歴なし）。
-#
+# 実シークレットは .env に置かれ .gitignore 済み・コミット履歴なし。
 # 恒常的に赤いシークレットスキャンは警告疲れを招き、本物の漏洩を見逃す原因になる。
 # 以下の allowlist で偽陽性を除外し、スキャンを意味のあるゲートとして機能させる。
+#
+# ★**`paths` に書いたものは、そのファイルが走査対象から丸ごと落ちる。**
+#
+# 「そのファイルの既知の偽陽性だけを許す」ではない。**以後そのファイルに
+# 入った本物も見ない。** `matchCondition = "AND"` を付けて `regexes` と
+# 併記しても変わらない（gitleaks 8.30.1 で実測）。
+#
+# **だから、ファイル単位ではなく値の形（`regexes`）で除外する。**
+# 形で除外すればファイルは走査され続け、同じファイルに入った新しい秘密は落ちる。
+#
+# 経緯:
+#   #1720  `docs/.*\.md$` と `sdk/.*` を外した（ops 手順書が盲点だった）
+#   この PR  `_test\.go$`・`\.test\.ts$`・`\.spec\.ts$`・`.env.example`・管理画面 4 本を
+#           外した。**1,605 ファイルが走査外で、そのうち偽陽性を持つのは
+#           16 ファイル 27 件だけだった** —— 約 1,590 ファイルは守るものが
+#           無いのに見ていなかった。
+#
+# ★**履歴も測ること。** 木だけ見て `.env.example` を「検出 0 件の空振り」と
+# 書きかけたが、走査から repo 直下が漏れていただけで実際には 1 件あった。
+# さらに `dockerconfig_test.go` は**現在の木に無く履歴にだけ**在る。
+# 日次の gitleaks-full.yml は全履歴を見るので、**消えたファイルの値も要る**。
+#
+# ★**この repo では secret scanning / push protection が使えない。**
+# private かつ個人アカウントなので GitHub Secret Protection の対象外で、
+# 2026-11-02 に設定画面で節そのものが無いことを確認した。
+# **後ろで受け止めるものが無いので、ここが唯一の門。** 盲点を安易に増やさないこと。
+#
+# ── 新しいテストを書く人へ ────────────────────────────────────────────
+# **テストファイルも走査されます。** 固定値の鍵・トークンを置くときは、下の
+# 「明らかに偽物と分かる形」に合わせてください（`test…` 始まり、`YOUR_…`、
+# 末尾を `...` で省略した JWT）。合っていれば自動で除外されます。
+# 合わない値を足すとゲートが鳴ります —— **鳴ったら値の方を直すのが先**で、
+# ここに行を足すのは最後の手段です。手元で先に見るには:
+#   git config core.hooksPath .githooks
 
 title = "EDR Platform gitleaks config"
 
 [extend]
-# gitleaks 標準ルールセットを継承（独自ルールは追加せず除外のみ定義）
 useDefault = true
 
-[allowlist]
-description = "テスト・フィクスチャ・例示・ドキュメントに含まれるプレースホルダ認証情報（本番シークレットではない）"
-# パスは正規表現。コミットされたファイルパスに対してマッチ。
-paths = [
-  # テストコード（Go / TS）— サンプル鍵・トークンを含む
-  '''_test\.go$''',
-  '''\.test\.ts$''',
-  '''\.spec\.ts$''',
-  # E2E 認証フィクスチャ（テスト用に発行された使い捨て JWT）
-  '''frontend/e2e/\.auth/.*\.json$''',
-  # 例示・テンプレート
-  '''(^|/)\.env\.example$''',
-  # ドキュメント（curl 例・API キー例を本文に掲載）
-  '''(^|/)docs/.*\.md$''',
-  '''(^|/)sdk/.*''',
-  # 管理画面の例示ページ — 表示用コードスニペット内のサンプル認証情報
-  # （API ドキュメント・エンロール手順・コネクタ設定例など）
-  '''frontend/app/admin/log-sources/page\.tsx$''',
-  '''frontend/app/admin/api-docs/page\.tsx$''',
-  '''frontend/app/admin/enrollment/page\.tsx$''',
-  '''frontend/app/admin/taxii/page\.tsx$''',
-  '''frontend/app/admin/oncall/page\.tsx$''',
-  '''frontend/app/admin/webhooks/page\.tsx$''',
-  '''frontend/app/admin/guide/page\.tsx$''',
-  '''frontend/app/admin/log-forwarding/page\.tsx$''',
-  '''frontend/app/admin/service-accounts/page\.tsx$''',
+# ── ファイル単位の除外（★そのファイルは以後まったく走査されない）─────────
+[[allowlists]]
+description = "E2E の認証フィクスチャ。auth setup が毎回発行し直すので値が固定されない"
+# **ここだけが残ったファイル単位の除外。** 他はすべて値の形に移した。
+paths = ['''frontend/e2e/\.auth/.*\.json$''']
+
+# ── 値の形での除外（ファイルは走査され続ける）──────────────────────────
+[[allowlists]]
+description = "末尾を ... で省略した例示 JWT（API ドキュメント画面・SDK ガイドなど）"
+# リテラルの `...` が「省略した例」の印。本物の JWT はこう終わらない。
+regexes = ['''^eyJ[A-Za-z0-9_\-]{3,60}\.\.\.$''']
+
+[[allowlists]]
+description = "明らかに偽物と分かる形（test… 始まり・YOUR_… の穴埋め）"
+# **慣習として維持する。** 新しいテストもこの形に合わせれば自動で除外され、
+# ゲートを鳴らさずに済む。本物の鍵がこの形で始まることはまず無い。
+regexes = [
+  '''^test[A-Za-z0-9_-]*$''',
+  '''^YOUR_[A-Z0-9_]+$''',
+]
+
+[[allowlists]]
+description = "個別の固定値（値が変われば当たらなくなり、ゲートが鳴って一緒に直せる）"
+regexes = [
+  # 端末登録の固定 UUID（installerCommands.test.ts / installer_mtls_test.go）
+  '''^3f1c2a9e\-7b4d\-4e21\-9c0a\-5d6e7f8a9b0c$''',
+  # SDK / API キーの見本。`edr_` は本物の接頭辞でもあるので、形ではなく値で許す
+  '''^edr_test_key_abc123$''',
+  '''^edr_abcd1234567890abcdef1234567890abcdef1234567890abcdef1234567890$''',
+  '''^edr_live_x+\.*$''',
+  # TAXII の curl -u 例
+  '''^"username:api\-key"$''',
+  # 連番と分かる見本
+  '''^0123456789abcdef0123456789abcdef\-test$''',
+  '''^abcdefgh1234$''',
+  # 真偽値の env 行を generic-api-key が誤検出している（.env.example）
+  '''^WAZUH_SKIP_TLS=true$''',
+  # base64 で "alice:ghp_test"。**現在の木には無く履歴にだけ在る**
+  # （server/internal/updater/dockerconfig_test.go、2026-04-23 に削除済み）。
+  # 日次の gitleaks-full.yml は全履歴を見るので、消えたファイルでも要る
+  '''^YWxpY2U6Z2hwX3Rlc3Q=$''',
+  # Go のパッケージパスを generic-api-key が誤検出している
+  '''^internal/scheduler$''',
+  # E2E が使う固定 JWT（change-password.spec.ts）
+  '''^eyJhbGciOiJIUzI1NiJ9\.eyJ1c2VyX2lkIjoiYWRtaW4iLCJyb2xlIjoiYWRtaW4ifQ\.dummy$''',
+  # base64 で "this is a test token for Android FCM…"（push_tokens_pure_test.go）
+  '''^dGhpcyBpcyBhIHRlc3QgdG9rZW4gZm9yIEFuZHJvaWQgRkNNIHB1c2ggbm90aWZpY2F0aW9ucw==$''',
+  # ベンダー公開鍵の SHA-256 指紋（docs/ops/初回インストールの帯域外検証.md）。
+  # 秘密ではない。鍵が替われば当たらなくなり、手順書と一緒に直せる
+  '''^27f56154e3334484bc4d27fff14d76bf9e977fd9724ecbf2557995693bb648db$''',
+]
+
+# ── 現在の木には無く、履歴にだけ在る値 ─────────────────────────────────
+# ★**allowlist を狭めたら、木だけでなく履歴も測ること。** #1720 と #1728 が
+# `paths` を `regexes` に移したとき、**木は「既知 5 件 → 0 件」まで確かめた**
+# が、同じファイルの**過去の版には別のモック値**が入っていた。日次の
+# `gitleaks-full.yml` は全履歴を見るので、そこで 20 件が出続けた。
+#
+# 実測 (2026-11-09): `gitleaks-full` は **2026-11-02 から 8 日間、一度も
+# 緑になっていなかった**（#1720 13:38 / #1728 15:23 のマージ当日から）。
+# 内訳は frontend の管理画面 5 本で 19 件、docs の手順書で 1 件 ——
+# **全部が誤検知**で、本物の秘密は 1 つも無かった。
+#
+# 値はどれも「明らかな作り物」だが、既存の慣習（`test…` 始まり・`YOUR_…`）に
+# 合っていないので当たらなかった。**過去の版は書き換えられない**ので、
+# ここで値ごとに許す（値が変われば当たらなくなり、ゲートが鳴って一緒に直せる）。
+[[allowlists]]
+description = "管理画面のモックデータと、手順書が引用した PEM ヘッダ（いずれも履歴にのみ在る）"
+regexes = [
+  # 端末登録のモックトークン 5 種（frontend/app/admin/enrollment/page.tsx、2026-03-19 の版）
+  '''^enroll-tok-[A-Za-z0-9]{20}$''',
+  # ログ取り込み元のモックトークン 3 種（log-sources/page.tsx、03-19 / 03-27 / 04-08 の版）
+  '''^ls_(prod|fw|siem)_[A-Za-z0-9]{26,32}$''',
+  # 連番と分かるモック UUID（log-forwarding/page.tsx）
+  '''^a1b2c3d4-e5f6-7890-abcd-ef1234567890$''',
+  # オンコール連携のモックキー 2 種（oncall/page.tsx）。英字の並びが連番・逆順
+  '''^R01ABCDEFGHIJKLMNOP1234$''',
+  '''^opsX9Y8Z7W6V5U4T3S2R1Q0P$''',
+  # モックの署名シークレット（webhooks/page.tsx）
+  '''^secret-key-abc123$''',
+  # Slack の文書に載っているプレースホルダそのもの（webhooks/page.tsx）
+  '''^https://hooks\.slack\.com/services/T0{8}/B0{8}/X{24}$''',
+  # ★手順書が **鍵の書式を説明するために引用した** PEM のヘッダ
+  #（docs/ops/リリース署名手順.md の「形式」欄、2026-09-28 の版）。
+  # ヘッダの直後がバッククォート ＝ Markdown のインラインコードが閉じている、
+  # つまり **本体の base64 が続いていない**。本物の鍵はこの形にならないので、
+  # 文章が書き換わっても効き、本物を見逃さない。
+  '''^-----BEGIN [A-Z ]+PRIVATE KEY-----`''',
 ]

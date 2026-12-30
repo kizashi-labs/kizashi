@@ -16,6 +16,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/net/proxy"
+
+	"github.com/edr-platform/server/internal/urlredact"
 )
 
 // ransomware.live の victims.json エントリ形式
@@ -106,7 +108,7 @@ func (s *DarkWebScheduler) sendUrgentAlert(ctx context.Context, title, descripti
 			resp.Body.Close()
 			slog.Info("DarkWebScheduler: Slack緊急通知を送信しました", "title", title)
 		} else {
-			fail(ctx, err, "DarkWebScheduler: Slack緊急通知に失敗しました")
+			fail(ctx, urlredact.Err(err), "DarkWebScheduler: Slack緊急通知に失敗しました")
 		}
 	}
 	if s.webhookURL != "" {
@@ -141,6 +143,7 @@ func (s *DarkWebScheduler) Run(ctx context.Context) {
 		slog.Info("DarkWebScheduler: 無効です。有効にするには DARKWEB_MONITOR_ENABLED=true を設定してください（既定は無効。有効化すると ransomwatch / ransomware.live へ外向き通信が発生します）")
 		return
 	}
+	register("darkweb_scheduler", 24*time.Hour)
 	slog.Info("DarkWebScheduler: 開始", "tor_proxy", s.torProxy)
 
 	// 起動直後に両方実行
@@ -334,8 +337,13 @@ func (s *DarkWebScheduler) checkPostMatches(ctx context.Context) {
 				// 両者は永久に一致せず、重複チェックが常に false になっていた。
 				// スケジューラは定期実行されるため、同じ被害について実行のたびに
 				// 検知行・アラート・緊急通知 (Slack/Webhook/メール) が作られ続ける。
+				//
+				// 読めなかったときに「まだ無い」と読むと、DB が不調な間じゅう
+				// 同じ被害について緊急通知を出し直す（P4-23）。この回の照合を
+				// 打ち切って記録する。次の周期で同じ投稿をもう一度見るので、
+				// 通知は遅れるが失われない。
 				var exists bool
-				_ = s.pool.QueryRow(ctx,
+				if err := s.pool.QueryRow(ctx,
 					`SELECT EXISTS(
 						SELECT 1 FROM darkweb_findings
 						WHERE source = 'ransomwatch_posts'
@@ -343,7 +351,11 @@ func (s *DarkWebScheduler) checkPostMatches(ctx context.Context) {
 						  AND monitor_value = $2
 						  AND title = $3
 					)`, g.Name, m.value, alertTitle,
-				).Scan(&exists)
+				).Scan(&exists); err != nil {
+					fail(ctx, err, "darkweb: 検知の重複確認を読めません。この回の照合を打ち切り、次の周期で見直します",
+						"group", g.Name)
+					return
+				}
 				if exists {
 					continue
 				}
@@ -473,9 +485,10 @@ func (s *DarkWebScheduler) buildTorDialer() (proxy.Dialer, error) {
 // SOCワークキュー・アラート一覧から確認できるようになる。
 func (s *DarkWebScheduler) createAlert(ctx context.Context, title, description string, severity int) {
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO alerts (severity, status, title, description, mitre_technique, tenant_id)
-		VALUES ($1, 'open', $2, $3, 'T1486',
-			COALESCE((SELECT id FROM tenants LIMIT 1), '00000000-0000-0000-0000-000000000001'))
+		INSERT INTO alerts (rule_key, severity, status, title, description, mitre_technique, tenant_id, source)
+		VALUES ('detector:darkweb_ransomware_leak', $1, 'open', $2, $3, 'T1486',
+			COALESCE((SELECT id FROM tenants LIMIT 1), '00000000-0000-0000-0000-000000000001'),
+			'darkweb')
 		ON CONFLICT DO NOTHING`,
 		severity, title, description,
 	)
@@ -583,9 +596,10 @@ func (s *DarkWebScheduler) syncRansomwareLive(ctx context.Context) {
 				continue
 			}
 
-			// 重複チェック
+			// 重複チェック。読めなかったら「まだ無い」と読まずに、この回を
+			// 打ち切って記録する（P4-23。上の checkPostMatches と同じ）。
 			var exists bool
-			_ = s.pool.QueryRow(ctx,
+			if err := s.pool.QueryRow(ctx,
 				`SELECT EXISTS(
 					SELECT 1 FROM darkweb_findings
 					WHERE source = 'ransomware_live'
@@ -593,7 +607,11 @@ func (s *DarkWebScheduler) syncRansomwareLive(ctx context.Context) {
 					  AND monitor_value = $2
 					  AND title = $3
 				)`, v.GroupName, m.value, v.PostTitle,
-			).Scan(&exists)
+			).Scan(&exists); err != nil {
+				fail(ctx, err, "darkweb: ransomware.live の重複確認を読めません。この回の同期を打ち切り、次の周期で見直します",
+					"group", v.GroupName)
+				return
+			}
 			if exists {
 				continue
 			}

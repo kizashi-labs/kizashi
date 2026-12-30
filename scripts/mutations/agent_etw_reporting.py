@@ -119,7 +119,7 @@ RUN = ('TestEveryETWSensorReportsItsStartFailure|TestTheFailureIsRecordedAsFaile
        'TestMacSensorFailuresAreReported|TestTheMacDegradationIsFailedNotOff|'
        'TestAFailedSensorIsNotSwallowed|TestFailedOutranksPoll|'
        'TestDisabledSensorsAreStillIgnored|TestOnlyFailedSensorsReportFailed|'
-       'TestNothingRegisteredIsStillUnreported|TestTheReasonSurvives|'
+       'TestNothingRegisteredReportsOK|TestFailedThenForgottenReportsOK|TestTheReasonSurvives|'
        'TestAggregate|TestEveryETWSensorReportsItsStartFailure')
 
 HARNESS = Harness(

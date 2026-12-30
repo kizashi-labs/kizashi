@@ -1,0 +1,21 @@
+# 1 日 1 回。止まっていた間の分は起きたときに 1 回だけ取り返す（Persistent=true）。
+#
+# ★**毎日なのは、今まで入っていた cron が毎日だったから。** 検証 EC2 には
+# 2026-10 以前から `0 4 * * * docker builder prune -af --filter until=48h` が
+# 入っていて、毎日ちゃんと回収していた（最大 8.37GB/日）。足りなかったのは
+# 間隔ではなく**量の上限**なので、間隔は変えない（本体の冒頭に実測を置いた）。
+# 週 1 回に伸ばすと、今より悪くなる。
+#
+# 04:17 UTC は、今までの cron の 04:00 の枠を引き継いだもの。分を 0 にしないのは、
+# ほかの timer と同じ分に集まらせないため（CLAUDE.md の時刻の作法）。
+# 焼きが重なると load average が上がり、焼き 12 分が 35 分に伸びる（2026-11-20 実測）。
+[Unit]
+Description=EDR ビルドキャッシュの剪定を 1 日 1 回
+
+[Timer]
+OnCalendar=*-*-* 04:17:00 UTC
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

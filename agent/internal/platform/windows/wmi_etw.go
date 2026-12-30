@@ -9,8 +9,8 @@ import (
 	"strconv"
 	"strings"
 
-	etw "github.com/0xrawsec/golang-etw/etw"
 	"github.com/edr-platform/agent/internal/collector"
+	etw "github.com/edr-platform/agent/internal/platform/windows/etw"
 )
 
 const (

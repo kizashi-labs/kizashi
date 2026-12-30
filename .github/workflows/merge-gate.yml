@@ -25,8 +25,15 @@ name: Merge Gate (番号の衝突)
 #    変更では起動しません。こちらは常に走るので、**docs のみの push でも
 #    main が赤くなったことがその場で分かります**。
 #
-# 2. radar — main への push でだけ走り、**開いている PR 全部**を新しい main と
-#    突き合わせます。「先にマージされた側が、後続の PR と衝突していないか」を
+# 2. radar — **開いている PR 全部**を、2 つの相手と突き合わせます。
+#
+#    (a) 新しい main と（main への push が起点）
+#    (b) **開いている PR 同士と** —— main を見ても分からない衝突があるためです。
+#        2 つの PR が同じ番号を掴んでいるとき、どちらも「main には無い」ので
+#        (a) だけでは両方緑になります。radar が赤くなるのは 1 つ目が
+#        マージされた後＝**1 手遅れ**でした（実測: 2026-09-14 に #1129 と
+#        #1150 が揃って 480 を掴んだまま並んでいた）。(b) はこれを
+#        マージ前に出します。「先にマージされた側が、後続の PR と衝突していないか」を
 #    マージ前に知るための唯一の経路です。ブロックはできません（それには
 #    ブランチ保護が要る）。できるのは、2 つ目をマージする前に赤で知らせる
 #    ことだけです。radar が赤いときの意味は「main が壊れている」ではなく
@@ -49,23 +56,69 @@ permissions:
   pull-requests: read
 
 # 権限は read のみで副作用が無いため、先行する実行は打ち切ってよい。
+# ★**main への push では打ち切らない。**
+#
+# `group` は workflow+ref なので、main では ref が常に同じ ——
+# **次のマージが前のマージの判定を必ず殺す**。PR なら後から来た実行が
+# 同じ内容を測り直すので判定は失われないが、**main のコミットは
+# それぞれが最後の判定機会**で、打ち切られたら二度と測られない。
+#
+# 実測 (2026-09-09〜14 の ci.yml / main): **60 回中 16 回 (27%) が cancelled**。
+# 9/13 は 11 回中 5 回 (45%)。稀な事故ではなく常態だった。
+# 実害も出ている —— #1125 はマージ時の CI を #1152 の push に追い越されて
+# cancelled になり、**誰も赤を見ないまま main が半日赤いまま**になった
+# (復旧は #1156、7 件の修正)。
+#
+# PR 側は従来どおり打ち切る。同じブランチへの push は頻繁で、
+# 予算への影響が大きいため（2026-09-13 に 3 回使い切っている）。
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # ★**main では group そのものを分ける。**
+  #
+  # `cancel-in-progress: false` が守るのは**実行中**の run だけ。**待機中
+  # (pending) の run は、同じグループに新しい run が来ると打ち切られる**
+  # （GitHub の仕様）。ジョブがまだ 1 つも作られていない run はここに該当する。
+  #
+  # 実測 (2026-09-15, #1158 の効果測定):
+  #   97ba3ce9 の CI  15:12:41 作成 → ジョブ 0 件のまま 10 分 → 15:22:46 打ち切り
+  #   2e9a4618 の CI  15:22:45 作成                        ← 1 秒違い
+  # 同じ 15:12:41 に Workflow Lint / Docs Gate / Merge Gate は
+  # ランナーを得て 1〜2 分で success。**予算ブロックではない。**
+  #
+  # #1158 で cancel-in-progress を式にしたが、待機中の run には効かなかった。
+  # group に sha を入れれば main の push は 1 コミットずつ別グループになり、
+  # 待機列で competing しない。PR は従来どおり 1 グループにまとまる。
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   consistency:
     timeout-minutes: 10
     # ↓ ブランチ保護が使えるプランに移った場合、必須に指定するのはこの名前です。
     name: Cross-PR consistency (migration / debt ledger)
-    runs-on: ubuntu-latest
+    # 予算ブロック中はリポジトリ変数 CI_RUNNER にセルフホストのラベルを入れて
+    # 退避する（deploy/ci-runner/README.md）。空に戻せば GitHub ホストに戻る。
+    # ★**ここは軽量ランナーへ移せない。** 一度試して戻した（実測 2026-10-27）:
+    #
+    #   Set up Go          4 分 00 秒（軽量ランナーに Go のキャッシュが無い）
+    #   検査そのもの        6 分 経過して終わらず、job の timeout 10 分で cancelled
+    #
+    # 重いランナーでは同じ job が **40 秒**で終わる。差は Go の
+    # ビルドキャッシュで、`actions/setup-go` を足しても埋まらない。
+    # 移すなら先にキャッシュを用意すること。**時間の節約も 5% 程度**しか
+    # 無いので、割に合わない（Targeted checks 中央値 1034 秒 /
+    # Mutation Harness 665 秒 が時間の大半）。
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: server/go.mod
+          # セルフホストではキャッシュの保存（Post Set up Go）が回線で 15 分を超え、
+          # 検査は緑なのにジョブが cancelled になった（2026-09-29 実測）。
+          # ランナーのボリュームにキャッシュがあるので、そちらでは使わない。
+          cache: ${{ vars.CI_RUNNER == '' }}
 
       # DB もサービスコンテナも不要。-run で実行を絞るだけなので、
       # パッケージのコンパイルは通常どおり行われる（コンパイルに DB は要らない）。
@@ -90,16 +143,88 @@ jobs:
     if: >-
       github.event_name == 'pull_request' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main')
-    runs-on: ubuntu-latest
+    # 予算ブロック中はセルフホストへ退避する（deploy/ci-runner/README.md）。
+    # このジョブは Go をビルドしない軽いものなので、CI_RUNNER_LIGHT（軽量ランナー）を
+    # 先に見る。重いジョブの後ろで何十分も待たないため（2026-10-22、キュー 29 本）。
+    runs-on: ${{ vars.CI_RUNNER_LIGHT || vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      # 開いている PR が「追加/リネームした」migration ファイルの番号を集め、
-      # いま main に在る番号と突き合わせる。PR の差分はマージベース基準なので、
-      # 「PR が追加した番号が既に main にも在る」= 衝突である。
+      # ★**作業ツリーが在ることを確かめる。**
       #
-      # 判定できないときは必ず「衝突なし」ではなく **落ちる** 側に倒す
-      # （取りこぼして緑になるより、余分に赤いほうがまし）。
+      # 実測 (2026-10-27, このジョブと同じ軽量ランナー edr-ci-light):
+      # **`actions/checkout` が success を報告したのに作業ツリーが空だった**
+      # （`.git` は無傷、`git ls-files` は全パスを挙げるのにディスクには無い）。
+      # 同じランナーの `Workflow Lint` と `Gitleaks` が丸一日この状態で落ち続けた。
+      #
+      # ── このジョブが「衝突 0 件」と誤報しないことは確かめた（2026-10-27）──
+      #
+      # radar は main 側の番号を `git ls-tree`（オブジェクト DB）で読み、PR 側を
+      # `gh api` で読む。**どちらも作業ツリーを見ない。** 作業ツリーに依存するのは
+      # `scripts/migration_collision_radar.py` 自身がディスクに在ることだけで、
+      # 無ければ `python3` が終了コード 2 を返す —— これは radar の
+      # 「2=判定できない」と同じ番号で、下のステップはそれを落とす側に倒す。
+      # **空ツリーでも緑にはならない。**
+      #
+      # それでも床を置く理由は、**読めるかどうか**。2 は「python3 がファイルを
+      # 開けなかった」でも「gh が読めなかった」でも同じ 2 で、ログに出るのは
+      # `can't open file` の 1 行だけ。原因がランナーの空ツリーだと分かるまでに、
+      # この repo では 3 セッションを使っている。ここで名指しして落とす。
+      #
+      # ★**この床は YAML に直書きする。** 判定を `scripts/` に置くと、守りたい
+      # 障害のときに**判定自身がディスクから消えている**（まさに radar の
+      # スクリプトがそうなった）。「判定を 2 か所に置かない」という下の注記の、
+      # 意図した例外。
+      #
+      # skip-worktree の本数も出す。**この床の初回の実行で原因が確定した**
+      # （2026-10-27 07:56Z, job 122072163130）: 欠けた 4436 本と
+      # skip-worktree の 4436 本が完全に一致した ＝ sparse-checkout が index に
+      # 残したビット。`git checkout --force` はそのパスを展開しないので、
+      # checkout は success を返したまま同じ木を残す。
+      # **ランナーに入らずに、この出力だけで付いた確定。**
+      - name: 作業ツリーが在ること（判定できない 2 の理由を読めるようにする）
+        run: |
+          set -uo pipefail
+          if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            echo "::error::git に聞けないので、作業ツリーが在るかを判定できません。**「衝突 0 件」とは読めません**"
+            exit 1
+          fi
+          tracked=$(git ls-files | wc -l)
+          if [ "$tracked" -eq 0 ]; then
+            echo "::error::git ls-files が 0 本です。index が読めておらず、作業ツリーの判定になりません"
+            exit 1
+          fi
+          missing=0
+          names=""
+          while IFS= read -r -d '' p; do
+            if [ ! -e "$p" ]; then
+              missing=$((missing + 1))
+              if [ "$missing" -le 10 ]; then names="$names
+            - $p"; fi
+            fi
+          done < <(git ls-files -z)
+          skipped=$(git ls-files -v | awk '$1 == "S"' | wc -l)
+          if [ "$missing" -gt 0 ]; then
+            echo "::error::git は $tracked 本を挙げますが、うち $missing 本がディスクにありません（skip-worktree=$skipped 本）。**作業ツリーが欠けています。番号の突き合わせは行われないので「衝突 0 件」とは読めません**"
+            echo "欠けているもの（先頭 10 本）:$names"
+            echo "復旧の手順: deploy/ci-runner/README.md の「checkout が成功するのに作業ツリーが空」"
+            exit 1
+          fi
+          echo "作業ツリーは展開されています（追跡 $tracked 本すべてがディスクに在る / skip-worktree $skipped 本）"
+
+      # 開いている PR が「追加/リネームした」migration ファイルの番号を集め、
+      # main と、開いている PR 同士とで突き合わせる。
+      #
+      # **判定は scripts/migration_collision_radar.py にある。** 以前はここに
+      # bash で直書きしてあり、手元で回す手段が無かった。2026-09-29 は予算
+      # ブロックでこのジョブが一度も走らず、#1322 / #1350 の番号衝突は別の
+      # セッションが手で走査して見つけた。手元と CI が同じ判定を呼ぶように
+      # 移した（移設で直したもの: 1 ページ 100 件で打ち切っていた PR と
+      # ファイルの一覧、PR 実行で PR 自身のファイルを「main」に数えていたこと）。
+      #
+      # 終了コード: 0=衝突なし 1=衝突あり 2=判定できない。**判定できないときは
+      # 「衝突なし」ではなく落ちる側に倒す**（取りこぼして緑になるより、余分に
+      # 赤いほうがまし）。
       - name: 開いている PR と main の migration 番号を突き合わせる
         env:
           GH_TOKEN: ${{ github.token }}
@@ -107,117 +232,47 @@ jobs:
           # push(main) のときだけ落とす。PR では配線の確認だけして緑で終わる。
           DRY_RUN: ${{ github.event_name != 'push' }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
 
-          # 番号はディレクトリごとの名前空間である。server/migrations/*.sql は
-          # migrate.go が起動時に流す本流、server/migrations/operator/*.sql は
-          # 運用者が手で流す別系列で、採番も別。internal/store の番号一意性テストも
-          # e.IsDir() で弾いて最上位しか見ておらず、そちらが正である。
-          #
-          # 以前はここが basename だけを見ていたため、operator/001 が最上位の
-          # 001_init_schema.sql と衝突扱いになった。実害は「その PR が開いている
-          # あいだじゅう main の Merge Gate が赤いまま」で、恒常的に赤い門は
-          # 無視される門になる——このワークフロー自身が上のコメントでそう書いている。
-          #
-          # `|| true` はディレクトリが main にまだ無い場合のため。set -e と
-          # pipefail の下では ls の失敗でジョブごと落ちる。
-          nums_in() {
-            ls "$1"/*.sql 2>/dev/null | sed 's|.*/||; s|_.*||' | sort -u || true
-          }
-          echo "main の migration 番号: $(nums_in server/migrations | tr '\n' ' ')"
-          echo "main の operator 番号: $(nums_in server/migrations/operator | tr '\n' ' ')"
-
-          # 対象は「これからマージされうる PR」だけ。draft と、長く動いていない
-          # ブランチは除外する。
-          #
-          # 除外が要る理由は実測で分かった。初回実行で 15 件の衝突が出たが、
-          # 全部 #525（2026-07-22 作成、以後 22 日間まったく更新なし、73 コミット）
-          # 由来だった。あのブランチの 315〜329 は別経路で main に入っており、
-          # 事実上死んでいる。除外しなければ **初日から main への push が毎回赤**
-          # になる。それは「やがて無視される赤」であって、検知ではない。
-          #
-          # ただし除外は**黙って**行わない。毎回、除外した PR を名指しで出す。
-          # 静かな除外は、検査が最も弱い場所を見えなくする（同じ理由で
-          # migration_numbering_test.go は grandfather 一覧の正直さを別テストで
-          # 守っている）。#525 が動き出せば自動的に対象へ戻る。
-          STALE_DAYS=14
-          now="$(date +%s)"
-
-          meta="$(curl -sS --fail-with-body \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$REPO/pulls?state=open&per_page=100" \
-            | jq -r '.[] | "\(.number)\t\(.draft)\t\(.updated_at)"')"
-
-          if [ -z "$meta" ]; then
-            echo "開いている PR はありません。"
-            exit 0
+          # 比べる相手。main の push では、いま checkout した main そのもの。
+          # PR では checkout はマージ結果（PR 自身のファイルを含む）なので、
+          # main を別に取ってそれと比べる。
+          if [ "${{ github.event_name }}" = "push" ]; then
+            base=HEAD
+          else
+            # `+` で強制更新する。セルフホストでは前回の origin/main が残っており、
+            # 早送りできないと拒否される。
+            #
+            # ★ `-q` は付けない。`-q` は `! [rejected] main -> origin/main
+            # (non-fast-forward)` の行まで消すので、拒否されたときの症状が
+            # **「1.3 秒・出力ゼロ・exit 1」**になり、radar が返す「衝突あり」
+            # (1) と区別がつかない。実測 (2026-10-20, PR #1573) でこの
+            # ジョブがそう落ち、原因の特定に時間を使った（浅いクローンに
+            # 古い remote-tracking を置いて再現: `-q` 有り rc=1 出力 0 バイト /
+            # `-q` 無し 同じ rc で `! [rejected]` が出る）。
+            #
+            # なお `run:` の既定シェルは `bash -e` なので、**拒否されると
+            # ステップはその場で落ちる**（「古い main を基点にしたまま黙って
+            # 比べる」ことはない）。下の `|| rc=$?` も同じ理由で要る。
+            git fetch --no-tags --depth=1 origin +main:refs/remotes/origin/main
+            base=origin/main
           fi
-
-          prs=""
-          while IFS=$'\t' read -r num is_draft updated; do
-            [ -z "$num" ] && continue
-            age=$(( (now - $(date -d "$updated" +%s)) / 86400 ))
-            if [ "$is_draft" = "true" ]; then
-              echo "除外: PR #$num (draft)"
-            elif [ "$age" -gt "$STALE_DAYS" ]; then
-              echo "除外: PR #$num (${age} 日間更新なし > ${STALE_DAYS} 日)"
-            else
-              prs="$prs $num"
-            fi
-          done <<< "$meta"
-
-          if [ -z "$prs" ]; then
-            echo "対象となる PR はありません（全部 draft か stale）。"
-            exit 0
-          fi
-          echo "対象の PR:$prs"
 
           # 注釈のレベルは落とすかどうかに合わせる。緑のジョブに ::error:: が
-          # 付くと「赤くないのにエラー」という読めない信号になり、やがて注釈
-          # そのものが無視される。
+          # 付くと「赤くないのにエラー」という読めない信号になる。
           if [ "$DRY_RUN" = "true" ]; then level=warning; else level=error; fi
 
-          collisions=0
-          for pr in $prs; do
-            files="$(curl -sS --fail-with-body \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/$REPO/pulls/$pr/files?per_page=100" \
-              | jq -r '.[] | select(.status == "added" or .status == "renamed") | .filename' \
-              | grep '^server/migrations/.*\.sql$' || true)"
-            [ -z "$files" ] && continue
+          # ★ このステップは `bash -e` で走る（`shell` を指定していない
+          # `run:` の既定）。`python3 …` が非ゼロで終わると**その場で
+          # ステップが死ぬ**ので、下の「PR では落とさない」は一度も
+          # 効いたことがない。`|| rc=$?` で受け止める。
+          rc=0
+          python3 scripts/migration_collision_radar.py             --base "$base" --no-fetch --repo "$REPO"             --github-annotations "$level" || rc=$?
 
-            for f in $files; do
-              num="$(basename "$f" | sed 's|_.*||')"
-              # 突き合わせは同じディレクトリの中だけで行う（上の nums_in 参照）。
-              dir="$(dirname "$f")"
-              dir_nums="$(nums_in "$dir")"
-              # here-string にするのは ci.yml と同じ理由です (pipefail + `grep -q`
-              # の SIGPIPE で、**一致したときに「一致しなかった」を返す**)。
-              # 番号の集合は今は小さいので実害は出ていませんが、増えれば
-              # 「衝突しているのに衝突していないと言う」門になります。
-              if grep -qx "$num" <<<"$dir_nums"; then
-                echo "::${level}::PR #$pr が追加する $f の番号 $num は、すでに main の $dir にあります。マージすると main が赤くなります。"
-                collisions=$((collisions + 1))
-              fi
-            done
-          done
-
-          if [ "$collisions" -gt 0 ]; then
-            {
-              echo "## ⚠ 開いている PR に migration 番号の衝突があります"
-              echo
-              echo "$collisions 件。**main は壊れていません** — マージすると壊れます。"
-              echo "該当 PR で番号を取り直してください。冪等でない migration を"
-              echo "リネームしない原則については docs/debt/P2.md の P2-6 を参照。"
-            } >> "$GITHUB_STEP_SUMMARY"
-
-            if [ "$DRY_RUN" = "true" ]; then
-              echo "::warning::衝突 $collisions 件（PR 実行のため落としません。main への push で落ちます）"
-              exit 0
-            fi
-            exit 1
+          if [ $rc -eq 1 ] && [ "$DRY_RUN" = "true" ]; then
+            echo "::warning::衝突があります（PR 実行のため落としません。main への push で落ちます）"
+            exit 0
           fi
-
-          echo "対象の PR に番号の衝突はありません。"
+          # 2（判定できない）は PR 実行でも落とす。配線が壊れていることを
+          # 知らせるのがこの PR 実行の目的だから。
+          exit $rc

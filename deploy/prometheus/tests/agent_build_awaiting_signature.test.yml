@@ -1,0 +1,68 @@
+# EDRAgentBuildAwaitingSignature の単体検査。
+#
+# 版を上げずに main から作り直すと、置き場は毎回 version_not_raised になる。
+# それを鳴らすと次の版上げまで鳴り続ける（実測 2026-11-06〜09）ので、
+# 鳴らない側と、本当の署名待ちが今までどおり鳴る側の両方を固定する。
+rule_files:
+  - ../rules/edr-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ── 版が上がっていない（署名する番ではない） ──────────────────────────
+  - interval: 1m
+    name: "version_not_raised は 24 時間を過ぎても鳴らない"
+    input_series:
+      - series: 'edr_agent_dist_staged{job="edr-api",instance="api:8080",state="version_not_raised"}'
+        values: '1+0x2000'
+      - series: 'edr_agent_dist_staged{job="edr-api",instance="api:8080",state="awaiting_signature"}'
+        values: '0+0x2000'
+      - series: 'edr_agent_dist_staged{job="edr-api",instance="api:8080",state="awaiting_restart"}'
+        values: '0+0x2000'
+    alert_rule_test:
+      - eval_time: 30h
+        alertname: EDRAgentBuildAwaitingSignature
+        exp_alerts: []
+
+  # ── 版を上げた一式が署名を待っている（＝本物） ───────────────────────
+  - interval: 1m
+    name: "awaiting_signature は 24 時間で鳴る"
+    input_series:
+      - series: 'edr_agent_dist_staged{job="edr-api",instance="api:8080",state="awaiting_signature"}'
+        values: '1+0x2000'
+      - series: 'edr_agent_dist_staged{job="edr-api",instance="api:8080",state="version_not_raised"}'
+        values: '0+0x2000'
+    alert_rule_test:
+      - eval_time: 23h
+        alertname: EDRAgentBuildAwaitingSignature
+        exp_alerts: []
+      - eval_time: 30h
+        alertname: EDRAgentBuildAwaitingSignature
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: platform
+              state: awaiting_signature
+            exp_annotations:
+              summary: "作り直したエージェントの配布物が awaiting_signature のまま 24 時間経っています"
+              description: "端末は署名済みの前の版を受け取り続けています（更新は止まっていません）。 awaiting_signature なら `.staged/<版>/` に署名し、awaiting_restart なら api を再起動すると配布ディレクトリへ入れ替わります。 版と場所は GET /api/v1/admin/agent-distribution の staged に出ます。\n"
+              runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edragentbuildawaitingsignature"
+
+  # ── 署名済みで再起動待ち（今までどおり鳴る） ─────────────────────────
+  - interval: 1m
+    name: "awaiting_restart も 24 時間で鳴る"
+    input_series:
+      - series: 'edr_agent_dist_staged{job="edr-api",instance="api:8080",state="awaiting_restart"}'
+        values: '1+0x2000'
+    alert_rule_test:
+      - eval_time: 30h
+        alertname: EDRAgentBuildAwaitingSignature
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: platform
+              state: awaiting_restart
+            exp_annotations:
+              summary: "作り直したエージェントの配布物が awaiting_restart のまま 24 時間経っています"
+              description: "端末は署名済みの前の版を受け取り続けています（更新は止まっていません）。 awaiting_signature なら `.staged/<版>/` に署名し、awaiting_restart なら api を再起動すると配布ディレクトリへ入れ替わります。 版と場所は GET /api/v1/admin/agent-distribution の staged に出ます。\n"
+              runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edragentbuildawaitingsignature"

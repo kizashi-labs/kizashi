@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"strings"
 	"sync"
@@ -11,6 +12,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/edr-platform/server/internal/metrics"
+	"github.com/edr-platform/server/internal/store"
 )
 
 // ErrAgentNotFound は、その端末が agents に無いことを表します。
@@ -154,6 +158,15 @@ type AgentBaseline struct {
 	TypicalDomains map[string]float64 `json:"typical_domains"`
 	// Typical ports: port -> freq
 	TypicalPorts map[int]float64 `json:"typical_ports"`
+	// Confidence は学習がどれだけ進んだかの 0-100。BaselineConfidence 参照。
+	Confidence int `json:"confidence"`
+	// LookbackDays はこのベースラインを作った学習期間。設定を変えたのに
+	// 古い期間のベースラインが残っていないか、あとから確かめられるように
+	// 残しています。
+	LookbackDays int `json:"lookback_days"`
+	// Seeded は、起動時に api が保存したベースラインから種をまいただけで、
+	// まだこのプロセスで作り直していないこと（seed.go）。
+	Seeded bool `json:"seeded,omitempty"`
 }
 
 // AnomalyEvent represents a behavioral anomaly
@@ -166,6 +179,9 @@ type AnomalyEvent struct {
 	Detail    string           `json:"detail"`
 	Timestamp time.Time        `json:"timestamp"`
 	Severity  int              `json:"severity"` // 0-100
+	// AlertSeverity は alerts.severity の 1-10 スケール。Severity(0-100) とは
+	// 別物で、混ぜると 65 が severity として保存されます。
+	AlertSeverity int `json:"alert_severity"`
 }
 
 // Engine maintains behavioral baselines and detects anomalies
@@ -174,30 +190,109 @@ type Engine struct {
 	baselines map[string]*AgentBaseline // agentID -> baseline
 	anomalies []AnomalyEvent
 	pool      *pgxpool.Pool
+	cfg       store.BaselineConfig
+	// recountQuietUntil は、信頼度を数え直しても上がらなかった端末の、次に
+	// 数え直してよい時刻（seed.go の recountQuietFor）。
+	recountQuietUntil map[string]time.Time
 }
 
 // NewEngine creates a new behavioral Engine
 func NewEngine(pool *pgxpool.Pool) *Engine {
 	return &Engine{
-		baselines: make(map[string]*AgentBaseline),
-		pool:      pool,
+		baselines:         make(map[string]*AgentBaseline),
+		pool:              pool,
+		cfg:               DefaultConfig(),
+		recountQuietUntil: make(map[string]time.Time),
+	}
+}
+
+// DefaultConfig は設定を読めなかったときに使う既定値。画面の初期表示
+// （store.BehavioralBaselineStore.GetConfig）と同じ値にしてあります。
+func DefaultConfig() store.BaselineConfig {
+	return store.BaselineConfig{
+		LearningPeriodDays:   30,
+		ConfidenceThreshold:  0.85,
+		AutoAlertOnDeviation: true,
+		DeviationSensitivity: "medium",
+	}
+}
+
+// SetConfig は画面で保存された設定を検知側に渡します。
+//
+// **この経路が無かったので、画面の 4 つの設定はどれも検知に届いていません
+// でした。**「逸脱時自動アラート」を切っても鳴り続け、感度を「最高」にしても
+// 何も変わらず、信頼度のしきい値は誰も読んでいませんでした。学習期間だけは
+// 画面用のベースライン再構築に効きますが、検知側は 14 日固定でした。
+func (e *Engine) SetConfig(cfg store.BaselineConfig) {
+	e.mu.Lock()
+	e.cfg = cfg
+	e.mu.Unlock()
+}
+
+// SeverityForCurrentSensitivity は、いま設定されている逸脱感度に対応する
+// アラート severity(1-10) を返します。detection 側の検査が、同じ表を写して
+// 二重管理にせずに済むように公開しています。
+func (e *Engine) SeverityForCurrentSensitivity() int {
+	return deviationSeverity(e.Config().DeviationSensitivity)
+}
+
+// Config は現在の設定を返します。
+func (e *Engine) Config() store.BaselineConfig {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.cfg
+}
+
+// deviationSeverity は画面の「逸脱感度」をアラートの severity(1-10) に写します。
+//
+// **上限は 8 です。** severity が AUTO_ISOLATE_MIN_SEVERITY(既定 9) に届くと、
+// 未知プロセス 1 件で端末が自動隔離されます。ベースライン逸脱は「この端末では
+// 初めて見た」という弱い信号で、単独で隔離帯に達してはいけません
+// (detection の anomalyMaxSeverity と同じ考え方)。
+func deviationSeverity(sensitivity string) int {
+	switch sensitivity {
+	case "low":
+		return 2
+	case "high":
+		return 6
+	case "critical":
+		return 8
+	default: // medium
+		return 4
 	}
 }
 
 // BuildBaseline constructs a behavioral baseline for an agent from historical events
 func (e *Engine) BuildBaseline(ctx context.Context, agentID string, lookbackDays int) (*AgentBaseline, error) {
 	if lookbackDays <= 0 {
-		lookbackDays = 14
+		// 以前はここが 14 日固定でした。画面で学習期間を 7 日や 90 日に
+		// 変えても、**検知側は 14 日のベースラインを作り続けます**。
+		lookbackDays = e.Config().LearningPeriodDays
+	}
+	if lookbackDays <= 0 {
+		lookbackDays = DefaultConfig().LearningPeriodDays
 	}
 	since := time.Now().AddDate(0, 0, -lookbackDays)
 
 	baseline := &AgentBaseline{
 		AgentID:          agentID,
 		UpdatedAt:        time.Now(),
+		LookbackDays:     lookbackDays,
 		Metrics:          make(map[ActivityCategory]*BaselineMetric),
 		TypicalProcesses: make(map[string]float64),
 		TypicalDomains:   make(map[string]float64),
 		TypicalPorts:     make(map[int]float64),
+	}
+
+	// 段ごとの所要時間。構築が終わるまで未知プロセスの検知は止まるので、
+	// どこに時間を使っているかを端末ごとに 1 行残す（2026-11-05: クエリを
+	// 単体で測ると 1 台 約 1.4 秒なのに、起動時の構築は 4 台で 8 分 37 秒だった）。
+	stepStart := time.Now()
+	var steps []any
+	step := func(name string) {
+		// キーは "<段>_elapsed"。信頼度そのもの（confidence）と同じ名前にしない。
+		steps = append(steps, name+"_elapsed", time.Since(stepStart).Round(time.Millisecond).String())
+		stepStart = time.Now()
 	}
 
 	// Get hostname
@@ -210,13 +305,21 @@ func (e *Engine) BuildBaseline(ctx context.Context, agentID string, lookbackDays
 		return nil, fmt.Errorf("ホスト名を読めませんでした: %w", err)
 	}
 
-	// Count events by category per hour
+	// 種別ごと・1 時間ごとの件数。**events を数え直さず events_hourly を読む。**
+	// 中身は同じ（time_bucket 1 時間 × agent_id × event_type の COUNT）。events を
+	// 数えると 1 台 59 秒かかり、構築全体（起動時に 1 回、以後 6 時間ごと）が
+	// 終わるまで未知プロセスの検知は止まる（2026-11-05 の検証 EC2、
+	// WIN-ENDPOINT-01 の 30 日分: 59.0 秒 → 0.2 秒）。
+	// 入らないものが 2 つある: 実体化されていない直近 1 時間と、**連続集計の
+	// 更新範囲（直近 3 日）より古い日付で後から届いたイベント**（3 日以上
+	// オフラインだった端末のバッファ）。ここは種別ごとの平均と分散なので、
+	// 欠けても少しずれるだけ。検知を止めるかどうかを決める信頼度は、下の
+	// baselineConfidence が足りないときに events で数え直す。
+	step("hostname")
 	rows, err := e.pool.Query(ctx, `
-        SELECT event_type, COUNT(*) as cnt,
-               date_trunc('hour', time) as hour
-        FROM events
-        WHERE agent_id::text = $1 AND time >= $2
-        GROUP BY event_type, date_trunc('hour', time)
+        SELECT event_type, event_count, bucket
+        FROM events_hourly
+        WHERE agent_id = $1::uuid AND bucket >= $2
     `, agentID, since)
 	if err != nil {
 		return nil, fmt.Errorf("query events: %w", err)
@@ -226,7 +329,7 @@ func (e *Engine) BuildBaseline(ctx context.Context, agentID string, lookbackDays
 	categoryHourly := map[ActivityCategory][]float64{}
 	for rows.Next() {
 		var evtType string
-		var cnt int
+		var cnt int64
 		var _ time.Time // hour (unused directly)
 		if err := rows.Scan(&evtType, &cnt, new(time.Time)); err != nil {
 			continue
@@ -243,39 +346,22 @@ func (e *Engine) BuildBaseline(ctx context.Context, agentID string, lookbackDays
 		baseline.Metrics[cat] = computeMetric(samples)
 	}
 
-	// Build typical process list
-	procRows, err := e.pool.Query(ctx, `
-        SELECT raw_data->>'process_name' as pname, COUNT(*) as cnt
-        FROM events
-        WHERE agent_id::text = $1 AND event_type = 'process' AND time >= $2
-          AND raw_data->>'process_name' IS NOT NULL
-        GROUP BY raw_data->>'process_name'
-        ORDER BY cnt DESC
-        LIMIT 50
-    `, agentID, since)
-	if err == nil {
-		defer procRows.Close()
-		totalHours := float64(lookbackDays * 24)
-		for procRows.Next() {
-			var pname string
-			var cnt int
-			if err := procRows.Scan(&pname, &cnt); err == nil && pname != "" &&
-				!isLinuxKernelThread(pname) {
-				// Skip kernel threads: their dynamic suffixes would otherwise
-				// crowd out real userspace processes from the top-50 baseline.
-				baseline.TypicalProcesses[pname] = float64(cnt) / totalHours
-			}
-		}
-		if err := procRows.Err(); err != nil {
-			return nil, err
-		}
+	// 典型的プロセス。**画面に出るベースラインと同じ数え方**を使います
+	// (topProcesses)。以前はここと enrich.go が別々に数えており、
+	// カーネルスレッド除外の有無で中身がずれていました。
+	step("hourly")
+	counts, err := topProcesses(ctx, e.pool, agentID, since)
+	if err != nil {
+		return nil, fmt.Errorf("典型的なプロセスを取得できませんでした: %w", err)
 	}
+	baseline.TypicalProcesses = processRates(counts, lookbackDays)
 
 	// Build typical DNS domains
+	step("processes")
 	dnsRows, err := e.pool.Query(ctx, `
         SELECT raw_data->>'query' as domain, COUNT(*) as cnt
         FROM events
-        WHERE agent_id::text = $1 AND event_type = 'dns' AND time >= $2
+        WHERE agent_id = $1::uuid AND event_type = 'dns' AND time >= $2
           AND raw_data->>'query' IS NOT NULL
         GROUP BY raw_data->>'query'
         ORDER BY cnt DESC
@@ -296,11 +382,88 @@ func (e *Engine) BuildBaseline(ctx context.Context, agentID string, lookbackDays
 		}
 	}
 
+	// 学習がどれだけ進んだかを、量と広さの両方で測ります。
+	// CheckProcessAnomaly はこの値を信頼度しきい値と突き合わせます。
+	step("dns")
+	conf, recounted, err := e.baselineConfidence(ctx, agentID, since, lookbackDays)
+	if err != nil {
+		// 信頼度が分からないまま「学習十分」として扱うと、しきい値を
+		// すり抜けて 1 日ぶんのベースラインで逸脱を判定します。
+		return nil, err
+	}
+	baseline.Confidence = conf
+	step("confidence")
+	slog.Info("行動ベースラインを構築しました", append([]any{
+		"agent_id", agentID, "confidence", conf, "recounted_from_events", recounted}, steps...)...)
+
 	e.mu.Lock()
 	e.baselines[agentID] = baseline
+	n := len(e.baselines)
 	e.mu.Unlock()
+	metrics.BehavioralBaselineAgents.Set(float64(n))
 
 	return baseline, nil
+}
+
+// baselineConfidence は学習の進み具合（件数と日数）を出す。
+//
+// まず events_hourly で数える（1 台 0.3 秒。events を数えると 7.0 + 8.8 秒）。
+// それで信頼度のしきい値に届けば終わり。**届かないときだけ events で数え直し、
+// 大きい方を採る。** events_hourly は直近 3 日しか更新し直さないので、3 日以上
+// オフラインだった端末が後から送ったイベントは入らない。そのせいで信頼度が
+// しきい値を割ると、CheckProcessAnomaly はその端末で判定しなくなる。数え直しは
+// 学習が足りない端末だけなので、構築全体はほぼ速いまま。
+func (e *Engine) baselineConfidence(ctx context.Context, agentID string, since time.Time, lookbackDays int) (conf int, recounted bool, err error) {
+	var dataPoints int64
+	var activeDays int
+	if err := e.pool.QueryRow(ctx, `
+		SELECT COALESCE(SUM(event_count), 0)::bigint,
+		       COUNT(DISTINCT date_trunc('day', bucket))
+		FROM events_hourly
+		WHERE agent_id = $1::uuid AND bucket >= $2
+	`, agentID, since).Scan(&dataPoints, &activeDays); err != nil {
+		return 0, false, fmt.Errorf("イベント数と日数 を取得できませんでした: %w", err)
+	}
+	fast := BaselineConfidence(dataPoints, activeDays, lookbackDays)
+	threshold := int(e.Config().ConfidenceThreshold * 100)
+	if fast < threshold && !e.shouldRecount(agentID, time.Now()) {
+		// 前回数え直しても上がらなかった端末（seed.go の recountQuietFor）。
+		return fast, false, nil
+	}
+	conf, err = confidenceWithFallback(fast, threshold, func() (int, error) {
+		recounted = true
+		var rawPoints int64
+		if err := e.pool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM events WHERE agent_id = $1::uuid AND time >= $2
+		`, agentID, since).Scan(&rawPoints); err != nil {
+			return 0, fmt.Errorf("イベント数 を取得できませんでした: %w", err)
+		}
+		rawDays, err := countActiveDays(ctx, e.pool, agentID, since)
+		if err != nil {
+			return 0, fmt.Errorf("イベントのあった日数 を取得できませんでした: %w", err)
+		}
+		return BaselineConfidence(rawPoints, rawDays, lookbackDays), nil
+	})
+	if err == nil && recounted {
+		e.recordRecount(agentID, conf > fast, time.Now())
+	}
+	return conf, recounted, err
+}
+
+// confidenceWithFallback は、速い数え方の信頼度がしきい値に届かないときだけ
+// raw（events で数え直す）を呼び、大きい方を返す。
+func confidenceWithFallback(fast, thresholdPct int, raw func() (int, error)) (int, error) {
+	if fast >= thresholdPct {
+		return fast, nil
+	}
+	r, err := raw()
+	if err != nil {
+		return 0, err
+	}
+	if r > fast {
+		return r, nil
+	}
+	return fast, nil
 }
 
 // DetectAnomaly compares current activity against the baseline
@@ -376,8 +539,23 @@ func (e *Engine) DetectAnomaly(agentID, eventType string, currentHourlyCount flo
 func (e *Engine) CheckProcessAnomaly(agentID, processName, imagePath string) *AnomalyEvent {
 	e.mu.RLock()
 	baseline, ok := e.baselines[agentID]
+	cfg := e.cfg
 	e.mu.RUnlock()
 	if !ok {
+		// 判定していない。黙って nil を返すと「未知のプロセスは無かった」と
+		// 区別がつかないので数える（metrics.BehavioralChecksWithoutBaseline）。
+		metrics.BehavioralChecksWithoutBaseline.Inc()
+		return nil
+	}
+
+	// 画面の「逸脱時自動アラート」。**切っても鳴り続けていました。**
+	if !cfg.AutoAlertOnDeviation {
+		return nil
+	}
+
+	// 画面の「信頼度閾値」。**誰も読んでいませんでした。** 学習が進んでいない
+	// 端末で「見たことがない」と言っても、見ていないだけです。
+	if baseline.Confidence < int(cfg.ConfidenceThreshold*100) {
 		return nil
 	}
 
@@ -415,9 +593,13 @@ func (e *Engine) CheckProcessAnomaly(agentID, processName, imagePath string) *An
 		Category:  CategoryProcess,
 		EventType: "process",
 		Score:     0.7,
-		Detail:    fmt.Sprintf("未知のプロセスが不審な場所から実行: %s (ベースライン未登録・実行元=%s)", processName, shown),
+		Detail: fmt.Sprintf("未知のプロセスが不審な場所から実行: %s (ベースライン未登録・実行元=%s・信頼度=%d%%)",
+			processName, shown, baseline.Confidence),
 		Timestamp: time.Now(),
 		Severity:  65,
+		// 画面の「逸脱感度」。**アラートの severity は 4 固定で、感度を
+		// 変えても何も起きていませんでした。**
+		AlertSeverity: deviationSeverity(cfg.DeviationSensitivity),
 	}
 }
 

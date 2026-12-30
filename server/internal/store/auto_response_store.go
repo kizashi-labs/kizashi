@@ -42,6 +42,9 @@ type AutoResponseExecution struct {
 }
 
 // AutoResponseStore handles auto_response_rules and auto_response_executions operations.
+// AutoResponseStore の規則はテナントのもの（migration 508）。規則の操作は
+// テナントを受け取って絞る。実行履歴は規則を通して引くので、呼び出し側が
+// 先に GetRule で規則のテナントを確かめる。
 type AutoResponseStore struct {
 	pool *pgxpool.Pool
 }
@@ -86,11 +89,11 @@ func scanAutoResponseRule(row interface {
 }
 
 // ListRules returns all auto response rules ordered by created_at.
-func (s *AutoResponseStore) ListRules(ctx context.Context) ([]*AutoResponseRule, error) {
+func (s *AutoResponseStore) ListRules(ctx context.Context, tenantID string) ([]*AutoResponseRule, error) {
 	rows, err := s.pool.Query(ctx, fmt.Sprintf(
-		`SELECT %s FROM auto_response_rules ORDER BY created_at ASC`,
+		`SELECT %s FROM auto_response_rules WHERE tenant_id = $1::uuid ORDER BY created_at ASC`,
 		autoResponseRuleSelectCols,
-	))
+	), tenantID)
 	if err != nil {
 		return nil, fmt.Errorf("auto_response_rules list: %w", err)
 	}
@@ -114,11 +117,11 @@ func (s *AutoResponseStore) ListRules(ctx context.Context) ([]*AutoResponseRule,
 }
 
 // GetRule returns a single auto response rule by ID.
-func (s *AutoResponseStore) GetRule(ctx context.Context, id string) (*AutoResponseRule, error) {
+func (s *AutoResponseStore) GetRule(ctx context.Context, tenantID, id string) (*AutoResponseRule, error) {
 	row := s.pool.QueryRow(ctx, fmt.Sprintf(
-		`SELECT %s FROM auto_response_rules WHERE id = $1`,
+		`SELECT %s FROM auto_response_rules WHERE id = $1 AND tenant_id = $2::uuid`,
 		autoResponseRuleSelectCols,
-	), id)
+	), id, tenantID)
 	r, err := scanAutoResponseRule(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -131,6 +134,7 @@ func (s *AutoResponseStore) GetRule(ctx context.Context, id string) (*AutoRespon
 
 // CreateAutoResponseRuleInput holds fields for inserting a new auto response rule.
 type CreateAutoResponseRuleInput struct {
+	TenantID           string `json:"-"` // 必須。handler が呼び出し元のテナントを入れる（本文からは読まない）
 	Name               string
 	Description        string
 	Enabled            bool
@@ -144,6 +148,9 @@ type CreateAutoResponseRuleInput struct {
 
 // CreateRule inserts a new auto response rule and returns the created record.
 func (s *AutoResponseStore) CreateRule(ctx context.Context, in CreateAutoResponseRuleInput) (*AutoResponseRule, error) {
+	if in.TenantID == "" {
+		return nil, errTenantRequired
+	}
 	params := in.ActionParams
 	if len(params) == 0 {
 		params = json.RawMessage(`{}`)
@@ -151,11 +158,11 @@ func (s *AutoResponseStore) CreateRule(ctx context.Context, in CreateAutoRespons
 	row := s.pool.QueryRow(ctx, fmt.Sprintf(`
 		INSERT INTO auto_response_rules
 		    (name, description, enabled, trigger_severity_min, trigger_status,
-		     alert_title_pattern, action_type, action_params, cooldown_seconds)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		     alert_title_pattern, action_type, action_params, cooldown_seconds, tenant_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::uuid)
 		RETURNING %s`, autoResponseRuleSelectCols),
 		in.Name, in.Description, in.Enabled, in.TriggerSeverityMin, in.TriggerStatus,
-		in.AlertTitlePattern, in.ActionType, []byte(params), in.CooldownSeconds,
+		in.AlertTitlePattern, in.ActionType, []byte(params), in.CooldownSeconds, in.TenantID,
 	)
 	r, err := scanAutoResponseRule(row)
 	if err != nil {
@@ -178,7 +185,7 @@ type UpdateAutoResponseRuleInput struct {
 }
 
 // UpdateRule modifies an existing auto response rule and returns the updated record.
-func (s *AutoResponseStore) UpdateRule(ctx context.Context, id string, in UpdateAutoResponseRuleInput) (*AutoResponseRule, error) {
+func (s *AutoResponseStore) UpdateRule(ctx context.Context, tenantID, id string, in UpdateAutoResponseRuleInput) (*AutoResponseRule, error) {
 	params := in.ActionParams
 	if len(params) == 0 {
 		params = json.RawMessage(`{}`)
@@ -195,11 +202,11 @@ func (s *AutoResponseStore) UpdateRule(ctx context.Context, id string, in Update
 		    action_params       = $9,
 		    cooldown_seconds    = $10,
 		    updated_at          = NOW()
-		WHERE id = $1
+		WHERE id = $1 AND tenant_id = $11::uuid
 		RETURNING %s`, autoResponseRuleSelectCols),
 		id, in.Name, in.Description, in.Enabled,
 		in.TriggerSeverityMin, in.TriggerStatus, in.AlertTitlePattern,
-		in.ActionType, []byte(params), in.CooldownSeconds,
+		in.ActionType, []byte(params), in.CooldownSeconds, tenantID,
 	)
 	r, err := scanAutoResponseRule(row)
 	if err != nil {
@@ -212,8 +219,8 @@ func (s *AutoResponseStore) UpdateRule(ctx context.Context, id string, in Update
 }
 
 // DeleteRule removes an auto response rule by ID.
-func (s *AutoResponseStore) DeleteRule(ctx context.Context, id string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM auto_response_rules WHERE id = $1`, id)
+func (s *AutoResponseStore) DeleteRule(ctx context.Context, tenantID, id string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM auto_response_rules WHERE id = $1 AND tenant_id = $2::uuid`, id, tenantID)
 	if err != nil {
 		return fmt.Errorf("auto_response_rules delete: %w", err)
 	}
@@ -224,12 +231,12 @@ func (s *AutoResponseStore) DeleteRule(ctx context.Context, id string) error {
 }
 
 // ToggleRule flips the enabled state of an auto response rule and returns the updated record.
-func (s *AutoResponseStore) ToggleRule(ctx context.Context, id string) (*AutoResponseRule, error) {
+func (s *AutoResponseStore) ToggleRule(ctx context.Context, tenantID, id string) (*AutoResponseRule, error) {
 	row := s.pool.QueryRow(ctx, fmt.Sprintf(`
 		UPDATE auto_response_rules
 		SET enabled = NOT enabled, updated_at = NOW()
-		WHERE id = $1
-		RETURNING %s`, autoResponseRuleSelectCols), id)
+		WHERE id = $1 AND tenant_id = $2::uuid
+		RETURNING %s`, autoResponseRuleSelectCols), id, tenantID)
 	r, err := scanAutoResponseRule(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

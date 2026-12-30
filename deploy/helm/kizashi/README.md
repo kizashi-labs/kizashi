@@ -24,6 +24,7 @@ helm repo update
 helm install kizashi ./deploy/helm/kizashi \
   --set global.postgresql.password=yourpassword \
   --set global.jwt.secret=yourjwtsecret \
+  --set ingestion.tls.hosts=edr.example.com \
   --namespace edr-platform \
   --create-namespace
 ```
@@ -66,9 +67,10 @@ After installation, check the NOTES output for access URLs and credential retrie
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `api.replicaCount` | `2` | Number of API replicas |
-| `api.image.repository` | `kizashi/api` | Container image |
-| `api.image.tag` | `1.0.0` | Image tag |
+| `api.replicaCount` | `1` | Number of API replicas (2+ needs `api.ca.existingSecret`) |
+| `api.ca.existingSecret` | `""` | Secret with `ca.crt` / `ca.key` for endpoint certificates. Empty = a new CA per pod (do not use in production) |
+| `api.image.repository` | `ghcr.io/kizashi-labs/kizashi-server-api` | Container image (as pushed by `.github/workflows/docker.yml`) |
+| `api.image.tag` | `main` | Image tag (`main`, `sha-<7>`, `x.y.z`; pin `sha-<7>` in production) |
 | `api.resources.requests.cpu` | `250m` | CPU request |
 | `api.resources.requests.memory` | `256Mi` | Memory request |
 | `api.resources.limits.cpu` | `1000m` | CPU limit |
@@ -83,7 +85,9 @@ After installation, check the NOTES output for access URLs and credential retrie
 | Key | Default | Description |
 |-----|---------|-------------|
 | `ingestion.replicaCount` | `2` | Number of ingestion replicas |
-| `ingestion.image.repository` | `kizashi/ingestion` | Container image |
+| `ingestion.image.repository` | `ghcr.io/kizashi-labs/kizashi-server-ingest` | Container image |
+| `ingestion.tls.enabled` | `true` | mTLS with endpoints |
+| `ingestion.tls.hosts` | `""` | **Required while `tls.enabled`** (rendering fails if empty): names/IPs endpoints use to reach ingestion (also given to api) |
 | `ingestion.resources.requests.cpu` | `500m` | CPU request |
 | `ingestion.resources.limits.memory` | `1Gi` | Memory limit |
 | `ingestion.autoscaling.enabled` | `false` | Enable HPA |
@@ -92,18 +96,16 @@ After installation, check the NOTES output for access URLs and credential retrie
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `detection.replicaCount` | `2` | Number of detection replicas |
-| `detection.image.repository` | `kizashi/detection` | Container image |
+| `detection.image.repository` | `ghcr.io/kizashi-labs/kizashi-server-detect` | Container image. **Always one replica, no HPA** (consumers share one JetStream durable) |
 | `detection.resources.requests.cpu` | `1000m` | CPU request (detection is CPU-intensive) |
 | `detection.resources.limits.memory` | `4Gi` | Memory limit |
-| `detection.autoscaling.enabled` | `false` | Enable HPA |
 
 ### Frontend
 
 | Key | Default | Description |
 |-----|---------|-------------|
 | `frontend.replicaCount` | `2` | Number of frontend replicas |
-| `frontend.image.repository` | `kizashi/frontend` | Container image |
+| `frontend.image.repository` | `ghcr.io/kizashi-labs/kizashi-frontend` | Container image |
 | `frontend.resources.requests.cpu` | `100m` | CPU request |
 | `frontend.resources.limits.memory` | `256Mi` | Memory limit |
 | `frontend.autoscaling.enabled` | `false` | Enable HPA |
@@ -147,6 +149,12 @@ After installation, check the NOTES output for access URLs and credential retrie
 # Create secrets separately (e.g. via External Secrets Operator or Vault)
 kubectl create secret generic kizashi-credentials \
   --from-literal=postgresql-password="$(openssl rand -base64 32)" \
+  --from-literal=ingest-db-password="$(openssl rand -hex 32)" \
+  --from-literal=detect-db-password="$(openssl rand -hex 32)" \
+  --from-literal=ca-signer-token="$(openssl rand -hex 32)" \
+  --from-literal=nats-api-password="n$(openssl rand -hex 32)" \
+  --from-literal=nats-ingestion-password="n$(openssl rand -hex 32)" \
+  --from-literal=nats-detection-password="n$(openssl rand -hex 32)" \
   --from-literal=jwt-secret="$(openssl rand -base64 64)" \
   --namespace edr-platform
 
@@ -156,6 +164,7 @@ helm install kizashi ./deploy/helm/kizashi \
   --set global.postgresql.existingSecret=kizashi-credentials \
   --set global.jwt.existingSecret=kizashi-credentials \
   --set ingress.host=kizashi.corp.example.com \
+  --set ingestion.tls.hosts=kizashi.corp.example.com \
   --set ingress.tls.certManager=true \
   --set ingress.tls.certManagerIssuer=letsencrypt-prod
 ```
@@ -167,10 +176,10 @@ helm install kizashi ./deploy/helm/kizashi \
   --namespace edr-platform \
   --set global.postgresql.password=yourpassword \
   --set global.jwt.secret=yourjwtsecret \
+  --set ingestion.tls.hosts=edr.example.com \
+  --set api.ca.existingSecret=kizashi-ca \
   --set api.autoscaling.enabled=true \
   --set api.autoscaling.maxReplicas=20 \
-  --set detection.autoscaling.enabled=true \
-  --set detection.autoscaling.maxReplicas=10 \
   --set ingestion.autoscaling.enabled=true
 ```
 
@@ -181,6 +190,7 @@ helm install kizashi ./deploy/helm/kizashi \
   --namespace edr-platform \
   --set global.postgresql.password=yourpassword \
   --set global.jwt.secret=yourjwtsecret \
+  --set ingestion.tls.hosts=edr.example.com \
   --set monitoring.serviceMonitor.enabled=true \
   --set monitoring.serviceMonitor.additionalLabels.release=kube-prometheus-stack
 ```

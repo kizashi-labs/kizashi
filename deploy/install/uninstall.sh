@@ -274,10 +274,13 @@ remove_user() {
 }
 
 # ─── Remove PID files ────────────────────────────────────────────────────────
+# edr-agent.lock は多重起動を防ぐ排他ロック (agent/internal/agentlock)。
+# PID ファイルと違い dataDir (= 設定ファイルのディレクトリ) に置かれる。
 remove_pid_files() {
     for pid_file in \
         /var/run/edr-watchdog.pid \
-        /var/run/edr-agent.pid; do
+        /var/run/edr-agent.pid \
+        "${CONFIG_DIR}/edr-agent.lock"; do
         if [ -f "$pid_file" ]; then
             step "Removing PID file: ${pid_file}"
             rm -f "$pid_file"

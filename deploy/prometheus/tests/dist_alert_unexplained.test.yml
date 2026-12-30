@@ -1,0 +1,129 @@
+# EDRDistAlertUnexplained / EDRDistReconcileFailing / EDRDistReconcileStale の検査。
+#
+# 配布ディレクトリへの手置きの警報（P1-19、sev8）を、毎時の検査が変更記録と auditd に
+# 照合する（scripts/dist-reconcile-textfile.sh）。**鳴る側と鳴らない側の両方**を固定する。
+rule_files:
+  - ../rules/edr-infra-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ── 説明のつく警報だけ → 鳴らない ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_dist_alerts_unexplained{job="node", instance="node-exporter:9100"}'
+        values: '0x120'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: EDRDistAlertUnexplained
+        exp_alerts: []
+
+  # ── 説明のつかない警報が出た → すぐ鳴る（毎時の値なので待たない） ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_dist_alerts_unexplained{job="node", instance="node-exporter:9100"}'
+        values: '0x10 2x60'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: EDRDistAlertUnexplained
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: EDRDistAlertUnexplained
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "配布ディレクトリの警報 2 件が変更記録・監査で説明できません"
+              description: "/srv/downloads への書き込みの警報（P1-19）に、変更記録が無い・パスが読めない・ auditd の書き手と記録が食い違う、のどれかがあります。**配布物の差し替えは 全端末に届きます。** `scripts/dist-alert-reconcile.sh` を流して「✗」の行を見て、 書き手を確かめてから人が閉じる（自動では閉じません）。 `journalctl -u edr-drift-check -n 80` の [dist] 行にも同じ内容があります。"
+
+  # ── 照合が走らない（集計の系列が消える）→ 3 時間で鳴る。Unexplained は鳴らない ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_dist_reconcile_ok{job="node", instance="node-exporter:9100"}'
+        values: '0x300'
+      - series: 'kizashi_drift_dist_reconcile_last_run_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '0+60x300'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: EDRDistReconcileFailing
+        exp_alerts: []
+      - eval_time: 4h
+        alertname: EDRDistReconcileFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "配布ディレクトリの警報の照合が 3 時間以上できていません"
+              description: "照合が最後まで走らない（DB に繋がらない・道具が落ちた）か、auditd の記録を 読めていません。この間 EDRDistAlertUnexplained は監査との食い違いを**見ません**。 `journalctl -u edr-drift-check -n 80` の [dist] 行を見てください。"
+      # 走ってはいるので Stale は鳴らない（走れないのと走っていないのを分ける）
+      - eval_time: 4h
+        alertname: EDRDistReconcileStale
+        exp_alerts: []
+      - eval_time: 4h
+        alertname: EDRDistAlertUnexplained
+        exp_alerts: []
+
+  # ── 照合は走るが監査を読めない → 3 時間で鳴る ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_dist_reconcile_ok{job="node", instance="node-exporter:9100"}'
+        values: '1x300'
+      - series: 'kizashi_drift_dist_audit_readable{job="node", instance="node-exporter:9100"}'
+        values: '0x300'
+    alert_rule_test:
+      - eval_time: 4h
+        alertname: EDRDistReconcileFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "配布ディレクトリの警報の照合が 3 時間以上できていません"
+              description: "照合が最後まで走らない（DB に繋がらない・道具が落ちた）か、auditd の記録を 読めていません。この間 EDRDistAlertUnexplained は監査との食い違いを**見ません**。 `journalctl -u edr-drift-check -n 80` の [dist] 行を見てください。"
+
+  # ── 走れて監査も読める → Failing は鳴らない ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_dist_reconcile_ok{job="node", instance="node-exporter:9100"}'
+        values: '1x300'
+      - series: 'kizashi_drift_dist_audit_readable{job="node", instance="node-exporter:9100"}'
+        values: '1x300'
+    alert_rule_test:
+      - eval_time: 4h
+        alertname: EDRDistReconcileFailing
+        exp_alerts: []
+
+  # ── 毎時走っている → Stale は鳴らない ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_dist_reconcile_last_run_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '0+60x480'
+    alert_rule_test:
+      - eval_time: 8h
+        alertname: EDRDistReconcileStale
+        exp_alerts: []
+
+  # ── 走らなくなった（時刻が進まない）→ 3 時間＋15 分で鳴る ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_drift_dist_reconcile_last_run_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '0x300'
+    alert_rule_test:
+      - eval_time: 3h
+        alertname: EDRDistReconcileStale
+        exp_alerts: []
+      - eval_time: 3h30m
+        alertname: EDRDistReconcileStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "配布ディレクトリの警報の照合が 3 時間以上走っていません"
+              description: "/var/lib/edr-drift/edr_dist_reconcile.prom が 3h 30m 0s 更新されていません。この間、EDRDistAlertUnexplained は**鳴りません**。 `systemctl status edr-drift-check.timer` と install.sh の写しを確かめてください。"

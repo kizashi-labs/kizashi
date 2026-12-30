@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/edr-platform/server/internal/srcscan"
 )
 
 // The process-execution anomaly detector counts rows in `events` keyed on
@@ -37,7 +39,7 @@ func TestAnomalyQueriesAreScopedToProcessEvents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("anomaly.go を読めません: %v", err)
 	}
-	body := string(src)
+	body := srcscan.Code(src)
 
 	for _, fn := range []string{"DetectAnomalies", "UpdateBaselines"} {
 		q := functionBody(t, body, fn)

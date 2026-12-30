@@ -1,0 +1,12 @@
+# DB-IP Lite は毎月初めに出る。少し遅らせて月 1 回取り直す。
+# 止まっていた月は、次に起きたときに取り返す（Persistent=true）。
+[Unit]
+Description=EDR GeoIP mmdb を月に 1 回取り直す
+
+[Timer]
+OnCalendar=*-*-03 04:00:00 UTC
+RandomizedDelaySec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

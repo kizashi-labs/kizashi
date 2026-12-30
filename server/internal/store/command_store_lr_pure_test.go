@@ -5,6 +5,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/edr-platform/server/internal/srcscan"
 )
 
 // コマンド種別の分類（`isLiveResponseCommandType` /
@@ -219,7 +221,7 @@ func TestTheSubjectMatchesWhatIngestionSubscribesTo(t *testing.T) {
 		t.Fatalf("%s を読めません: %v。**購読側と照合できません**", path, err)
 	}
 	const quoted = `"commands.*.live_response_start"`
-	if !strings.Contains(string(src), quoted) {
+	if !strings.Contains(srcscan.Code(src), quoted) {
 		t.Fatalf("%s に %s がありません。購読側が変わったのなら、"+
 			"送る側 (liveResponseSubject) も見直してください", path, quoted)
 	}

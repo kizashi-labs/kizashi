@@ -113,18 +113,18 @@ func (d *LocalAnomalyDetector) ScoreProcess(evt collector.ProcessEvent) AnomalyS
 	score := 0.0
 	var reasons []string
 
-	// 1. Check suspicious parent-child relationship
-	if children, ok := d.baseline.suspiciousParents[normalizeProcessName(evt.ProcessName)]; ok {
-		// This process is a known suspicious parent - check if spawning risky child
-		_ = children
-	}
-
-	// Reverse check: is THIS process a suspicious child of its parent?
-	for parent, suspiciousChildren := range d.baseline.suspiciousParents {
-		_ = parent
-		for _, child := range suspiciousChildren {
-			if normalizeProcessName(evt.ProcessName) == child {
-				// Suspicious child spawned - check parent
+	// 1. Check suspicious parent-child relationship: is THIS process a risky
+	// child of ITS OWN parent?
+	//
+	// **実際の親（ParentName）を見る** (#1235)。以前は表のすべての親を回り、
+	// 子の一覧にこのプロセス名があるたびに 0.35 を足していた。powershell.exe は
+	// 9 つの親の一覧に載っているので、親が何であっても 3.15 → 1.0 になり、
+	// 管理ツールのインベントリ取得が 10 分おきにローカルアラートになっていた
+	// （7 日で 4.8MB の WARN）。親が分からないときは点を付けない。
+	if parent := normalizeProcessName(evt.ParentName); parent != "" {
+		child := normalizeProcessName(evt.ProcessName)
+		for _, c := range d.baseline.suspiciousParents[parent] {
+			if c == child {
 				score += 0.35
 				reasons = append(reasons, "suspicious parent-child process chain")
 				break
@@ -231,7 +231,7 @@ func (d *LocalAnomalyDetector) ScoreFile(evt collector.FileEvent) AnomalyScore {
 	// 1. Mass file modification (ransomware pattern)
 	// Tracked by caller over time window - here just flag individual signals
 
-	// 2. Modification of sensitive files
+	// 2. Touching sensitive files (modification, or a read audited as "access")
 	sensitivePaths := []string{
 		"/etc/passwd", "/etc/shadow", "/etc/sudoers",
 		`c:\windows\system32\drivers\etc\hosts`,
@@ -243,7 +243,14 @@ func (d *LocalAnomalyDetector) ScoreFile(evt collector.FileEvent) AnomalyScore {
 	for _, sp := range sensitivePaths {
 		if contains(pathLower, sp) {
 			score += 0.5
-			reasons = append(reasons, "modification of sensitive system file")
+			// 読み取り監査（action "access"）でも同じ点数で鳴るので、理由を
+			// 「変更」と書くと読み手を誤らせる（2026-11-02、root の cat /etc/shadow が
+			// "modification of sensitive system file" と出た）。点数は変えない。
+			if evt.Action == "access" {
+				reasons = append(reasons, "read of sensitive system file")
+			} else {
+				reasons = append(reasons, "modification of sensitive system file")
+			}
 			break
 		}
 	}

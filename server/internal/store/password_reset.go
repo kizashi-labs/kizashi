@@ -136,14 +136,25 @@ func (s *PasswordResetStore) MarkUsed(ctx context.Context, rawToken string) erro
 
 	for _, r := range candidates {
 		if bcrypt.CompareHashAndPassword([]byte(r.hash), []byte(rawToken)) == nil {
-			_, err = s.pool.Exec(ctx,
-				"UPDATE password_reset_tokens SET used = TRUE WHERE id = $1",
+			// **使い切りは 1 回だけ通す。** `AND NOT used` を付けて、同じリンクが
+			// 同時に 2 回押されても、使用済みに変えられるのは片方だけにする
+			// （もう片方は 0 行になり、無効なトークンとして断られる）。
+			tag, err := s.pool.Exec(ctx,
+				"UPDATE password_reset_tokens SET used = TRUE WHERE id = $1 AND NOT used",
 				r.id,
 			)
-			return err
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 {
+				return ErrInvalidResetToken
+			}
+			return nil
 		}
 	}
-	return nil
+	// 以前はここで nil を返していた —— 一致するトークンが無くても「使い切った」と
+	// 答えていた。呼び出し側はそれを成功と読む。
+	return ErrInvalidResetToken
 }
 
 // CleanupExpired は期限切れのトークンを削除する。

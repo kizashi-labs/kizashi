@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/edr-platform/server/internal/cache"
+	"github.com/edr-platform/server/internal/store"
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
@@ -49,6 +50,24 @@ func (h *SystemHandler) Status(c *gin.Context) {
 
 	if h.cache != nil {
 		resp["cache_stats"] = h.cache.Stats()
+	}
+
+	// **テナント分離が実際に効いているか。**
+	//
+	// 方針 (migration 451/453/454/455) は fail-closed だが、**スーパーユーザは
+	// RLS を無条件で素通りする。** APP_DATABASE_URL を設定するまでは効かない
+	// （台帳 P1-4 の「残」）。その状態は外形からは正常に見えるので、ここに出す。
+	// **実行時のプール**で測る —— 所有者接続で測っても意味がない。
+	if h.pool != nil {
+		ti := store.CheckTenantIsolation(ctx, h.pool)
+		resp["tenant_isolation"] = gin.H{
+			"enforced":      ti.Enforced(),
+			"reason":        ti.Reason(),
+			"role":          ti.Role,
+			"bypasses_rls":  ti.BypassesRLS,
+			"forced_tables": ti.ForcedTables,
+			"hint":          "docs/ops/RLSテナント分離有効化ランブック.md",
+		}
 	}
 
 	now := time.Now().Format(time.RFC3339)
@@ -135,6 +154,24 @@ func (h *SystemHandler) DBStats(c *gin.Context) {
 		SeqScans   int64  `json:"seq_scans"`
 		IdxScans   int64  `json:"idx_scans"`
 	}
+	// unavailable は「読めなかったもの」とその理由。
+	//
+	// **空の配列と「読めなかった」を同じにしない。** ここは以前 3 つとも
+	// `if err == nil { … }` で、失敗すると**何も記録されないまま空で返って
+	// いた** —— 画面には「スロークエリ 0 件」「テーブル 0 個」と出て、
+	// 健全に見える（台帳 project_swallowed_reads_ledger_progress）。
+	//
+	// table_sizes は実際にこれで null になったことがある（下のコメント参照）。
+	// slow_queries は **pg_stat_statements を有効にしている所が無い**ので
+	// 常に読めない（2026-10-22 実測。migration にも compose にも deploy にも
+	// `CREATE EXTENSION pg_stat_statements` は無い）。
+	unavailable := map[string]string{}
+	note := func(what string, err error) {
+		unavailable[what] = err.Error()
+		slog.Warn("DB 統計の一部を読めませんでした（画面には「未計測」と出ます）",
+			"項目", what, "error", err)
+	}
+
 	var tableSizes []tableSize
 	// Use relid (the table OID) rather than quote_ident(relname): under
 	// TimescaleDB the same relname (e.g. "chunk") exists in multiple schemas,
@@ -150,7 +187,9 @@ func (h *SystemHandler) DBStats(c *gin.Context) {
 		FROM pg_stat_user_tables
 		ORDER BY pg_total_relation_size(relid) DESC
 		LIMIT 20`)
-	if err == nil {
+	if err != nil {
+		note("table_sizes", err)
+	} else {
 		defer rows.Close()
 		for rows.Next() {
 			var ts tableSize
@@ -159,7 +198,7 @@ func (h *SystemHandler) DBStats(c *gin.Context) {
 			}
 		}
 		if err := rows.Err(); err != nil {
-			slog.Warn("row iteration error", "error", err)
+			note("table_sizes", err)
 		}
 	}
 
@@ -175,7 +214,9 @@ func (h *SystemHandler) DBStats(c *gin.Context) {
 		FROM pg_stat_user_indexes
 		ORDER BY idx_scan DESC
 		LIMIT 30`)
-	if err == nil {
+	if err != nil {
+		note("index_usage", err)
+	} else {
 		defer idxRows.Close()
 		for idxRows.Next() {
 			var iu indexUsage
@@ -184,7 +225,7 @@ func (h *SystemHandler) DBStats(c *gin.Context) {
 			}
 		}
 		if err := idxRows.Err(); err != nil {
-			slog.Warn("row iteration error", "error", err)
+			note("index_usage", err)
 		}
 	}
 
@@ -201,7 +242,9 @@ func (h *SystemHandler) DBStats(c *gin.Context) {
 		FROM pg_stat_statements
 		ORDER BY mean_exec_time DESC
 		LIMIT 10`)
-	if err == nil {
+	if err != nil {
+		note("slow_queries", err)
+	} else {
 		defer sqRows.Close()
 		for sqRows.Next() {
 			var sq slowQuery
@@ -210,8 +253,15 @@ func (h *SystemHandler) DBStats(c *gin.Context) {
 			}
 		}
 		if err := sqRows.Err(); err != nil {
-			slog.Warn("row iteration error", "error", err)
+			note("slow_queries", err)
 		}
+	}
+
+	// Database size. 画面の「DB サイズ」はここまで 0 の直書きだった。
+	var databaseBytes int64
+	if err := h.pool.QueryRow(ctx,
+		`SELECT pg_database_size(current_database())`).Scan(&databaseBytes); err != nil {
+		note("database_bytes", err)
 	}
 
 	// Connection count
@@ -226,7 +276,12 @@ func (h *SystemHandler) DBStats(c *gin.Context) {
 		"table_sizes":      tableSizes,
 		"index_usage":      indexUsages,
 		"slow_queries":     slowQueries,
+		"database_bytes":   databaseBytes,
 		"connection_count": connectionCount,
+		// **読めなかったものを名指しで返す。** 画面はこれを見て「未計測」と
+		// 出す。空の配列だけを渡すと、0 件なのか読めなかったのか区別が
+		// 付かない。
+		"unavailable": unavailable,
 	})
 }
 

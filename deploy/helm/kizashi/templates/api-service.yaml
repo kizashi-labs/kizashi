@@ -18,7 +18,23 @@ spec:
       port: {{ .Values.api.service.httpPort }}
       targetPort: http
       protocol: TCP
-    - name: grpc
-      port: {{ .Values.api.service.grpcPort }}
-      targetPort: grpc
+---
+# CA の署名口（casigner、:8092）。**常に ClusterIP で、Ingress にも LoadBalancer にも
+# 出さない**（api.service.type を LoadBalancer にしても、こちらは外へ出ない）。
+# 叩くのは ingestion だけで、守りは共有鍵（Secret の ca-signer-token）。
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "kizashi.fullname" . }}-ca-signer
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kizashi.componentLabels" (dict "root" . "component" "api") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "kizashi.componentSelectorLabels" (dict "root" . "component" "api") | nindent 4 }}
+  ports:
+    - name: ca-signer
+      port: {{ .Values.api.ports.caSigner }}
+      targetPort: ca-signer
       protocol: TCP

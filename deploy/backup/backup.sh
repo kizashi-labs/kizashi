@@ -92,11 +92,11 @@ check_prerequisites() {
     case "${BACKUP_DEST}" in
         s3)
             [[ -z "${S3_BUCKET:-}" ]] && die "S3_BUCKET が設定されていません。"
-            command -v aws &>/dev/null || die "AWS CLI が見つかりません。"
+            command -v aws &>/dev/null || die "AWS CLI が見つかりません。docker-compose.backup.yml のイメージ（Dockerfile.backup）には入っています。ホストで直に流すなら aws CLI を入れてください。"
             ;;
         gcs)
             [[ -z "${GCS_BUCKET:-}" ]] && die "GCS_BUCKET が設定されていません。"
-            command -v gsutil &>/dev/null || die "gsutil が見つかりません。"
+            command -v gsutil &>/dev/null || die "gsutil が見つかりません。docker-compose.backup.yml のイメージには入れていません（Dockerfile.backup の注記）。gsutil の入ったホストで直に流してください。"
             ;;
         local) ;;
         *) die "BACKUP_DEST の値が無効です: ${BACKUP_DEST} (local|s3|gcs)" ;;
@@ -155,8 +155,6 @@ run_pg_dump() {
     fi
 
     generate_checksum "${output_path}"
-
-    echo "${output_path}"
 }
 
 # ---------------------------------------------------------------------------
@@ -250,8 +248,12 @@ main() {
     prepare_local_dir
 
     # バックアップ実行
-    local backup_file
-    backup_file="$(run_pg_dump)"
+    # ★パスは $(run_pg_dump) で受け取らない。run_pg_dump の log_info も標準出力へ
+    # 出るので、受け取った値にログの行が混ざり、upload_to_s3 に複数行の「パス」が
+    # 渡って `aws s3 cp` が必ず失敗していた（2026-12-22 に compose 経由で流して
+    # 初めて見えた。見直し B6。local では完了の行が崩れるだけで気づかれなかった）。
+    local backup_file="${BACKUP_DIR}/${BACKUP_FILENAME}"
+    run_pg_dump
 
     # クラウドへのアップロード
     case "${BACKUP_DEST}" in

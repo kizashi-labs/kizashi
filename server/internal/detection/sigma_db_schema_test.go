@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/edr-platform/server/internal/srcscan"
 )
 
 // The Sigma DB loader's query used to reference four columns that do not exist:
@@ -136,7 +138,7 @@ func TestSigmaDBQueryDoesNotReadTheBrokenSources(t *testing.T) {
 		{"yara_rules", []string{"type", "is_active"}, "it stores raw YARA text, not Sigma YAML"},
 		{"custom_alert_rules", []string{"rule_yaml"}, "it stores a JSONB condition list, not Sigma YAML"},
 	} {
-		if !strings.Contains(string(src), "FROM "+bad.table) {
+		if !strings.Contains(srcscan.Code(src), "FROM "+bad.table) {
 			continue
 		}
 		// Reading the table is only defensible once its columns actually exist.

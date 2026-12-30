@@ -39,6 +39,10 @@ type QuarantineFilter struct {
 	AgentID string // exact match
 	Search  string // partial match on original_path or hash_sha256
 	Status  string // "quarantined" | "restored" | "" (all)
+	// Tenant limits the list to files on the tenant's endpoints (plus endpoints
+	// whose row names no tenant). Empty = no limit. quarantined_files has no
+	// tenant column and no RLS, so the handler must always set this.
+	Tenant string
 }
 
 // List returns quarantined files with optional filtering.
@@ -61,6 +65,13 @@ func quarantineListWhere(f QuarantineFilter) (string, []interface{}) {
 	if f.Search != "" {
 		conds = append(conds, fmt.Sprintf("(original_path ILIKE $%d OR hash_sha256 ILIKE $%d)", i, i))
 		args = append(args, "%"+f.Search+"%")
+		i++
+	}
+	if f.Tenant != "" {
+		conds = append(conds, fmt.Sprintf(
+			"agent_id IN (SELECT id FROM agents WHERE tenant_id::text = $%d)", i))
+		args = append(args, f.Tenant)
+		//lint:ignore SA4006 最後の絞り込みなので i は読まれない。消すと次に足す人が番号を 1 つ飛ばす
 		i++
 	}
 	if f.Status == "quarantined" {

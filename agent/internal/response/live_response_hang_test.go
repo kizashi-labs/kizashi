@@ -62,11 +62,14 @@ func TestLiveResponsePoller_HungCommandDoesNotStallPolling(t *testing.T) {
 	var polls int64
 	srv := newPollServer(t, sleepCmd(60), &polls)
 
-	p := StartLiveResponse(t.Context(), LiveResponseStartPayload{
+	p, err := StartLiveResponse(t.Context(), srv.URL, LiveResponseStartPayload{
 		SessionID:   "s1",
 		Token:       "t1",
 		CallbackURL: srv.URL,
 	})
+	if err != nil {
+		t.Fatalf("StartLiveResponse: %v", err)
+	}
 	defer p.Stop()
 
 	// Polls run every second. If the hung command blocked the loop, the count

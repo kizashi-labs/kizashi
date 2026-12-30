@@ -38,27 +38,54 @@ import (
 // 抑止が消えて困る種類の重複ではないので、理由を書いて外します。
 
 // **1行読みの error を捨ててよい箇所。** 鍵は `ファイル名:関数名` です。
-var discardedReadReasons = map[string]string{
-	// ── 重複の抑止（読めなければ「まだ無い」に倒れます） ─────────────
-	"agent_health_alerter.go:maybeCreateAlert":          "重複抑止。読めなければアラートがもう1件出るだけで、消えることはありません。",
-	"compliance_alerter.go:maybeCreateAlert":            "同上。",
-	"mdm_credential_expiry_checker.go:maybeCreateAlert": "同上。",
-	"cert_expiry_checker.go:maybeCreateCertAlert":       "同上。",
-	"retro_ioc_hunter.go:createRetroAlert":              "同上（イベントIDでの重複抑止）。",
-	"retro_rule_hunter.go:createRetroRuleAlert":         "同上（イベント×ルールでの重複抑止）。",
-	"vulnerability_scanner.go:scan":                     "同上（24時間の CVE 重複抑止）。",
-	"darkweb_scheduler.go:checkPostMatches":             "同上（検知行の重複抑止）。**照合対象とキャッシュの読み出しは直しました** —— あちらは読めないと照合そのものが行われません。",
-	"darkweb_scheduler.go:syncRansomwareLive":           "同上。",
-}
-
-// 実測 (2026-08-12): 直したあと 11 か所。
-const minDiscardedReads = 5
+//
+// 2026-11-13 に 0 件になった（docs/debt/P4.md の P4-23）。重複の抑止 10 件は、
+// 読めなかったら記録して見送る（6 件）・その回を打ち切る（darkweb 2 件・
+// retro 2 件）に直した。**ここに足すときは、その 0 が何を決めているかを書くこと。**
+var discardedReadReasons = map[string]string{}
 
 // **件数も留めます。** 理由の鍵は `ファイル名:関数名` なので、**同じ関数に
 // もう1つ増やしても鍵は変わりません** —— 実際、`checkPostMatches` には
 // 重複抑止（理由あり）とキャッシュの読み出し（直した）が同居していて、
 // 後者を元に戻しても鍵の検査は通りました。数を留めると、そこが落ちます。
-const discardedReadSiteCount = 9
+const discardedReadSiteCount = 0
+
+// discardedReadFixture は走査が届いていることを確かめる試料。**0 件になった
+// ので、実物の件数では「走査が壊れて 0」と区別できない。** 捨てている形を
+// わざと書いた試料を一時ディレクトリに置き、走査がそれを見つけることを見る。
+const discardedReadFixture = `package fixture
+
+import "context"
+
+type row interface{ Scan(...any) error }
+type pool interface{ QueryRow(context.Context, string, ...any) row }
+
+func countOpen(ctx context.Context, p pool) int {
+	var n int
+	_ = p.QueryRow(ctx, "SELECT COUNT(*) FROM alerts WHERE status = 'open'").Scan(&n)
+	return n
+}
+`
+
+func TestDiscardedReadScannerStillFindsTheShape(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "fixture.go"), []byte(discardedReadFixture), 0o600); err != nil {
+		t.Fatalf("試料を書けません: %v", err)
+	}
+	sites := discardedReadSites(t, dir)
+	if len(sites) != 1 {
+		t.Fatalf("走査が届いていません: 捨てている形を 1 つ書いた試料で %d か所", len(sites))
+	}
+	if got := sites[0].key(); got != "fixture.go:countOpen" {
+		t.Errorf("理由の宛先 = %q（want fixture.go:countOpen）", got)
+	}
+	if !discardedReadNeedsAReason(sites[0], map[string]string{}) {
+		t.Error("理由の無い試料の箇所を「理由が要る」と言いません")
+	}
+	if stale := staleReadReasonKeys(map[string]string{"gone.go:f": "x"}, nil); len(stale) != 1 {
+		t.Errorf("宛先の消えた理由を挙げません: %v", stale)
+	}
+}
 
 type readSite struct {
 	file string
@@ -71,11 +98,6 @@ func (s readSite) key() string { return s.file + ":" + s.fn }
 func TestEveryDiscardedRowReadHasAReason(t *testing.T) {
 	sites := discardedReadSites(t, schedulerDir)
 
-	// **0件を検査して緑を返すのがいちばん高くつきます。**
-	if len(sites) < minDiscardedReads {
-		t.Fatalf("走査が届いていません: 捨てている1行読みが %d か所しか"+
-			"見えません（実測 11、床 %d）", len(sites), minDiscardedReads)
-	}
 	t.Logf("捨てている1行読み: %d か所 / 理由: %d 件",
 		len(sites), len(discardedReadReasons))
 
@@ -272,9 +294,5 @@ func TestTheDiscardedReadScanRecognisesTheRealThing(t *testing.T) {
 	}
 }
 
-// 床の判定が効くこと。
-func TestTheDiscardedReadFloorNoticesAnEmptyWalk(t *testing.T) {
-	if minDiscardedReads < 1 {
-		t.Fatal("床が 0 以下です。**どんな走査も「届いた」と言います**")
-	}
-}
+// 床の判定は、実物が 0 件になった（2026-11-13）ので試料で見る
+// （TestDiscardedReadScannerStillFindsTheShape）。

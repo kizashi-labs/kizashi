@@ -68,7 +68,7 @@ function ResetPasswordForm() {
         <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-64 h-64 rounded-full bg-[#e8002d]/5 blur-3xl pointer-events-none" />
 
         <div className="relative z-10 flex flex-col items-center text-center">
-          <div className="w-20 h-20 rounded-xl bg-linear-to-br from-[#e8002d] to-[#a80020] flex items-center justify-center shadow-falcon-glow-red mb-6">
+          <div className="w-20 h-20 rounded-xl bg-linear-to-br from-[#e8002d] to-[#a80020] flex items-center justify-center shadow-kizashi-glow-red mb-6">
             <Shield className="w-10 h-10 text-white" strokeWidth={1.5} />
           </div>
           <h1 className="text-2xl font-bold text-white tracking-tight mb-2">Kizashi</h1>
@@ -121,7 +121,7 @@ function ResetPasswordForm() {
                 <h2 className="text-white font-bold text-xl">新しいパスワードを設定</h2>
               </div>
               <p className="text-[#7d92b0] text-sm mb-8">
-                新しいパスワードを入力してください。8文字以上で英字と数字を含む必要があります。
+                新しいパスワードを入力してください。組織のパスワードポリシー（既定では 12 文字以上で、大文字・小文字・数字・記号をそれぞれ含む）を満たす必要があります。
               </p>
 
               {!token && error && <ErrorBox message={error} />}

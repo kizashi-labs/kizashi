@@ -38,10 +38,15 @@ func NewAlertNotifStore(pool *pgxpool.Pool) *AlertNotifStore {
 	return &AlertNotifStore{pool: pool}
 }
 
-// List returns all notification channels ordered by creation time.
-func (s *AlertNotifStore) List(ctx context.Context) ([]AlertNotifChannel, error) {
+// List returns one tenant's notification channels ordered by creation time.
+//
+// Every method here takes the tenant: notification_channels had no tenant
+// column before migration 497, and these routes returned and changed every
+// tenant's channels (webhook URLs, SMTP settings).
+func (s *AlertNotifStore) List(ctx context.Context, tenantID string) ([]AlertNotifChannel, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT id, name, type, config, enabled, created_at, updated_at FROM notification_channels ORDER BY created_at DESC`)
+		`SELECT id, name, type, config, enabled, created_at, updated_at FROM notification_channels
+		 WHERE tenant_id = $1::uuid ORDER BY created_at DESC`, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -64,23 +69,23 @@ func (s *AlertNotifStore) List(ctx context.Context) ([]AlertNotifChannel, error)
 }
 
 // Create inserts a new notification channel and returns the created record.
-func (s *AlertNotifStore) Create(ctx context.Context, in CreateAlertNotifChannelInput) (AlertNotifChannel, error) {
+func (s *AlertNotifStore) Create(ctx context.Context, tenantID string, in CreateAlertNotifChannelInput) (AlertNotifChannel, error) {
 	var c AlertNotifChannel
 	err := s.pool.QueryRow(ctx,
-		`INSERT INTO notification_channels (name, type, config, enabled) VALUES ($1, $2, $3, $4)
+		`INSERT INTO notification_channels (name, type, config, enabled, tenant_id) VALUES ($1, $2, $3, $4, $5::uuid)
          RETURNING id, name, type, config, enabled, created_at, updated_at`,
-		in.Name, in.Type, in.Config, in.Enabled,
+		in.Name, in.Type, in.Config, in.Enabled, tenantID,
 	).Scan(&c.ID, &c.Name, &c.Type, &c.Config, &c.Enabled, &c.CreatedAt, &c.UpdatedAt)
 	return c, err
 }
 
 // Update modifies an existing notification channel by ID.
-func (s *AlertNotifStore) Update(ctx context.Context, id string, in CreateAlertNotifChannelInput) (AlertNotifChannel, error) {
+func (s *AlertNotifStore) Update(ctx context.Context, tenantID, id string, in CreateAlertNotifChannelInput) (AlertNotifChannel, error) {
 	var c AlertNotifChannel
 	err := s.pool.QueryRow(ctx,
 		`UPDATE notification_channels SET name=$1, type=$2, config=$3, enabled=$4, updated_at=NOW()
-         WHERE id=$5 RETURNING id, name, type, config, enabled, created_at, updated_at`,
-		in.Name, in.Type, in.Config, in.Enabled, id,
+         WHERE id=$5 AND tenant_id = $6::uuid RETURNING id, name, type, config, enabled, created_at, updated_at`,
+		in.Name, in.Type, in.Config, in.Enabled, id, tenantID,
 	).Scan(&c.ID, &c.Name, &c.Type, &c.Config, &c.Enabled, &c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
 		return c, fmt.Errorf("notification channel not found: %w", err)
@@ -89,8 +94,8 @@ func (s *AlertNotifStore) Update(ctx context.Context, id string, in CreateAlertN
 }
 
 // Delete removes a notification channel by ID.
-func (s *AlertNotifStore) Delete(ctx context.Context, id string) error {
-	res, err := s.pool.Exec(ctx, `DELETE FROM notification_channels WHERE id=$1`, id)
+func (s *AlertNotifStore) Delete(ctx context.Context, tenantID, id string) error {
+	res, err := s.pool.Exec(ctx, `DELETE FROM notification_channels WHERE id=$1 AND tenant_id = $2::uuid`, id, tenantID)
 	if err != nil {
 		return err
 	}
@@ -101,10 +106,11 @@ func (s *AlertNotifStore) Delete(ctx context.Context, id string) error {
 }
 
 // Get returns a single notification channel by ID.
-func (s *AlertNotifStore) Get(ctx context.Context, id string) (AlertNotifChannel, error) {
+func (s *AlertNotifStore) Get(ctx context.Context, tenantID, id string) (AlertNotifChannel, error) {
 	var c AlertNotifChannel
 	err := s.pool.QueryRow(ctx,
-		`SELECT id, name, type, config, enabled, created_at, updated_at FROM notification_channels WHERE id=$1`, id,
+		`SELECT id, name, type, config, enabled, created_at, updated_at FROM notification_channels
+		 WHERE id=$1 AND tenant_id = $2::uuid`, id, tenantID,
 	).Scan(&c.ID, &c.Name, &c.Type, &c.Config, &c.Enabled, &c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
 		return c, fmt.Errorf("notification channel not found: %w", err)

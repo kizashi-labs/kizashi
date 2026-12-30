@@ -3,10 +3,8 @@
 
 対象:
   server/internal/scheduler/bare_log_and_return_test.go
-  server/internal/scheduler/backup_scheduler.go
   server/internal/scheduler/darkweb_scheduler.go
   server/internal/scheduler/api_key_rotator.go
-  server/internal/scheduler/realtime_correlator.go
 
 `internal/scheduler` のワーカーには報告する相手がいません。呼び出し側は
 次の周回です。`fail(ctx, err, …)` はその行き先で、`trackRun` が
@@ -20,13 +18,13 @@
 実測 (2026-08-12): 34 か所を1つずつ読み、**5 か所は本当に「この回は
 仕事を終えられなかった」でした**:
 
-    backup_scheduler   pg_dump 失敗 / 整合性検証の失敗
     darkweb_scheduler  照合対象を読めなかった / キャッシュを解釈できなかった
     api_key_rotator    列の存在確認の error を `_ =` で捨てていて、
                        **DB が応答しないだけで「列が無い」**になっていた
 
 もう1つ、`realtime_correlator` のアラート解釈失敗は**回の外**（NATS の
-購読コールバック）なので `metrics.BackgroundFailed` に出しました。
+購読コールバック）なので `metrics.BackgroundFailed` に出しました
+（realtime_correlator は #674 で廃止したので、その変異も外した）。
 
 残りの 29 か所には理由を書きました（25 の宛先）。理由の側も、宛先が
 実在することを見ます —— **直した箇所の理由が残ると、次に同じ場所が
@@ -53,10 +51,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from mutate import Harness  # noqa: E402
 
 T = 'server/internal/scheduler/bare_log_and_return_test.go'
-B = 'server/internal/scheduler/backup_scheduler.go'
 D = 'server/internal/scheduler/darkweb_scheduler.go'
 A = 'server/internal/scheduler/api_key_rotator.go'
-RC = 'server/internal/scheduler/realtime_correlator.go'
 CSC = 'server/internal/scheduler/compliance_scorer.go'
 IOT = 'server/internal/api/handlers/iot_ot_handler.go'
 PT = 'server/internal/store/probe_error_test.go'
@@ -93,7 +89,7 @@ PROBE_WAS = """\t_ = r.pool.QueryRow(ctx,
 SCORER_NOW = """\tvar recentAuditLogs int
 \tif store.TableIsThere(ctx, s.pool, "audit_logs") {
 \t\tif err := s.pool.QueryRow(ctx, `
-\t\t\tSELECT COUNT(*) FROM audit_logs WHERE created_at >= NOW() - INTERVAL '30 days'`,
+\t\t\tSELECT COUNT(*) FROM audit_logs WHERE tenant_id = $1::uuid AND created_at >= NOW() - INTERVAL '30 days'`, tenantID,
 \t\t).Scan(&recentAuditLogs); err != nil {
 \t\t\tfail(ctx, err, "コンプライアンススコア: 監査ログを数えられないため記録しません")
 \t\t\treturn
@@ -108,7 +104,7 @@ SCORER_WAS = """\tvar auditLogCount int
 \tvar recentAuditLogs int
 \tif auditLogCount > 0 {
 \t\t_ = s.pool.QueryRow(ctx, `
-\t\t\tSELECT COUNT(*) FROM audit_logs WHERE created_at >= NOW() - INTERVAL '30 days'`,
+\t\t\tSELECT COUNT(*) FROM audit_logs WHERE tenant_id = $1::uuid AND created_at >= NOW() - INTERVAL '30 days'`, tenantID,
 \t\t).Scan(&recentAuditLogs)
 \t}
 \t_ = store.TableIsThere
@@ -116,13 +112,38 @@ SCORER_WAS = """\tvar auditLogCount int
 
 CASES = [
     # ── 直した5か所 ──────────────────────────────────────────────────────
-    (B, '\t\tfail(ctx, pgErr, "pg_dumpに失敗しました")\n',
-        '\t\tslog.Error("pg_dumpに失敗しました", "error", pgErr)\n',
-     'pg_dump の失敗が、回に届かなくなる（**元の実装。バックアップを1つも'
-     '取れていない回が、成功として刻まれます**）'),
-    (B, '\t\tfail(ctx, verifyErr, "バックアップの整合性検証に失敗しました", "filename", filename)\n',
-        '\t\tslog.Error("バックアップの整合性検証に失敗しました", "filename", filename, "error", verifyErr)\n',
-     '整合性検証の失敗が、回に届かなくなる（**元の実装**）'),
+    # stderr を記録するようになったので引数が増えました。**変異の意図は同じ**
+    # —— fail() を素の slog.Error に落とすと、その回は失敗として刻まれません。
+    #
+    # 2026-09-07: `lastLine` が `internal/backup` へ移り `backup.LastLine` に
+    # なりました。**pattern が当たらなくなると、この変異は走らせるたびに
+    # SKIP で緑を返します** —— 検査が消えたのではなく、対象を見失った状態です。
+    # 2026-09-08: バックアップの周期が `internal/backup.Runner` へ移り、
+    # **この仕様書が見る形がここから無くなりました。**
+    #
+    # 移設前は各段が `fail(...)` のあと `return` していたので、
+    # 「slog に落として return する」形でした。移設後の報告は
+    #
+    #     if err := s.runner.RunOnce(ctx); err != nil {
+    #         fail(ctx, err, "バックアップに失敗しました")
+    #     }
+    #
+    # の 1 か所だけで、**後ろに `return` がありません。** 錨を貼り替えて
+    # `slog.Error` に落とす変異を置いてみましたが、`RUN` に並ぶ静的走査は
+    # どれもこの形を見ないので **実走で survived になりました**
+    # （`--check` は緑を返します）。
+    #
+    # **誰も殺せない変異は、緑を返すだけの飾りです。** 貼り替えるより
+    # 「その形が無くなった」として減らすのが正しい、と判断しました。
+    # 「バックアップの失敗が回に届く」こと自体は、Runner が失敗を
+    # `backups` 表に必ず記録することと、`internal/backup` のテストで見ています。
+    # 2026-09-08: 整合性検証の失敗を「成功」として返す変異をここに置き
+    # かけましたが、**取り下げました。** この仕様書を殺すのは
+    # `TestEveryBareLogAndReturnHasAReason` 系の**静的走査**で、
+    # 「slog に落として return する形」しか見ません。
+    # `return fmt.Errorf(...)` → `return nil` はその形ではないので、
+    # **誰も殺せず、走らせるたびに survived を返す変異**になります。
+    # 実走で確かめて分かりました —— **`--check` は緑を返します。**
     (D, '\t\tfail(ctx, err, "ダークウェブ: 照合対象を取得できませんでした")\n',
         '\t\tslog.Error("ダークウェブ: 照合対象を取得できませんでした", "error", err)\n',
      'ダークウェブの照合対象が読めなかったことが、回に届かなくなる'
@@ -135,12 +156,6 @@ CASES = [
      '列の存在確認の error をまた捨てる（**元の実装。DB が応答しない'
      'だけで「列が無い」になり、期限切れ間近の API キーの通知が'
      '丸ごと飛びます**）'),
-    (RC, '\t\tmetrics.BackgroundFailed("realtime_correlator", err,\n'
-         '\t\t\t"相関: アラートのメッセージを解釈できず、相関に載せませんでした")\n',
-         '\t\t_ = metrics.BackgroundFailed\n'
-         '\t\tslog.Error("相関: アラートのメッセージを解釈できず、相関に載せませんでした", "error", err)\n',
-     '相関に載らなかったアラートが、計測に出なくなる（**元の実装。'
-     'ここは回の外なので、部品ごとの件数が唯一の出口です**）'),
 
     # ── 捨てていた存在確認（同じ形が他に2つありました） ──────────────────
     (CSC, SCORER_NOW, SCORER_WAS,
@@ -180,7 +195,7 @@ CASES = [
      '`slog.X(…)` を1つも見つけなくなる（**0件を検査して緑**）'),
     (T, 'const minBareLogAndReturnSites = 20', 'const minBareLogAndReturnSites = 0',
      '走査の床を 0 に落とす'),
-    (T, 'const bareLogAndReturnSiteCount = 20', 'const bareLogAndReturnSiteCount = 100',
+    (T, 'const bareLogAndReturnSiteCount = 31', 'const bareLogAndReturnSiteCount = 100',
      '件数を留めなくなる（**同じ関数に増やした分が、鍵の検査では'
      '見えません**）'),
     (T, '\treturn reasons[s.key()] == ""\n', '\treturn false\n',

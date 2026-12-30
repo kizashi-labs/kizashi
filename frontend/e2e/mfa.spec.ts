@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import { visibleWithin } from './helpers'
 
 // MFA(TOTP) 有効ユーザー mfa@example.com は CI で SEED_E2E_MFA_USER=true により
 // シードされる（server/cmd/api/main.go）。これらのテストは MFA プロンプト表示と
@@ -44,7 +45,7 @@ test.describe('MFA flow (TOTP)', () => {
 
     // Submit the MFA form
     const submitButton = page.getByRole('button', { name: /確認|verify|送信|submit/i }).first()
-    const hasSubmit = await submitButton.isVisible().catch(() => false)
+    const hasSubmit = await visibleWithin(submitButton, 3000)
     if (hasSubmit) {
       await submitButton.click()
     } else {

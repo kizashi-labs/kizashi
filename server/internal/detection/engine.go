@@ -10,6 +10,7 @@ package detection
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -18,12 +19,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/edr-platform/server/internal/aiconsent"
 	"github.com/edr-platform/server/internal/behavioral"
 	detectionrules "github.com/edr-platform/server/internal/detection/rules"
 	"github.com/edr-platform/server/internal/isolation"
 	"github.com/edr-platform/server/internal/metrics"
 	"github.com/edr-platform/server/internal/ml"
 	"github.com/edr-platform/server/internal/notification"
+	"github.com/edr-platform/server/internal/safego"
 	"github.com/edr-platform/server/internal/store"
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
@@ -48,6 +51,9 @@ type SIEMAlertPayload struct {
 	AIThreatName   string
 	AISummary      string
 	CreatedAt      time.Time
+	// RuleKey は alerts.rule_key（台帳 P4-28）。LEEF の EventID・CEF の
+	// Signature ID に使う（規則ごとに安定した値。アラート ID ではない）。
+	RuleKey string
 }
 
 // SuppressionHitCounter increments the hit count for a suppression rule.
@@ -57,12 +63,15 @@ type SuppressionHitCounter interface {
 
 // Engine is the central detection and auto-response orchestrator.
 type Engine struct {
-	nats           *nats.Conn
-	js             jetstream.JetStream
-	store          DetectionStore
-	aiAgent        *AIAgent
-	isolator       Isolator
-	rules          *detectionrules.RuleEngine
+	nats     *nats.Conn
+	js       jetstream.JetStream
+	store    DetectionStore
+	aiAgent  *AIAgent
+	isolator Isolator
+	rules    *detectionrules.RuleEngine
+	// tenantOf は端末のテナントを引く（段階 2）。テナントのルールがあるときだけ使う。
+	// nil ならテナントのルールはどれも当てない。
+	tenantOf       TenantResolver
 	notifier       *notification.Dispatcher // nil = notifications disabled
 	playbooks      *PlaybookRunner          // nil = playbooks disabled
 	iocMatcher     *IOCMatcher              // nil = IOC matching disabled
@@ -94,15 +103,77 @@ type Engine struct {
 // 行として書き続けアラートを氾濫させていた。両経路の意味論を揃えて横断的に抑制する。
 const alertDedupWindow = 5 * time.Minute
 
+// lineageDedupWindow は親子の系統（ProcessLineageAnalyzer）の間引きの窓。
+// 鍵 "lineage|<agent>|<行>" はこの窓でしか使わない（isDuplicateAlertWithin の約束）。
+const lineageDedupWindow = time.Hour
+
+// DetectionConsumerName は server-detect（Engine）が EVENTS ストリームに張る
+// durable consumer の名前。api の待機系（stateful_standby.go）はこの consumer の
+// 進み具合で server-detect の生死を判定するので、名前を変えるなら両方が変わる
+// よう、ここ 1 か所にだけ書く。
+const DetectionConsumerName = "detection-engine"
+
 // SetBaselineEngine attaches a per-agent behavioral baseline engine. When enabled,
 // the live process path flags processes never seen in an agent's own history
 // (deduped once per agent+process, gated, low severity). The engine's in-memory
 // baselines must be built separately (BuildBaseline) — the detection process runs
 // its own builder so this is self-contained.
+// SetTenantResolver はテナントのルールを当てるための引き手を設定する（段階 2）。
+func (e *Engine) SetTenantResolver(r TenantResolver) { e.tenantOf = r }
+
+// ruleTenant はこのイベントに当てるテナントを返す。テナントのルールが無ければ、
+// 端末を引かずに ""（共有のルールだけ）。引けなければ ""（今までどおり）。
+func (e *Engine) ruleTenant(ctx context.Context, agentID string) string {
+	if e.tenantOf == nil || agentID == "" || !e.rules.HasTenantRules() {
+		return ""
+	}
+	tenant, err := e.tenantOf(ctx, agentID)
+	if err != nil {
+		slog.Warn("検知エンジン: 端末のテナントを引けません。共有のルールだけで評価します",
+			"agent_id", agentID, "error", err)
+	}
+	return tenant
+}
+
 func (e *Engine) SetBaselineEngine(b *behavioral.Engine, enabled bool) {
 	e.baseline = b
 	e.baselineAlerts = enabled
 	e.baselineSeen = make(map[string]struct{}, 4096)
+}
+
+// buildBaselineAlert は行動ベースライン逸脱を保存すべきアラートに変換します。
+//
+// **切り出してあるのは、ここが結線の切れやすい場所だからです。** severity は
+// 以前 4 固定で、画面の「逸脱感度」は保存されるだけでした。behavioral 側で
+// 感度を severity に写しても、この組み立てが anom を読まなければ画面の設定は
+// また効かなくなります —— そして behavioral のテストは通ったままです。
+func buildBaselineAlert(anom *behavioral.AnomalyEvent, agentID, hostname, platform, process string, flatEvent map[string]interface{}) *StoredAlert {
+	var raw json.RawMessage
+	if len(flatEvent) > 0 {
+		raw = iocRawEvent(flatEvent)
+	}
+	return &StoredAlert{
+		RuleKey:  detectorKey("behavioral_baseline"),
+		Source:   AlertSourceBaseline,
+		ID:       generateAlertID(),
+		AgentID:  agentID,
+		Hostname: hostname,
+		OS:       platform,
+		RuleName: "行動ベースライン: 未知のプロセスが不審な場所から実行",
+		// 画面の「逸脱感度」から来ます。上限 8 は behavioral.deviationSeverity
+		// 側で担保しています (自動隔離帯 9 に単独で届かせない)。
+		Severity:    anom.AlertSeverity,
+		Status:      "open",
+		Title:       "通常見られないプロセスが不審な場所から実行: " + process,
+		Description: anom.Detail,
+		MITRETech:   "T1059",
+		// きっかけになったプロセスの開始イベント。無いと画面にも調査にも
+		// 「どのコマンドラインで・どの親から」が出ない（2026-11-05 の検証 EC2 で
+		// baseline の 7 日分 16 件がすべて raw_event 無しだった）。
+		RawEvent:  raw,
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
+	}
 }
 
 // markBaselineSeen records (and reports first-seen of) an agent+process key so the
@@ -128,9 +199,16 @@ func (e *Engine) markBaselineSeen(key string) bool {
 // The key space is bounded by (#agents × #distinct titles), so no eviction is
 // needed beyond a safety cap.
 func (e *Engine) isDuplicateAlert(key string) bool {
+	return e.isDuplicateAlertWithin(key, alertDedupWindow)
+}
+
+// isDuplicateAlertWithin is isDuplicateAlert with a caller-chosen window
+// (RuleMatch.DedupWindow). The map is shared, so a key must only ever be used
+// with one window — the memory JIT class gets its own title for that reason.
+func (e *Engine) isDuplicateAlertWithin(key string, window time.Duration) bool {
 	e.alertDedupMu.Lock()
 	defer e.alertDedupMu.Unlock()
-	if last, ok := e.alertDedup[key]; ok && time.Since(last) < alertDedupWindow {
+	if last, ok := e.alertDedup[key]; ok && time.Since(last) < window {
 		return true
 	}
 	if len(e.alertDedup) > 100000 {
@@ -179,8 +257,8 @@ type EngineConfig struct {
 	// 残らなかった。
 
 	// GeoIPEnrichEnabled turns on asynchronous country_code enrichment of external
-	// network destinations (ip-api.com, non-blocking, cached). Off by default; needs
-	// outbound egress from the detection service to resolve countries.
+	// network destinations (non-blocking, cached) through the GeoIP provider
+	// (GEOIP_CITY_DB local mmdb, or GEOIP_PROVIDER=ip-api). Off by default.
 	GeoIPEnrichEnabled bool
 	// UEBAAnomalyThreshold is the accumulated behavioral risk score (0-100) at or
 	// above which a standalone UEBA anomaly alert is raised, independent of any
@@ -197,18 +275,30 @@ type DetectionStore interface {
 }
 
 type StoredAlert struct {
-	ID          string
-	AgentID     string
-	Hostname    string
-	OS          string
-	RuleID      string
+	ID       string
+	AgentID  string
+	Hostname string
+	OS       string
+	RuleID   string
+	// RuleKey は alerts.rule_key（store.AlertRuleKey*、台帳 P4-28）。RuleID が
+	// あれば空でよい（rule:<RuleID> を導く）。無い書き手は必ず埋める。
+	RuleKey     string
 	RuleName    string
 	Severity    int
 	Status      string
 	Title       string
 	Description string
 	EventIDs    []string
-	MITRETech   string
+	// EventTime はイベントが端末で実際に起きた時刻。nil は「発生時刻を
+	// 知らない」であって「遅れが無い」ではない。CreatedAt は行を書いた
+	// 時刻なので、検知が滞留すると両者はずれる。
+	EventTime *time.Time
+	MITRETech string
+	// Source は「どの検知経路が鳴らしたか」を alerts.source に残すためのもの。
+	// 空なら列の既定 'custom' になる。検証環境の実測 (2026-09-03) では
+	// 797,729 件のうち 796,869 件が 'custom' で、経路の切り分けが
+	// アラート題名の接頭辞からの推測に頼るしかなかった。
+	Source string
 	// MITRETags is the FULL set of ATT&CK techniques the matching rule maps to
 	// (a correlation alert like the discovery burst covers many). Persisted to
 	// ai_mitre_tags so each detected technique is credited, not just MITRETech.
@@ -220,10 +310,16 @@ type StoredAlert struct {
 	// was silently discarded. See applyRuleBasedResponse.
 	AutoIsolate  bool
 	AnomalyScore float64
-	RawEvent     json.RawMessage
-	AIAnalysis   *ThreatAnalysis
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	// AnomalySource は AnomalyScore を「誰が」押したかです。同じ 0–1 の列に
+	// 意味の違う 2 つの値が入っており、記録していなかったので画面が読み分けら
+	// れませんでした（UEBA ボードが頻度異常の 1.0 を「行動リスク 100%」として
+	// 描いていた）。値は AnomalySourceUEBA / AnomalySourceZScore。
+	// 空文字＝スコアなし（0）または由来未記録。
+	AnomalySource string
+	RawEvent      json.RawMessage
+	AIAnalysis    *ThreatAnalysis
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
 type AlertUpdate struct {
@@ -312,7 +408,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	ackWait := time.Duration(detEnvInt("DETECTION_ACK_WAIT_SEC", 60)) * time.Second
 
 	consumer, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
-		Durable:       "detection-engine",
+		Durable:       DetectionConsumerName,
 		FilterSubject: "events.>",
 		AckPolicy:     jetstream.AckExplicitPolicy,
 		MaxDeliver:    3,
@@ -323,19 +419,25 @@ func (e *Engine) Start(ctx context.Context) error {
 		return fmt.Errorf("create consumer: %w", err)
 	}
 
-	// Start workers.
-	sem := make(chan struct{}, concurrency)
+	// Start workers: one lane per unit of concurrency, keyed by agent, so one
+	// agent's events are processed in delivery order (see agent_lanes.go). Each
+	// lane can queue maxAckPending jobs — JetStream never has more than that in
+	// flight, so the delivery callback only blocks when a single agent alone fills
+	// its lane.
+	lanes := newAgentLanes(concurrency, maxAckPending)
+	lanes.run(ctx)
+	// Windows のファイルバーストの保留を 1 秒ごとに判定する（file_burst.go の猶予）。
+	safego.Loop("detection.Engine.flushFileBursts", func() { e.flushFileBursts(ctx) })
 	slog.Info("検知consumerを起動しました",
-		"durable", "detection-engine",
+		"durable", DetectionConsumerName,
 		"concurrency", concurrency,
+		"ordering", "per-agent",
 		"max_ack_pending", maxAckPending,
 		"ack_wait", ackWait.String(),
 	)
 
-	cc, err := consumer.Consume(func(msg jetstream.Msg) {
-		sem <- struct{}{}
-		go func() {
-			defer func() { <-sem }()
+	cc, err := consumer.Consume(safego.Callback("detection.Engine.consume", func(msg jetstream.Msg) {
+		lanes.submit(msg.Subject(), func() {
 			if err := e.processMessage(ctx, msg); err != nil {
 				slog.Error("event processing failed", "error", err)
 				// Nak が通らないと再配信されず、そのイベントは失われる。
@@ -349,8 +451,8 @@ func (e *Engine) Start(ctx context.Context) error {
 			if ackErr := msg.Ack(); ackErr != nil {
 				slog.Warn("NATS Ack に失敗しました(再配信される可能性があります)", "error", ackErr)
 			}
-		}()
-	})
+		})
+	}))
 	if err != nil {
 		return fmt.Errorf("start consumer: %w", err)
 	}
@@ -358,10 +460,10 @@ func (e *Engine) Start(ctx context.Context) error {
 
 	// Publish consumer backpressure (pending message count) so ops can alert when
 	// detection falls behind ingestion before it stalls outright.
-	go e.monitorConsumerLag(ctx, consumer)
+	safego.Loop("detection.Engine.monitorConsumerLag", func() { e.monitorConsumerLag(ctx, consumer) })
 
 	// Subscribe to cloud events from cloud poller
-	cloudSub, err := e.nats.Subscribe("cloud.events.>", func(msg *nats.Msg) {
+	cloudSub, err := e.nats.Subscribe("cloud.events.>", safego.Callback("detection.nats:cloud.events.>", func(msg *nats.Msg) {
 		payload, err := ParseCloudEvent(msg.Data)
 		if err != nil {
 			// 読めなかったクラウドイベントは検知に回りません。黙って
@@ -377,6 +479,8 @@ func (e *Engine) Start(ctx context.Context) error {
 		}
 
 		alert := &StoredAlert{
+			RuleKey:  detectorKey("cloud_operation"),
+			Source:   AlertSourceCloud,
 			ID:       generateAlertID(),
 			Hostname: payload.Hostname,
 			// RuleID intentionally empty: alerts.rule_id is uuid-typed; a non-UUID
@@ -391,8 +495,14 @@ func (e *Engine) Start(ctx context.Context) error {
 			CreatedAt:   time.Now(),
 			UpdatedAt:   time.Now(),
 		}
-		e.enrichAnomalyScore(alert)
-		if err := e.store.SaveAlert(context.Background(), alert); err != nil {
+		e.enrichAnomalyScore(ctx, alert)
+		// **`context.Background()` では書けません。** この ctx は
+		// `cmd/detection` が `store.WithSystemAccess` を張ったもので、
+		// `PrepareConn` はそれを見て `app.tenant_id` に `system` を置きます。
+		// alerts の RLS からは「未設定なら全テナント可」の抜け道を落として
+		// あるので (migration 453)、名乗らない接続の INSERT は 42501 で
+		// 拒まれます —— 検知はしたのにアラートが残りません。
+		if err := e.store.SaveAlert(ctx, alert); err != nil {
 			slog.Error("クラウドアラートの保存に失敗しました", "error", err)
 			metrics.AlertInsertFailures.WithLabelValues("cloud").Inc()
 			return
@@ -400,14 +510,14 @@ func (e *Engine) Start(ctx context.Context) error {
 		metrics.AlertsCreated.Add(1)
 		e.publishAlert(context.Background(), alert)
 		if e.notifier != nil && alert.Severity >= 5 {
-			go e.sendNotification(context.Background(), alert, nil)
+			safego.Go("detection.Engine.sendNotification", func() { e.sendNotification(context.Background(), alert, nil) })
 		}
 		slog.Info("クラウド不審操作検知",
 			"provider", payload.Provider,
 			"event_type", payload.EventType,
 			"hostname", payload.Hostname,
 		)
-	})
+	}))
 	if err != nil {
 		return fmt.Errorf("subscribe cloud events: %w", err)
 	}
@@ -438,6 +548,7 @@ func typedFindings(eventType string, flatEvent map[string]interface{}) []*detect
 			if v := AnalyzeDNSQuery(q); v.Suspicious {
 				serverFired = true
 				matches = append(matches, &detectionrules.RuleMatch{
+					RuleKey:     detectorKey("dns_exfil_heuristic"),
 					RuleID:      "",
 					RuleName:    "DNSトンネリング/データ流出の疑い",
 					RuleType:    "heuristic",
@@ -453,6 +564,7 @@ func typedFindings(eventType string, flatEvent map[string]interface{}) []*detect
 			if v := AnalyzeDGA(q); v.Suspicious {
 				serverFired = true
 				matches = append(matches, &detectionrules.RuleMatch{
+					RuleKey:     detectorKey("dns_dga"),
 					RuleID:      "",
 					RuleName:    "DGA（アルゴリズム生成ドメイン）の疑い",
 					RuleType:    "heuristic",
@@ -477,6 +589,7 @@ func typedFindings(eventType string, flatEvent map[string]interface{}) []*detect
 					q = "不明"
 				}
 				matches = append(matches, &detectionrules.RuleMatch{
+					RuleKey:     detectorKey("agent_dns_verdict"),
 					RuleID:      "",
 					RuleName:    "エージェントDNS判定: DGA/ホモグラフの疑い",
 					RuleType:    "heuristic",
@@ -507,6 +620,7 @@ func typedFindings(eventType string, flatEvent map[string]interface{}) []*detect
 		}{{ja3, "JA3"}, {ja3s, "JA3S"}} {
 			if sig, ok := matchJA3(fp.md5); ok {
 				matches = append(matches, &detectionrules.RuleMatch{
+					RuleKey:     detectorKey("c2_tls_fingerprint"),
 					RuleID:      "",
 					RuleName:    "C2ツール既知TLSフィンガープリント(" + fp.kind + ")一致: " + sig.Tool,
 					RuleType:    "behavioral",
@@ -525,6 +639,7 @@ func typedFindings(eventType string, flatEvent map[string]interface{}) []*detect
 	if v, _ := flatEvent["yara_matched"].(bool); v {
 		ids, _ := flatEvent["yara_rule_ids"].([]interface{})
 		matches = append(matches, &detectionrules.RuleMatch{
+			RuleKey:     detectorKey("agent_yara"),
 			RuleID:      "",
 			RuleName:    "エージェントYARA検知",
 			RuleType:    "yara",
@@ -538,6 +653,7 @@ func typedFindings(eventType string, flatEvent map[string]interface{}) []*detect
 		cat, _ := flatEvent["threat_intel_category"].(string)
 		src, _ := flatEvent["threat_intel_source"].(string)
 		matches = append(matches, &detectionrules.RuleMatch{
+			RuleKey:     detectorKey("threat_intel"),
 			RuleID:      "",
 			RuleName:    "脅威インテリジェンス一致",
 			RuleType:    "ioc",
@@ -569,14 +685,85 @@ func typedFindings(eventType string, flatEvent map[string]interface{}) []*detect
 		// violation), a YARA match, or the same finding in any non-allowlisted process
 		// all still alert. Telemetry is persisted to `events` regardless — only the
 		// alert is suppressed.
+		module, _ := flatEvent["module"].(string)
+		modulePath, _ := flatEvent["module_path"].(string)
+		moduleOffset, _ := flatEvent["module_offset"].(string)
 		if unbacked && !rwx && !writable && !yaraMatched && isBenignMemoryRegionProcess(proc) {
 			// suppressed benign floating-code FP
+		} else if rwx && !unbacked && isSecurityCriticalModule(module) {
+			// A security-relevant system DLL whose code page was made writable:
+			// the shape of an AMSI bypass (amsi.dll!AmsiScanBuffer) or an ETW /
+			// API-hook patch (ntdll.dll, kernelbase.dll). Raised above the generic
+			// RWX alert, which could not name the DLL before the agent sent it,
+			// and given its own title so it is not folded into that alert.
+			matches = append(matches, &detectionrules.RuleMatch{
+				RuleKey:  detectorKey("memory_security_dll_patch"),
+				RuleID:   "",
+				RuleName: "メモリ検知: セキュリティ関連 DLL のコード書き換え",
+				RuleType: "memory",
+				// 7, one above the generic file-backed RWX (6), not higher: other
+				// security products hook ntdll/kernelbase in user mode, and this
+				// has not been measured on a host that runs one.
+				Severity:    7,
+				Title:       "[MEMORY] セキュリティ関連 DLL のコード書き換え: " + module + " (" + proc + ")",
+				Description: fmt.Sprintf("%s (process=%s module=%s +%s path=%s addr=%s)。AMSI・ETW の無効化や API フックで使われる形です", reason, proc, module, moduleOffset, modulePath, addr),
+				MITRETags:   []string{"T1562.001", "T1055"},
+			})
+		} else if rwx && !unbacked && !yaraMatched && isDotNetFrameworkCLR(module, modulePath) {
+			// .NET Framework's CLR makes one page of its own image writable to
+			// patch code at run time. Found 2026-11-04: on ENDPOINT-01 the region was
+			// clr.dll +0x3000, 8 KB, PAGE_EXECUTE_READWRITE (allocated
+			// WRITECOPY), at exactly the address of that day's alert; the same
+			// offset, size and entropy (6.12) on ENDPOINT-02, and in ngentask,
+			// taskhostw, tzsync and BackgroundDownload, since 2026-08. None of the
+			// 80 modules in a PowerShell process has a writable+executable section
+			// in its file, so this is the runtime's own doing, not the image.
+			// Same treatment as the JIT pages: kept, lowered, folded per day.
+			matches = append(matches, &detectionrules.RuleMatch{
+				RuleKey:     detectorKey("memory_dotnet_jit_rwx"),
+				RuleID:      "",
+				RuleName:    "メモリ検知: .NET JIT と同じ形の RWX 領域",
+				RuleType:    "memory",
+				Severity:    4,
+				Title:       "[MEMORY] .NET JIT と同じ形の RWX 領域: " + proc,
+				Description: fmt.Sprintf("%s (process=%s module=%s +%s addr=%s)。.NET Framework の CLR（clr.dll）が自分のコードを書き換えるための領域です。端末ごとに 1 日 1 件にまとめています", reason, proc, module, moduleOffset, addr),
+				MITRETags:   []string{"T1055"},
+				DedupWindow: managedRuntimeJITDedupWindow,
+			})
+		} else if rwx && unbacked && !yaraMatched && isManagedRuntimeJITProcess(proc) {
+			// The .NET JIT's own shape. Windows PowerShell (.NET Framework) JITs
+			// into anonymous RWX pages, so EVERY powershell.exe the 60s scan
+			// happens to catch alive produced this sev-7 alert: on the Windows
+			// measurement endpoint ENDPOINT-02, 4-21 a day since 2026-09-30, all
+			// powershell.exe, zero YARA hits, the processes being SSM's own
+			// (inventory WMI queries, Run Command) — and, during the 2026-11-04
+			// CI measurement, the measurement's PowerShell itself.
+			//
+			// It is not dropped: allowlisting powershell.exe would blind fileless
+			// PowerShell, T1055 and T1620, which live in exactly this memory. It
+			// is kept visible, at a severity below notification (5), under its own
+			// title, and folded to one alert per agent per day. Telemetry is
+			// persisted regardless. The strong signals still alert as before at
+			// 6/7: a YARA match, an RWX or unbacked region in any other process,
+			// and an unbacked non-RWX region in powershell.exe.
+			matches = append(matches, &detectionrules.RuleMatch{
+				RuleKey:     detectorKey("memory_dotnet_jit_rwx"),
+				RuleID:      "",
+				RuleName:    "メモリ検知: .NET JIT と同じ形の RWX 領域",
+				RuleType:    "memory",
+				Severity:    4,
+				Title:       "[MEMORY] .NET JIT と同じ形の RWX 領域: " + proc,
+				Description: fmt.Sprintf("%s (process=%s addr=%s)。PowerShell の JIT と見分けのつかない形（RWX・非バック・YARA 不一致）なので重大度を下げ、端末ごとに 1 日 1 件にまとめています。同じ形の後続はテレメトリ（events）にだけ残ります", reason, proc, addr),
+				MITRETags:   []string{"T1055"},
+				DedupWindow: managedRuntimeJITDedupWindow,
+			})
 		} else {
 			sev := 6
 			if unbacked {
 				sev = 7
 			}
 			matches = append(matches, &detectionrules.RuleMatch{
+				RuleKey:     detectorKey("memory_suspicious_exec_region"),
 				RuleID:      "",
 				RuleName:    "メモリ検知: 不審な実行メモリ領域",
 				RuleType:    "memory",
@@ -631,6 +818,7 @@ func typedFindings(eventType string, flatEvent map[string]interface{}) []*detect
 					sev = 8 // reading a credential-bearing process (sshd, agents, keyrings)
 				}
 				matches = append(matches, &detectionrules.RuleMatch{
+					RuleKey:  detectorKey("cred_linux_process_memory"),
 					RuleID:   "",
 					RuleName: "認証情報/メモリアクセス: プロセス間ptrace/mem読取 (Linux)",
 					RuleType: "credential_access",
@@ -649,6 +837,7 @@ func typedFindings(eventType string, flatEvent map[string]interface{}) []*detect
 				verdict = "拒否（VM_READ剥奪・ダンプ阻止）"
 			}
 			matches = append(matches, &detectionrules.RuleMatch{
+				RuleKey:  detectorKey("cred_lsass_handle"),
 				RuleID:   "",
 				RuleName: "認証情報アクセス: LSASSハンドル(PROCESS_VM_READ)",
 				RuleType: "credential_access",
@@ -683,6 +872,7 @@ func typedFindings(eventType string, flatEvent map[string]interface{}) []*detect
 			}
 		}
 		matches = append(matches, &detectionrules.RuleMatch{
+			RuleKey:  detectorKey("prevention_block"),
 			RuleID:   "",
 			RuleName: "プロセス実行ブロック（予防）",
 			RuleType: "process_block",
@@ -710,6 +900,7 @@ func typedFindings(eventType string, flatEvent map[string]interface{}) []*detect
 			user = "不明"
 		}
 		matches = append(matches, &detectionrules.RuleMatch{
+			RuleKey:     detectorKey("evasion_eventlog_cleared"),
 			RuleID:      "",
 			RuleName:    "防御回避: Windowsイベントログの消去",
 			RuleType:    "eventlog_cleared",
@@ -734,6 +925,7 @@ func typedFindings(eventType string, flatEvent map[string]interface{}) []*detect
 				svc = "不明"
 			}
 			matches = append(matches, &detectionrules.RuleMatch{
+				RuleKey:     detectorKey("persist_service_install"),
 				RuleID:      "",
 				RuleName:    "永続化/横展開: 不審なサービスのインストール",
 				RuleType:    "service_installed",
@@ -769,6 +961,7 @@ func typedFindings(eventType string, flatEvent map[string]interface{}) []*detect
 				sev = 5 // removable storage: the replication / USB-exfil vector
 			}
 			matches = append(matches, &detectionrules.RuleMatch{
+				RuleKey:  detectorKey("removable_device"),
 				RuleID:   "",
 				RuleName: "リムーバブルデバイスの接続",
 				RuleType: "device_event",
@@ -811,12 +1004,52 @@ func suspiciousServiceImage(imagePath string) string {
 			return "スクリプトファイルをサービスバイナリに指定"
 		}
 	}
+	// Microsoft Defender installs its own service from a VERSIONED directory under
+	// ProgramData, so `\programdata\` below matched it — and matched it again on
+	// every platform update, since the version is part of the path and each new
+	// version reads as a brand-new service binary. Measured on the live fleet:
+	// 6,168 alerts, all "Microsoft Defender Core Service" from two paths, the
+	// single largest false-positive source in the queue after the macOS Sigma
+	// rule.
+	//
+	// Exempting the directory alone would hand an attacker a writable-looking
+	// path that is never inspected, so the basename must be Defender's too. This
+	// deliberately sits AFTER the encoded-command, LOLBin and script checks: a
+	// powershell.exe or an -enc payload registered from that directory still
+	// alerts. Only the "which directory is it in" heuristic is waived.
+	if isDefenderPlatformService(lower) {
+		return ""
+	}
 	for _, dir := range []string{`\temp\`, `\tmp\`, `\appdata\`, `\users\public\`, `\programdata\`, `\windows\temp\`, `\downloads\`} {
 		if strings.Contains(lower, dir) {
 			return "書込可能/一時ディレクトリからサービスを起動"
 		}
 	}
 	return ""
+}
+
+// isDefenderPlatformService reports whether a service ImagePath is one of
+// Microsoft Defender's own binaries running from its versioned platform
+// directory (C:\ProgramData\Microsoft\Windows Defender\Platform\<version>\).
+// Takes an already-lowercased ImagePath.
+func isDefenderPlatformService(lowerImagePath string) bool {
+	if !strings.Contains(lowerImagePath, `\programdata\microsoft\windows defender\platform\`) {
+		return false
+	}
+	// serviceImageBase splits an unquoted ImagePath at the first space, and this
+	// path always contains one ("Windows Defender"), so it alone would only
+	// recognise the quoted spelling. Windows does quote a path with spaces — the
+	// measured alerts all did — but match the bare spelling too rather than let
+	// the FP come back through a registration that skipped the quotes. The
+	// whole-string suffix keeps trailing junk (…\MsMpEng.exe.evil.exe) out.
+	base := serviceImageBase(lowerImagePath)
+	trimmed := strings.Trim(strings.TrimSpace(lowerImagePath), `"`)
+	for _, name := range []string{"mpdefendercoreservice.exe", "msmpeng.exe", "nissrv.exe", "mpcmdrun.exe"} {
+		if base == name || strings.HasSuffix(trimmed, `\`+name) {
+			return true
+		}
+	}
+	return false
 }
 
 // serviceImageBase returns the lowercased basename of a service ImagePath's
@@ -869,6 +1102,15 @@ func (e *Engine) processMessage(ctx context.Context, msg jetstream.Msg) error {
 // consumerLagInterval is how often the detection consumer's pending count is
 // sampled for the backpressure metric.
 const consumerLagInterval = 30 * time.Second
+
+// EventTypeNetworkClose は接続の終わりのイベント種別（ingestion の
+// eventTypeString が EVENT_TYPE_NETWORK_CLOSE から作る）。bytes_sent / bytes_recv に
+// その接続の合計が載る。network（始まり）とは別の種別なので、network を
+// 1 接続 1 件で数える検知には入らない。
+//
+// engine_stateful.go（継ぎ目）から移した。processEventData（ここ）が読むので、
+// 継ぎ目の内側に置くと公開版（継ぎ目を no-op に差し替える）がビルドできない。
+const EventTypeNetworkClose = "network_close"
 
 // monitorConsumerLag periodically samples the JetStream detection consumer's
 // pending (undelivered) message count into edr_detection_consumer_pending until
@@ -928,10 +1170,23 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 	// real timestamp; use it, falling back to the clock only when absent.
 	evTime := eventEnvelope.EventTime()
 
+	// 接続の終わり（network_close）は通信量を見る検知だけに通す。
+	//
+	// 宛先・ポート・プロセスは同じ接続の始まり（network）で既に一度評価している。
+	// ここで IOC・ルール・ビーコンに通すと、同じ接続でもう 1 回鳴る（IOC は
+	// 5 分の重複除去の外で 2 件目になり、ビーコンは接続の長さと間隔が交互に並んで
+	// 周期を見失う）。届く bytes_sent を読むのは状態保持型の exfilVol だけなので、
+	// その束だけを通す。
+	if eventEnvelope.Type == EventTypeNetworkClose {
+		e.emitMatches(ctx, &eventEnvelope, flatEvent, e.observeStatefulDetectors(&eventEnvelope, flatEvent, evTime, nil))
+		return nil
+	}
+
 	// ── IOC matching ─────────────────────────────────────────────
 	if e.iocMatcher != nil {
-		for _, hit := range e.iocMatcher.CheckEvent(flatEvent) {
+		for _, hit := range e.iocMatcher.CheckAgentEvent(ctx, eventEnvelope.AgentID, flatEvent) {
 			iocAlert := &StoredAlert{
+				RuleKey:  detectorKey("ioc_match"),
 				ID:       generateAlertID(),
 				AgentID:  eventEnvelope.AgentID,
 				Hostname: eventEnvelope.Hostname,
@@ -949,8 +1204,14 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 				Status:   "open",
 				Title:    store.IOCAlertTitlePrefixJA + hit.Value,
 				Description: fmt.Sprintf("フィールド %s が既知の脅威インジケーター (%s) に一致しました。信頼度 %d/100。%s",
-					hit.MatchedOn, hit.IOC.Type, hit.IOC.Confidence, hit.IOC.Description),
+					hit.MatchedOn, hit.IOC.Type, hit.IOC.Confidence, hit.IOC.Description) + iocSourceNote(hit.IOC),
 				MITRETech: "T1071", // C2/IOC matches often map to Application Layer Protocol
+				// 鳴らしたイベント・その ID・発生時刻を emitMatches と同じく残す。以前は
+				// どれも空で、IOC アラートからどの接続（どのプロセス）かを辿れなかった
+				// （2026-11-04 検証EC2: 24 時間の IOC アラート 20 件がすべて raw_event NULL）。
+				RawEvent:  iocMatchRawEvent(flatEvent, hit),
+				EventIDs:  evidenceEventIDs(eventEnvelope.EventID),
+				EventTime: envelopeEventTime(&eventEnvelope),
 				CreatedAt: time.Now(),
 				UpdatedAt: time.Now(),
 			}
@@ -962,7 +1223,8 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 					continue
 				}
 			}
-			e.enrichAnomalyScore(iocAlert)
+			iocAlert.Source = AlertSourceIOC
+			e.enrichAnomalyScore(ctx, iocAlert)
 			if err := e.store.SaveAlert(ctx, iocAlert); err != nil {
 				slog.Error("IOCアラートの保存に失敗しました", "error", err)
 				metrics.AlertInsertFailures.WithLabelValues("ioc").Inc()
@@ -976,7 +1238,7 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 			metrics.DetectionsByEngine.WithLabelValues("ioc", iocMitre).Inc()
 			e.publishAlert(ctx, iocAlert)
 			if e.notifier != nil && iocAlert.Severity >= 5 {
-				go e.sendNotification(ctx, iocAlert, nil)
+				safego.Go("detection.Engine.sendNotification", func() { e.sendNotification(ctx, iocAlert, nil) })
 			}
 			if e.playbooks != nil {
 				e.playbooks.Run(ctx, iocAlert)
@@ -984,7 +1246,7 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 			if (iocAlert.Severity >= e.config.AIAnalysisMinSeverity ||
 				(e.config.AIAnalysisMinAnomalyScore > 0 && iocAlert.AnomalyScore >= e.config.AIAnalysisMinAnomalyScore)) &&
 				e.aiAgent != nil {
-				go e.runAIAnalysis(ctx, iocAlert, &eventEnvelope)
+				safego.Go("detection.Engine.runAIAnalysis", func() { e.runAIAnalysis(ctx, iocAlert, &eventEnvelope) })
 			}
 			slog.Info("IOC検出", "type", hit.IOC.Type, "value", hit.Value, "agent", eventEnvelope.AgentID)
 		}
@@ -992,7 +1254,12 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 
 	// ── ML behavioral analysis (process lineage + chain) ─────────────
 	if e.behavioral != nil && eventEnvelope.Type == "process" {
-		parentProc, _ := flatEvent["parent_process"].(string)
+		// 親は端末が生きているうちに解いた答え（parent_image。ingestion の
+		// normalizeEventData が書く）を先に使う。ppid のキャッシュはその代わりで、
+		// 相関の窓より前に起きた親を知らず、Windows では pid の使い回しで別の親を
+		// 引くことがある。以前はここで parent_process しか見ておらず、端末の答えを
+		// 捨てていた。名前だけの parent_name は、パスが分からないときに使う（下）。
+		parentProc := firstNonEmpty(flatEvent, "parent_process", "parent_image")
 		childProc, _ := flatEvent["process_name"].(string)
 		if childProc == "" {
 			childProc, _ = flatEvent["Image"].(string)
@@ -1051,9 +1318,15 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 		if parentProc == "" && ppid != 0 {
 			if pp := e.parents.lookup(eventEnvelope.AgentID, uint64(ppid)); pp != "" {
 				parentProc = pp
+			} else if pn, _ := flatEvent["parent_name"].(string); pn != "" {
+				parentProc = pn
 			} else {
 				parentProc = e.behavioral.Chain.LookupName(eventEnvelope.AgentID, ppid)
 			}
+		}
+		if parentProc == "" {
+			// ppid が無い（0）ときも、端末が名前を付けていればそれを使う。
+			parentProc, _ = flatEvent["parent_name"].(string)
 		}
 
 		// Expose the resolved parent name to the rule engine so Sigma ParentImage
@@ -1067,6 +1340,13 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 		if childProc != "" {
 			detections := e.behavioral.ProcessEvent(eventEnvelope.AgentID, parentProc, childProc, pid, ppid, cmdline)
 			for _, d := range detections {
+				// 親子の系統（名前の組）は、同じ端末で同じ行が鳴るのを 1 時間に 1 件に
+				// 間引く。この組は繰り返し起きる操作でもそのまま当たり、行ごとの重みを
+				// 持たない（多段の系統は ppid の連鎖を見るので間引かない）。
+				if d.Type == "suspicious_process_lineage" &&
+					e.isDuplicateAlertWithin("lineage|"+eventEnvelope.AgentID+"|"+d.Details["rule"], lineageDedupWindow) {
+					continue
+				}
 				ruleName := "ML行動分析: 不審なプロセス系統"
 				mitre := "T1059"
 				if d.Type == "suspicious_process_chain" {
@@ -1074,6 +1354,8 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 					mitre = d.Details["mitre"]
 				}
 				mlAlert := &StoredAlert{
+					RuleKey:  detectorKey("process_chain"),
+					Source:   AlertSourceProcessChain,
 					ID:       generateAlertID(),
 					AgentID:  eventEnvelope.AgentID,
 					Hostname: eventEnvelope.Hostname,
@@ -1089,7 +1371,7 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 					CreatedAt:   time.Now(),
 					UpdatedAt:   time.Now(),
 				}
-				e.enrichAnomalyScore(mlAlert)
+				e.enrichAnomalyScore(ctx, mlAlert)
 				if err := e.store.SaveAlert(ctx, mlAlert); err != nil {
 					slog.Error("ML alert save failed", "error", err)
 					metrics.AlertInsertFailures.WithLabelValues("chain").Inc()
@@ -1103,7 +1385,7 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 				metrics.DetectionsByEngine.WithLabelValues("chain", chainMitre).Inc()
 				e.publishAlert(ctx, mlAlert)
 				if e.notifier != nil && mlAlert.Severity >= 5 {
-					go e.sendNotification(ctx, mlAlert, nil)
+					safego.Go("detection.Engine.sendNotification", func() { e.sendNotification(ctx, mlAlert, nil) })
 				}
 				slog.Info("ML行動分析検知",
 					"type", d.Type,
@@ -1128,21 +1410,9 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 				}
 				if anom := e.baseline.CheckProcessAnomaly(eventEnvelope.AgentID, childProc, imagePath); anom != nil &&
 					e.markBaselineSeen(eventEnvelope.AgentID+"|"+childProc) {
-					baAlert := &StoredAlert{
-						ID:          generateAlertID(),
-						AgentID:     eventEnvelope.AgentID,
-						Hostname:    eventEnvelope.Hostname,
-						OS:          eventEnvelope.Platform,
-						RuleName:    "行動ベースライン: 未知のプロセスが不審な場所から実行",
-						Severity:    4,
-						Status:      "open",
-						Title:       "通常見られないプロセスが不審な場所から実行: " + childProc,
-						Description: anom.Detail,
-						MITRETech:   "T1059",
-						CreatedAt:   time.Now(),
-						UpdatedAt:   time.Now(),
-					}
-					e.enrichAnomalyScore(baAlert)
+					baAlert := buildBaselineAlert(anom, eventEnvelope.AgentID,
+						eventEnvelope.Hostname, eventEnvelope.Platform, childProc, flatEvent)
+					e.enrichAnomalyScore(ctx, baAlert)
 					if err := e.store.SaveAlert(ctx, baAlert); err != nil {
 						slog.Error("baseline alert save failed", "error", err)
 						metrics.AlertInsertFailures.WithLabelValues("baseline").Inc()
@@ -1162,7 +1432,7 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 	e.enrichCountryCode(eventEnvelope.Type, flatEvent)
 
 	// Run detection rules
-	matches, err := e.rules.Evaluate(ctx, flatEvent)
+	matches, err := e.rules.EvaluateForTenantAt(ctx, flatEvent, e.ruleTenant(ctx, eventEnvelope.AgentID), eventEnvelope.Timestamp)
 	if err != nil {
 		return fmt.Errorf("rule evaluation: %w", err)
 	}
@@ -1177,6 +1447,71 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 	// 状態保持型（レート・相関）検知器の束を通す（engine_stateful.go —— 公開版の継ぎ目）。
 	matches = e.observeStatefulDetectors(&eventEnvelope, flatEvent, evTime, matches)
 
+	e.emitMatches(ctx, &eventEnvelope, flatEvent, matches)
+	return nil
+}
+
+// iocRawEvent は IOC アラートに残す生イベント（emitMatches と同じく flat のまま）。
+func iocRawEvent(flatEvent map[string]interface{}) json.RawMessage {
+	raw, err := json.Marshal(flatEvent)
+	if err == nil {
+		return raw
+	}
+	return nil
+}
+
+// iocMatchKey は IOC アラートの raw_event に、どの IOC に当たったかを置く鍵。
+// 画面の「IOC マッチ」欄（frontend/app/alerts/[id]）がここを読む。以前はこの欄の
+// 書き手が無く、IOC アラートでも常に「IOCマッチなし」と出ていた。
+// 先頭の _ はイベント自身の項目と取り違えないため。
+const iocMatchKey = "_ioc_match"
+
+// iocMatchRawEvent は iocRawEvent に、当たった IOC（種別・値・照合した項目・配布元）を
+// 足したもの。イベントの map は他の検知と共有しているので、写してから足す。
+//
+// value は IOC そのもの（一覧に載っている値）、observed はイベントで見えた値。
+// ドメインの接尾辞・CIDR・URL の部分一致では両者が違う（evil.com の IOC に
+// sub.evil.com が当たる）。一覧のどの行が鳴らしたかを辿るには前者が要る。
+func iocMatchRawEvent(flatEvent map[string]interface{}, hit IOCMatch) json.RawMessage {
+	ev := make(map[string]interface{}, len(flatEvent)+1)
+	for k, v := range flatEvent {
+		ev[k] = v
+	}
+	m := map[string]interface{}{
+		"type":       hit.IOC.Type,
+		"value":      hit.IOC.Value,
+		"observed":   hit.Value,
+		"matched_on": hit.MatchedOn,
+		"severity":   hit.IOC.Severity,
+		"confidence": hit.IOC.Confidence,
+	}
+	if hit.IOC.FeedHosts != "" {
+		m["feed_hosts"] = strings.Split(hit.IOC.FeedHosts, ",")
+	}
+	ev[iocMatchKey] = m
+	return iocRawEvent(ev)
+}
+
+// iocSourceNote は IOC アラートの説明文に添える出どころ（配布元のホスト名）。
+// 配布元が分からない IOC（手入力・組み込み）では何も添えない。
+//
+// abuse.ch（Spamhaus）の商用条件は「警告に一致した 1 件を出すときは Source を添える」。
+// 契約の有無にかかわらず、どの一覧が鳴らしたかは誤検知の切り分けに要る
+// （2026-11-04 の Blocklist.de × Windows Update の誤検知は、説明文から一覧を辿れなかった）。
+func iocSourceNote(rec IOCRecord) string {
+	if rec.FeedHosts == "" {
+		return ""
+	}
+	return "（出どころ: " + strings.ReplaceAll(rec.FeedHosts, ",", ", ") + "）"
+}
+
+// emitMatches turns rule matches into stored alerts for one event: dedup,
+// suppression, persistence, publication, notification, rule-based response,
+// playbooks and AI triage. Split out of processEventData so that a detector
+// which decides LATER than the event that tripped it (the Windows file-burst
+// grace, flushFileBursts) goes through exactly the same path.
+func (e *Engine) emitMatches(ctx context.Context, env *EventEnvelope, flatEvent map[string]interface{}, matches []*detectionrules.RuleMatch) {
+	eventEnvelope := *env
 	rawEventJSON, _ := json.Marshal(flatEvent)
 
 	for _, match := range matches {
@@ -1186,6 +1521,7 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 			Hostname:    eventEnvelope.Hostname,
 			OS:          eventEnvelope.Platform,
 			RuleID:      match.RuleID,
+			RuleKey:     ruleKeyOfMatch(match),
 			RuleName:    match.RuleName,
 			Severity:    match.Severity,
 			AutoIsolate: match.AutoIsolate,
@@ -1196,6 +1532,13 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 			CreatedAt:   time.Now(),
 			UpdatedAt:   time.Now(),
 			EventIDs:    evidenceEventIDs(eventEnvelope.EventID),
+			// 発生時刻を残す。CreatedAt は行を書いた時刻なので、検知が
+			// 滞留するとずれる。実測 (検証EC2 2026-09-11) ではこの経路
+			// ([BEHAVIORAL] 等) の 16.7% が 1〜4 時間ずれていた。
+			// EventTime() は producer が時刻を送っていなければ現在時刻を
+			// 返すので、その場合は保持しない (nil) —— 現在時刻で埋めると
+			// 「知らない」が「たった今」に化ける。
+			EventTime: envelopeEventTime(&eventEnvelope),
 		}
 		// Propagate MITRE ATT&CK techniques. The primary (most-specific, first)
 		// technique → mitre_technique; the FULL set → ai_mitre_tags so a single
@@ -1219,8 +1562,18 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 		if match.DedupKey != "" {
 			dedupKey += "\x00" + match.DedupKey
 		}
-		if e.isDuplicateAlert(dedupKey) {
+		window := alertDedupWindow
+		if match.DedupWindow > 0 {
+			window = match.DedupWindow
+		}
+		if e.isDuplicateAlertWithin(dedupKey, window) {
 			metrics.AlertsDeduped.WithLabelValues(sourceLabel(match.RuleType)).Inc()
+			continue
+		}
+
+		// api の待機系が、このプロセスの止まっていた間に同じ事象を既に書いていれば
+		// 2 本目は書かない（engine_stateful.go。台帳 P5-25）。
+		if e.coveredByStandby(ctx, match, alert) {
 			continue
 		}
 
@@ -1241,7 +1594,12 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 		}
 
 		// Save initial alert
-		e.enrichAnomalyScore(alert)
+		//
+		// 出自を残す。metrics には sourceLabel で同じ値を入れているのに、
+		// **保存する行には入れていなかった**ため、DB 側では全部 'custom' に
+		// 見えていた。指標と行で違う語彙を使わないよう、同じ関数を通す。
+		alert.Source = sourceLabel(match.RuleType)
+		e.enrichAnomalyScore(ctx, alert)
 		if err := e.store.SaveAlert(ctx, alert); err != nil {
 			slog.Error("save alert failed", "error", err, "source", match.RuleType, "rule", match.RuleName)
 			metrics.AlertInsertFailures.WithLabelValues(sourceLabel(match.RuleType)).Inc()
@@ -1272,8 +1630,9 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 				Status:         alert.Status,
 				MITRETechnique: alert.MITRETech,
 				CreatedAt:      alert.CreatedAt,
+				RuleKey:        store.ResolveAlertRuleKey(alert.RuleKey, alert.RuleID),
 			}
-			go e.siemForwarder.Forward(context.Background(), payload)
+			safego.Go("detection.Engine.siemForward", func() { e.siemForwarder.Forward(context.Background(), payload) })
 		}
 
 		// Publish initial alert to NATS for WebSocket broadcast
@@ -1281,7 +1640,7 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 
 		// Send external notifications (email/Slack/webhook) for high severity
 		if e.notifier != nil && alert.Severity >= 5 {
-			go e.sendNotification(ctx, alert, nil)
+			safego.Go("detection.Engine.sendNotification", func() { e.sendNotification(ctx, alert, nil) })
 		}
 
 		// Apply rule-based auto-response (fast, no AI)
@@ -1300,11 +1659,9 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 			(e.config.AIAnalysisMinAnomalyScore > 0 && alert.AnomalyScore >= e.config.AIAnalysisMinAnomalyScore)
 
 		if shouldAnalyze && e.aiAgent != nil {
-			go e.runAIAnalysis(ctx, alert, &eventEnvelope)
+			safego.Go("detection.Engine.runAIAnalysis", func() { e.runAIAnalysis(ctx, alert, &eventEnvelope) })
 		}
 	}
-
-	return nil
 }
 
 // applyRuleBasedResponse executes immediate auto-response based on rule config
@@ -1318,7 +1675,7 @@ func (e *Engine) processEventData(ctx context.Context, data []byte) error {
 // consulted on live events). Lightweight, no AI cost (AI gating uses severity,
 // not anomaly score). No-op if the behavioral engine is absent or the score was
 // already set (e.g. by a dedicated ML path).
-func (e *Engine) enrichAnomalyScore(alert *StoredAlert) {
+func (e *Engine) enrichAnomalyScore(ctx context.Context, alert *StoredAlert) {
 	if alert == nil || alert.AgentID == "" || alert.AnomalyScore != 0 {
 		return
 	}
@@ -1329,28 +1686,17 @@ func (e *Engine) enrichAnomalyScore(alert *StoredAlert) {
 	if ts.IsZero() {
 		ts = time.Now()
 	}
-	hour := ts.Hour()
-	tag := strings.ToLower(alert.MITRETech + " " + alert.Title)
-	feat := ml.UserBehaviorFeatures{
-		LoginHour:  hour,
-		NewAlerts:  1,
-		IsOffHours: hour < 6 || hour >= 22,
-		PrivilegeEscal: strings.Contains(tag, "privilege") || strings.Contains(tag, "権限昇格") ||
-			strings.Contains(tag, "t1068") || strings.Contains(tag, "t1134") || strings.Contains(tag, "t1548"),
-		MassDownload: strings.Contains(tag, "exfil") || strings.Contains(tag, "collection") ||
-			strings.Contains(tag, "t1048") || strings.Contains(tag, "大量"),
-	}
-	if strings.Contains(tag, "brute") || strings.Contains(tag, "t1110") ||
-		strings.Contains(tag, "login_failed") || strings.Contains(tag, "ログイン失敗") {
-		feat.FailedLogins = 1
-	}
-	e.behavioral.UEBA.UpdateProfile(alert.AgentID, "agent", feat)
+	// 特徴量の作り方は起動時の作り直し (WarmUpUEBAProfiles) と共有します。
+	// ここに直書きすると、作り直し側に写しができて片方だけ直る日が来ます。
+	feat := uebaRiskFeatures(alert.MITRETech, alert.Title, ts)
+	e.behavioral.UEBA.UpdateProfileAt(alert.AgentID, "agent", feat, ts)
 	risk := e.behavioral.UEBA.GetRiskScore(alert.AgentID) // 0-100
 	alert.AnomalyScore = risk / 100.0
+	alert.AnomalySource = AnomalySourceUEBA
 	// Standalone UEBA anomaly alert (opt-in): when the entity's accumulated
 	// behavioral risk crosses the configured threshold, raise a dedicated triage
 	// alert regardless of which signature drove this update. No-op when disabled.
-	e.maybeEmitUEBAAnomaly(alert, risk, ts)
+	e.maybeEmitUEBAAnomaly(ctx, alert, risk, ts)
 }
 
 // maybeEmitUEBAAnomaly raises a standalone behavioral-anomaly alert when the entity's
@@ -1359,7 +1705,7 @@ func (e *Engine) enrichAnomalyScore(alert *StoredAlert) {
 // so a persistently anomalous entity yields one alert per window, not a storm. It is
 // independent of signature matches — surfacing insider-threat / compromised-account
 // patterns that no individual rule fires on.
-func (e *Engine) maybeEmitUEBAAnomaly(src *StoredAlert, risk float64, ts time.Time) {
+func (e *Engine) maybeEmitUEBAAnomaly(ctx context.Context, src *StoredAlert, risk float64, ts time.Time) {
 	if e.config.UEBAAnomalyThreshold <= 0 || risk < e.config.UEBAAnomalyThreshold || src == nil || src.AgentID == "" {
 		return
 	}
@@ -1373,6 +1719,8 @@ func (e *Engine) maybeEmitUEBAAnomaly(src *StoredAlert, risk float64, ts time.Ti
 		sev = 7
 	}
 	alert := &StoredAlert{
+		RuleKey:  detectorKey("ueba_risk"),
+		Source:   AlertSourceUEBA,
 		ID:       generateAlertID(),
 		AgentID:  src.AgentID,
 		Hostname: src.Hostname,
@@ -1385,13 +1733,17 @@ func (e *Engine) maybeEmitUEBAAnomaly(src *StoredAlert, risk float64, ts time.Ti
 		Title:    fmt.Sprintf("[UEBA] エンティティの行動リスクが高水準 (スコア %d/100)", int(risk)),
 		Description: fmt.Sprintf("エージェント %s の累積行動リスクスコアが %d に達し、設定閾値 %d を超過しました。個々のルールには現れないインサイダー脅威/侵害アカウントの兆候を示します。",
 			src.AgentID, int(risk), int(e.config.UEBAAnomalyThreshold)),
-		MITRETech:    "T1078",
-		MITRETags:    []string{"T1078"},
-		AnomalyScore: risk / 100.0,
-		CreatedAt:    ts,
-		UpdatedAt:    ts,
+		MITRETech:     "T1078",
+		MITRETags:     []string{"T1078"},
+		AnomalyScore:  risk / 100.0,
+		AnomalySource: AnomalySourceUEBA,
+		CreatedAt:     ts,
+		UpdatedAt:     ts,
 	}
-	if err := e.store.SaveAlert(context.Background(), alert); err != nil {
+	// ctx を引数で受けるのは、ここが DB に書くからです（migration 453 以降、
+	// 名乗らない接続の INSERT は RLS に拒まれます）。呼び出し元の
+	// enrichAnomalyScore も同じ理由で ctx を通しています。
+	if err := e.store.SaveAlert(ctx, alert); err != nil {
 		slog.Error("UEBA anomaly alert save failed", "error", err)
 	}
 }
@@ -1508,6 +1860,12 @@ func (e *Engine) runAIAnalysis(ctx context.Context, stored *StoredAlert, evt *Ev
 	}
 
 	analysis, err := e.aiAgent.AnalyzeThreat(aiCtx, alert)
+	if errors.Is(err, aiconsent.ErrNotConsented) {
+		// 同意が無いので送らなかった。edr_ai_external_withheld_total に数えてある。
+		// 失敗ではないので BackgroundFailed には入れない（入れると、同意しない
+		// 正当な運用が「背景処理の失敗」として鳴り続ける）。
+		return
+	}
 	if err != nil {
 		metrics.BackgroundFailed("detection_ai", err, "AI analysis failed", "alert", stored.ID)
 		return
@@ -1538,7 +1896,7 @@ func (e *Engine) runAIAnalysis(ctx context.Context, stored *StoredAlert, evt *Ev
 	// Use a fresh background context: aiCtx is cancelled by defer when this function
 	// returns, which would kill the goroutine's HTTP/SMTP call mid-flight.
 	if e.notifier != nil && !analysis.IsFalsePositive {
-		go e.sendNotification(context.Background(), stored, analysis)
+		safego.Go("detection.Engine.sendNotification", func() { e.sendNotification(context.Background(), stored, analysis) })
 	}
 
 	slog.Info("AI analysis complete",
@@ -1614,6 +1972,18 @@ type EventEnvelope struct {
 	Timestamp time.Time `json:"timestamp"`
 	// Data holds the JSON-encoded proto Event; unmarshaled on demand for rule evaluation.
 	Data json.RawMessage `json:"data"`
+}
+
+// envelopeEventTime は保存用の発生時刻を返す。producer が時刻を送って
+// いなければ nil。EventEnvelope.EventTime() は検知器の採点用に現在時刻へ
+// フォールバックするが、**保存では埋めてはいけない** —— 「発生時刻を
+// 知らない」と「たった今起きた」は別の事実で、後者に倒すと画面が嘘をつく。
+func envelopeEventTime(e *EventEnvelope) *time.Time {
+	if e == nil {
+		return nil
+	}
+	// ありえない時刻 (Unix epoch / 未来) も弾く。詳細は plausibleEventTime。
+	return plausibleEventTime(e.Timestamp)
 }
 
 // EventTime returns the moment the event actually occurred on the endpoint, for
@@ -1797,6 +2167,58 @@ var benignMemoryRegionProcesses = []string{
 // daemon whose unbacked non-writable executable region is a scanner artifact, not
 // injection. Used only to suppress the weak floating-code signal (see the memory
 // branch in typedFindings).
+// managedRuntimeJITDedupWindow folds the JIT-shaped memory class to one alert
+// per agent per day (see the memory branch of typedFindings).
+const managedRuntimeJITDedupWindow = 24 * time.Hour
+
+// managedRuntimeJITProcesses are process images whose JIT allocates anonymous
+// RWX pages by design. Windows PowerShell only: it runs on .NET Framework, whose
+// code heap is RWX. Measured on ENDPOINT-02 (2026-09-30〜11-04): 330 RWX unbacked
+// findings, every one powershell.exe. pwsh (.NET Core / W^X) is left out until
+// it is measured to need it.
+var managedRuntimeJITProcesses = []string{"powershell.exe", "powershell_ise.exe"}
+
+// isManagedRuntimeJITProcess matches the process name exactly (case-insensitive,
+// optional leading backslash or path), not by prefix: a lookalike such as
+// "powershell.exe.bin" must not inherit the lower severity.
+func isManagedRuntimeJITProcess(proc string) bool {
+	c := strings.ToLower(strings.TrimSpace(proc))
+	if i := strings.LastIndexAny(c, `\/`); i >= 0 {
+		c = c[i+1:]
+	}
+	for _, p := range managedRuntimeJITProcesses {
+		if c == p {
+			return true
+		}
+	}
+	return false
+}
+
+// securityCriticalModules are system DLLs whose code being made writable at run
+// time is itself the finding: AMSI (amsi.dll), the script/code-integrity policy
+// (wldp.dll), and the user-mode API and ETW layer that hooks and ETW-blinding
+// patches target (ntdll.dll, kernelbase.dll, kernel32.dll).
+var securityCriticalModules = map[string]bool{
+	"amsi.dll": true, "wldp.dll": true,
+	"ntdll.dll": true, "kernelbase.dll": true, "kernel32.dll": true,
+}
+
+func isSecurityCriticalModule(module string) bool {
+	return securityCriticalModules[strings.ToLower(strings.TrimSpace(module))]
+}
+
+// isDotNetFrameworkCLR is clr.dll loaded from the .NET Framework directory. The
+// path is checked so a binary that merely calls itself clr.dll elsewhere does
+// not inherit the lower severity. The agent reports a device path
+// (\Device\HarddiskVolume1\Windows\Microsoft.NET\Framework64\v4.0.30319\clr.dll).
+func isDotNetFrameworkCLR(module, path string) bool {
+	if !strings.EqualFold(strings.TrimSpace(module), "clr.dll") {
+		return false
+	}
+	p := strings.ToLower(strings.ReplaceAll(path, "/", `\`))
+	return strings.Contains(p, `\windows\microsoft.net\framework`)
+}
+
 func isBenignMemoryRegionProcess(proc string) bool {
 	c := strings.ToLower(strings.TrimSpace(proc))
 	if c == "" {

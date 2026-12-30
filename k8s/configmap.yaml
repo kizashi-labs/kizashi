@@ -4,8 +4,9 @@ metadata:
   name: edr-platform-config
   namespace: edr-platform
 data:
+  # NATS は認証つき（nats.yaml の auth.conf）。資格はサービスごとに
+  # NATS_USER と NATS_PASSWORD_FILE で各 Deployment が渡す。
   NATS_URL: "nats://nats:4222"
-  API_PORT: "8080"
-  INGEST_PORT: "9090"
   LOG_LEVEL: "info"
-  DETECTION_CONSUMER_GROUP: "detect-group"
+  # INGEST_PORT / DETECTION_CONSUMER_GROUP / API_PORT はどのプロセスも読まない
+  # （ingestion は GRPC_PORT、detection の durable は固定）ので外した（見直し B15）。

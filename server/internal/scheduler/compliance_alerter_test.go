@@ -5,7 +5,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/edr-platform/server/internal/store/dbtest"
 )
 
 // TestComplianceAlerter_RaisesAndDedupes proves the posture alerter turns an
@@ -16,7 +16,7 @@ func TestComplianceAlerter_RaisesAndDedupes(t *testing.T) {
 	if url == "" {
 		t.Skip("TEST_DATABASE_URL not set - skipping compliance alerter test")
 	}
-	pool, err := pgxpool.New(context.Background(), url)
+	pool, err := dbtest.NewSystemPool(context.Background(), url)
 	if err != nil {
 		t.Fatalf("pool: %v", err)
 	}

@@ -10,6 +10,8 @@ import (
 	"github.com/edr-platform/server/internal/telemetry"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/edr-platform/server/internal/dsn"
 )
 
 // TenantContextKey is the context key used to propagate tenant_id from the
@@ -114,6 +116,12 @@ func Connect(ctx context.Context, databaseURL string) (*DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse database URL: %w", err)
 	}
+	// **繋ぐ前に、解釈の結果を見る。** 生の `@` を含むパスワードは
+	// pgx v5.11 以降ホスト名を壊すので、名前解決の失敗という原因から
+	// 遠い形で現れる（internal/dsn の注記に両版の実測）。
+	if err := dsn.CheckParsedHost(config.ConnConfig.Host); err != nil {
+		return nil, err
+	}
 
 	config.MaxConns = 30
 	config.MinConns = 5
@@ -151,6 +159,9 @@ func Connect(ctx context.Context, databaseURL string) (*DB, error) {
 
 	// Verify connection
 	if err := pool.Ping(ctx); err != nil {
+		// 閉じないと MinConns の分の接続を張り直し続ける。繋ぎ直す呼び手
+		// （api-server migrate / await-migrations）で溜まる（#2583 のレビュー）。
+		pool.Close()
 		return nil, fmt.Errorf("ping database: %w", err)
 	}
 

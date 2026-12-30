@@ -81,10 +81,13 @@ func (s *IncidentCommentStore) Add(ctx context.Context, incidentID, userID, body
 }
 
 // Delete removes a comment by ID. Only the owning user may delete their comment.
-func (s *IncidentCommentStore) Delete(ctx context.Context, id, userID string) error {
+//
+// コメントは incidentID のものに限る。インシデント自体が呼び出し元のテナントの
+// ものかは、呼び出し側が IncidentInTenant で確かめる。
+func (s *IncidentCommentStore) Delete(ctx context.Context, incidentID, id, userID string) error {
 	result, err := s.pool.Exec(ctx,
-		"DELETE FROM incident_comments WHERE id = $1::uuid AND user_id = $2::uuid",
-		id, userID,
+		"DELETE FROM incident_comments WHERE id = $1::uuid AND user_id = $2::uuid AND incident_id = $3::uuid",
+		id, userID, incidentID,
 	)
 	if err != nil {
 		return err

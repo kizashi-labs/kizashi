@@ -16,10 +16,31 @@ groups:
     rules:
       # Ratio of online agents to total registered agents
       # Returns a value between 0 and 1; e.g. 0.95 = 95% online
+      #
+      # ★**`_total` が付いていて、系列が 1 つも作れていませんでした。**
+      # Go が出しているのは `edr_agents_offline` です（`metrics.go` の
+      # `AgentsOffline`）。片方が存在しない足し算は結果が空になるので、
+      # この record は**一度も値を持ったことがありません。**
+      # それを唯一の材料にしている EDRAgentsOffline は、端末が何台落ちても
+      # 鳴りませんでした（実測 2026-09-15、検証EC2: 系列 0）。
+      #
+      # `metrics.go` には**この綴りが「かつて存在しなかった」**と書かれて
+      # いて、`TestAlertRulesReferenceRealMetrics` で再発を防いだとあります。
+      # **直ったのはアラート側だけで、こちらに同じ名前が残っていました** ——
+      # 検査はアラートの 2 ファイルしか読んでいなかったためです。
+      #
+      # ★**job を絞ります。** `edr_agents_online` / `edr_agents_offline` は
+      # `internal/metrics` を取り込む全バイナリが登録するので、端末を数えて
+      # いない detection / ingestion も 0 を出します。絞らないと比率が 0 に
+      # なり、**名前を直した瞬間に `(1 - 0) > 0.10` で 2 本が永久発火します。**
+      # 実測で確認済みです（api=1 / detection=0 / ingestion=0）。
       - record: edr:agents:online_ratio
         expr: |
-          edr_agents_online
-          / clamp_min(edr_agents_online + edr_agents_offline_total, 1)
+          edr_agents_online{job="edr-api"}
+          / clamp_min(
+              edr_agents_online{job="edr-api"} + edr_agents_offline{job="edr-api"},
+              1
+            )
 
   - name: edr_api_recording
     interval: 15s
@@ -27,20 +48,20 @@ groups:
       # Per-endpoint request rate (requests/second over 5m window)
       - record: edr:api:request_rate
         expr: |
-          sum by (handler, method) (
-            rate(http_requests_total{job="edr-api"}[5m])
+          sum by (path, method) (
+            rate(edr_http_requests_total{job="edr-api"}[5m])
           )
 
       # 5xx error rate as a fraction of total requests per endpoint
       # Returns a value between 0 and 1; e.g. 0.02 = 2% errors
       - record: edr:api:error_rate
         expr: |
-          sum by (handler, method) (
-            rate(http_requests_total{job="edr-api", status=~"5.."}[5m])
+          sum by (path, method) (
+            rate(edr_http_requests_total{job="edr-api", status=~"5.."}[5m])
           )
           / clamp_min(
-            sum by (handler, method) (
-              rate(http_requests_total{job="edr-api"}[5m])
+            sum by (path, method) (
+              rate(edr_http_requests_total{job="edr-api"}[5m])
             ),
             1e-9
           )
@@ -49,27 +70,26 @@ groups:
       - record: edr:api:p95_latency
         expr: |
           histogram_quantile(0.95,
-            sum by (handler, method, le) (
-              rate(http_request_duration_seconds_bucket{job="edr-api"}[5m])
+            sum by (path, method, le) (
+              rate(edr_http_request_duration_seconds_bucket{job="edr-api"}[5m])
             )
           )
 
-  - name: edr_incidents_recording
-    interval: 30s
-    rules:
-      # Current count of open incidents grouped by severity
-      - record: edr:incidents:open_count
-        expr: |
-          sum by (severity) (
-            edr_incidents_open_total
-          )
-
-  - name: edr_detection_recording
-    interval: 30s
-    rules:
-      # Detection rule match rate per rule name (matches/second over 5m window)
-      - record: edr:detection:rule_hit_rate
-        expr: |
-          sum by (rule_name, rule_id) (
-            rate(edr_rule_matches_total[5m])
-          )
+  # ── 2026-09-15 に削除した 2 本 ────────────────────────────────────────
+  #
+  # **どちらも、一度も実装されたことのない指標を参照していました。**
+  #
+  #	edr:incidents:open_count    ← edr_incidents_open_total
+  #	edr:detection:rule_hit_rate ← edr_rule_matches_total
+  #
+  # 代替もありません。`edr_incidents_total` は在りますが「作成累計
+  # (Counter)」で、「いま未対応の件数」とは別の事実です。ルールの発火を
+  # 数える指標は 1 つもありません（実測: 稼働中の api の /metrics に
+  # `edr_rule_matches_total` も同義の系列も無し）。
+  #
+  # **計算しているふりをする設定を残しません。** 参照していた Grafana の
+  # パネル 2 枚も同時に外しました。どちらも一度も値を出したことがないので、
+  # 失われる情報はありません。
+  #
+  # 計装そのものが欠けている、という事実は消えません。**入れるなら Go 側に
+  # gauge と counter を足す作業**で、この掃除とは別の PR にすべきです。

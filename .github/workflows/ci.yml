@@ -21,9 +21,39 @@ on:
       - '.gitignore'
   workflow_dispatch:
 
+# ★**main への push では打ち切らない。**
+#
+# `group` は workflow+ref なので、main では ref が常に同じ ——
+# **次のマージが前のマージの判定を必ず殺す**。PR なら後から来た実行が
+# 同じ内容を測り直すので判定は失われないが、**main のコミットは
+# それぞれが最後の判定機会**で、打ち切られたら二度と測られない。
+#
+# 実測 (2026-09-09〜14 の ci.yml / main): **60 回中 16 回 (27%) が cancelled**。
+# 9/13 は 11 回中 5 回 (45%)。稀な事故ではなく常態だった。
+# 実害も出ている —— #1125 はマージ時の CI を #1152 の push に追い越されて
+# cancelled になり、**誰も赤を見ないまま main が半日赤いまま**になった
+# (復旧は #1156、7 件の修正)。
+#
+# PR 側は従来どおり打ち切る。同じブランチへの push は頻繁で、
+# 予算への影響が大きいため（2026-09-13 に 3 回使い切っている）。
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # ★**main では group そのものを分ける。**
+  #
+  # `cancel-in-progress: false` が守るのは**実行中**の run だけ。**待機中
+  # (pending) の run は、同じグループに新しい run が来ると打ち切られる**
+  # （GitHub の仕様）。ジョブがまだ 1 つも作られていない run はここに該当する。
+  #
+  # 実測 (2026-09-15, #1158 の効果測定):
+  #   97ba3ce9 の CI  15:12:41 作成 → ジョブ 0 件のまま 10 分 → 15:22:46 打ち切り
+  #   2e9a4618 の CI  15:22:45 作成                        ← 1 秒違い
+  # 同じ 15:12:41 に Workflow Lint / Docs Gate / Merge Gate は
+  # ランナーを得て 1〜2 分で success。**予算ブロックではない。**
+  #
+  # #1158 で cancel-in-progress を式にしたが、待機中の run には効かなかった。
+  # group に sha を入れれば main の push は 1 コミットずつ別グループになり、
+  # 待機列で competing しない。PR は従来どおり 1 グループにまとまる。
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   # ── Go: server ────────────────────────────────────────────────
@@ -36,9 +66,33 @@ jobs:
   # CI に外部アクションを増やしたくないため。判定できない場合は必ず「全部走らせる」
   # に倒す（取りこぼして緑になるより、余分に回すほうがまし）。
   changes:
-    timeout-minutes: 5
+    # ★ 5 分から 10 分へ。**退避に伴う引き上げ。**
+    #
+    # 上限を超えた run は `cancelled` になり、**下流 11 本は `skipped` に
+    # なって黙る** —— このジョブを退避した目的そのものを打ち消す落ち方。
+    # （2026-10-06 に実際に起きた形。`ci-verdict` の注記を参照）
+    #
+    # 軽量ランナーは 768m で、作業ツリーを `workflow-lint` / `heartbeat` と
+    # 共有する。それらは浅く取るので、ここの `fetch-depth: 0` は unshallow を
+    # 引き起こしうる。`filter: blob:none` で中身は引かないが、
+    # **`blob:none` は速さの保証ではない**（範囲の無い全履歴走査が 20 分で
+    # 時間切れになった実測が `deploy/ci-runner/README.md` にある。中身を
+    # 1 つずつ取りに行くため）。
+    #
+    # 実測では 40 秒で終わっている（checkout 18 秒）。余裕は十分あるが、
+    # **足りなかったときの落ち方が黙る側**なので、広く取る。
+    timeout-minutes: 10
     name: Changed areas
-    runs-on: ubuntu-latest
+    # 予算ブロック中はリポジトリ変数で退避する。**予算が戻ったら変数を消す
+    # だけで元に戻る**（docs-gate.yml・scripts-test と同じ形）。
+    #
+    # ★**このジョブを先に移さないと、他をいくら退避しても走らない。**
+    # 下流 11 本が `needs: changes` で繋がっているので、ここが割り当てを
+    # 得られないと全部スキップになる。退避の前提条件。
+    #
+    # 軽量ランナー側にしたのは、中身が checkout と `git diff --name-only`
+    # だけで Go も node も要らないから（gitleaks・workflow-lint と同じ profile）。
+    runs-on: ${{ vars.CI_RUNNER_LIGHT || vars.CI_RUNNER || 'ubuntu-latest' }}
     outputs:
       agent:    ${{ steps.filter.outputs.agent }}
       server:   ${{ steps.filter.outputs.server }}
@@ -47,9 +101,19 @@ jobs:
       rules:    ${{ steps.filter.outputs.rules }}
       all:      ${{ steps.filter.outputs.all }}
     steps:
+      # **履歴は要るが、中身は要らない。** `blob:none` はコミットと木だけを
+      # 全部取り、ファイルの中身は今のコミットのぶんだけ取る。下の判定は
+      # `git diff --name-only`（木の比較）しか使わないので、それで足りる。
+      #
+      # 実測 (2026-10-07, main の 5 回): fetch-depth: 0 のままだと checkout が
+      # 1 分 40 秒〜3 分 13 秒。このジョブは**全ジョブの前に必ず走る**ので、
+      # その時間がそのまま CI 全体の待ち時間になっていた。中身ごと取ると
+      # 重いのは、downloads/ の配布物（82 MB）がマージのたびにコミットされ、
+      # リポジトリが 2.3 GB あるため。
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          filter: blob:none
 
       - id: filter
         env:
@@ -119,9 +183,16 @@ jobs:
           # CI 定義・proto・共通設定が変わったら全部走らせる。
           # proto は agent と server の両方が依存し、ズレると実行時にしか露見しない。
           #
-          # scripts/ はここに入れていない。CI はこのディレクトリのものを
-          # 実行しないので、触るたびに全ジョブを回すのは消費の無駄になる
+          # scripts/ はここに入れていない。**scripts/ を触っても他の領域
+          # （server / agent / frontend …）を走らせないという意味**で、
+          # 触るたびに全ジョブを回すのは消費の無駄になるため
           # （Actions の予算はこのファイルの冒頭に書いたとおり実際に枯渇させた）。
+          #
+          # **以前ここには「CI はこのディレクトリのものを実行しない」と
+          # 書いてあった。誤りである。** 下の scripts-test は `if` 条件を
+          # 持たず、`python3 scripts/*.py` を 20 本以上**毎 PR 実行する**。
+          # この一文を根拠に scripts/verify.sh は scripts-test を丸ごと
+          # 写していなかった（実測 2026-10-07: 未カバー 16 種）。
           # ただし scripts/verify.sh だけは、このワークフローと
           # merge-gate.yml / security.yml のゲートを 1:1 で再現したもの。
           # **ここのジョブやステップを足し引きしたら、あちらも合わせて直す
@@ -145,7 +216,32 @@ jobs:
 
           agent=false;    has '^agent/'                      && agent=true
           # migrations は server のテストが実 DB に適用するので server 側に含める
-          server=false;   has '^server/'                     && server=true
+          # rulepacks/ は rules 表の正本（cmd/api が起動時に上書き）で、server の
+          # 試験（rulepack_is_the_source_test 等）が読む。以前ここに無く、ルール
+          # パックだけを変える PR では server の試験が 1 本も走らなかった（#1519）
+          #
+          # ★**server の試験は server/ の外も走査する。** 走査する場所を
+          # ここに書き漏らすと、**その場所だけを変える PR では 1 本も走らず、
+          # PR は緑のまま main が赤になる。** #1519（rulepacks/）に続き、
+          # 2026-11-08 に scripts/ で再発した:
+          #
+          #   #1787 が scripts/etw-cost-pack.sh を 100644 で入れた
+          #   -> 触ったのは agent/ scripts/ docs/ だけ = server=false
+          #   -> Server Tests は skipping、PR は全部緑
+          #   -> main では同じゲートが走り、CI が赤（#1793 で解いた）
+          #
+          # server/ の外を走査しているゲートと、その対象（2026-11-08 に走査）:
+          #
+          #   scripts/ ほか全 *.sh   agentdist/script_mode_test.go
+          #   frontend/（6 本）      api/frontend_route_contract_test.go ほか
+          #   deploy/（3 本）        handlers/installer_linux_restart_test.go ほか
+          #   .github/（5 本）       agentdist/ci_deploy_test.go ほか
+          #
+          # `.github/` は上の all=true で救われるので足していない。
+          # **frontend/ と deploy/ を足すと、その PR でも server の 3 シャードが
+          # 回る**（実測 2026-11-09、最長 rest で 7 分 37 秒。3 本は並列）。
+          # その費用を払って「PR は緑で main が赤」を減らす。
+          server=false;   has '^server/|^rulepacks/|^scripts/|^frontend/|^deploy/' && server=true
           frontend=false; has '^frontend/'                   && frontend=true
           sdk=false;      has '^sdk/'                        && sdk=true
           rules=false;    has '^rules/|^server/migrations/'  && rules=true
@@ -157,62 +253,73 @@ jobs:
 
           echo "判定: agent=$agent server=$server frontend=$frontend sdk=$sdk rules=$rules all=$all"
 
-  server-test:
-    timeout-minutes: 30
-    name: Server Tests (Go)
+  server-lint:
+    # Server Tests (Go) から**DB を使わない検査だけ**を切り出したジョブ。
+    # 中身（gofmt / go vet / staticcheck / golangci-lint / ビルド）は
+    # 1 つも変えていない。変えたのは置き場所だけで、テストと並んで走る。
+    #
+    # 実測 (2026-10-07 以前の main 10 回、旧 server-test の中の平均):
+    #   go vet 230 秒 / staticcheck 110 秒 / golangci-lint 14 秒 / ビルド 9 秒
+    # これらがテストの前に直列で並び、DB サービスの立ち上げを待つ間も
+    # 含めてテストの壁時計に足されていた。
+    timeout-minutes: 20
+    name: Server Lint (Go)
     needs: changes
     if: needs.changes.outputs.server == 'true' || needs.changes.outputs.all == 'true'
     runs-on: ubuntu-latest
-    # カバレッジの表を PR にコメントするので pull-requests: write が要る
-    # （旧 coverage.yml から移設。下の「Post coverage comment on PR」を参照）。
-    # ジョブ単位で付ける。トップレベルに置くと他のジョブの既定権限まで
-    # 上書きしてしまう。
-    permissions:
-      contents: read
-      pull-requests: write
-    services:
-      postgres:
-        image: timescale/timescaledb:latest-pg16
-        env:
-          POSTGRES_DB: edrplatform_test
-          POSTGRES_USER: edr
-          POSTGRES_PASSWORD: testpassword
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U edr -d edrplatform_test"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-      nats:
-        image: nats:2.10-alpine
-        ports: ["4222:4222"]
-        options: >-
-          --health-cmd "nc -z localhost 4222 || exit 1"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 5
-
     steps:
+      # golangci-lint の --new-from-merge-base に履歴が要る（origin/main との比較）。
+      # 中身は要らないので blob:none（理由は changes ジョブの checkout を参照）。
+      # 差分を取るときに要るファイルだけ、git がその場で取りに行く。
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # golangci-lint の --new-from-merge-base に必要（origin/main との比較）。
           fetch-depth: 0
+          filter: blob:none
 
       - name: Set up Go
         timeout-minutes: 10
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
 
-      - name: Run migrations
-        working-directory: server
-        env:
-          DATABASE_URL: postgres://edr:testpassword@localhost:5432/edrplatform_test
-        run: |
-          for f in migrations/*.sql; do
-            psql "$DATABASE_URL" -f "$f" 2>/dev/null || true
-          done
+      # ★**ビルドキャッシュは setup-go とは別に持つ。** setup-go の組み込み
+      # キャッシュは鍵が server/go.sum のハッシュだけで、server-vulncheck・
+      # license-notice・rules-validate と**同じ鍵を共有する**。先に終わった
+      # ジョブ（1〜2 分で終わる方）が保存し、以後は「一致したので保存しない」
+      # で固定される。ビルドキャッシュの中身はそのジョブがビルドしたもの
+      # だけで、ここでビルドするもの（-race、vet、staticcheck）はほとんど
+      # 入っていない。go.sum が変わるまで、毎回まっさらからコンパイルしていた。
+      #
+      # モジュール（~/go/pkg/mod、約 780 MB）はどのジョブでも同じなので、
+      # setup-go の共有キャッシュから取る。ここで持つのは ~/.cache/go-build
+      # だけで、**ジョブ（shard）ごとに鍵を分け**、main の push でだけ保存する
+      # （鍵は週ごと。PR はその週の、無ければ直近の週の main のものを引く）。
+      # 同じ鍵の下にモジュールまで重ねて持つと、4 つのキャッシュで 3 GB を
+      # 超え、リポジトリ全体の 10 GB の枠から他のジョブのキャッシュを追い出す。
+      # ★鍵の末尾は**週**（ISO 週）。以前は github.sha で、main の push ごとに
+      # 4 系統で約 2.65 GB を新しく保存していた。2026-10-14 実測で Actions の
+      # キャッシュは 10,027 MB / 79 個 = **リポジトリの上限 10 GB に張り付き**、
+      # 同じ系統がほぼ同じ中身で 3 世代ずつ並び、buildkit や setup-go の
+      # キャッシュを追い出していた。main の Server Lint は 178 秒のうち 170 秒が
+      # このキャッシュの読み書き（検査そのものは go vet 15 秒）だった。
+      # 週ごとなら保存は go.sum が変わったときと週 1 回だけ。Go のビルドキャッシュは
+      # 内容で引くので、週の途中で変わったパッケージだけが再コンパイルになる。
+      - name: Cache week
+        id: cachewk
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go build cache
+        id: gocache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/.cache/staticcheck
+          key: go-server-lint-${{ runner.os }}-${{ hashFiles('server/go.sum') }}-${{ steps.cachewk.outputs.week }}
+          restore-keys: |
+            go-server-lint-${{ runner.os }}-${{ hashFiles('server/go.sum') }}-
+            go-server-lint-${{ runner.os }}-
 
       # gofmt ゲート。未整形のまま入ったファイルが 337 件まで積み上がっていた
       # (この PR で一括整形)。CI に検出が無いのが原因なので、ここで塞ぐ。
@@ -241,7 +348,7 @@ jobs:
         timeout-minutes: 10
         working-directory: server
         run: |
-          go install honnef.co/go/tools/cmd/staticcheck@v0.7.0
+          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
           staticcheck ./...
 
       # golangci-lint: errcheck/gosec/bodyclose 等の厳選セットを追加（.golangci.yml）。
@@ -260,11 +367,167 @@ jobs:
       - name: golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
-          version: v2.12.2
+          version: v2.15.0
           working-directory: server
           args: --new-from-merge-base=origin/main ./...
 
       # NOTE: govulncheck はこのジョブには置かない。server-vulncheck ジョブを参照。
+
+      - name: Build all services
+        working-directory: server
+        run: |
+          go build ./cmd/api/...
+          go build ./cmd/ingestion/...
+          go build ./cmd/detection/...
+
+      - name: Save Go build cache
+        # その週の鍵が既にあれば保存しない（完全一致 = cache-hit）
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gocache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/.cache/staticcheck
+          key: go-server-lint-${{ runner.os }}-${{ hashFiles('server/go.sum') }}-${{ steps.cachewk.outputs.week }}
+
+  server-test:
+    # ★**パッケージを shard に分けて並べて走らせる**（2026-10-07）。
+    #
+    # 30 → 45 分（#1444）は時間切れを避けるための引き上げで、速くは
+    # していなかった。main の実測は 19〜29 分（10 回の平均 26.6 分）で、
+    # その内訳は ci.yml の server-lint と、このジョブの shard の分け方の
+    # 注記（scripts/server_test_shard.py）に書いた。
+    #
+    # 分けても**検査は 1 つも減らしていない**:
+    #   - 各 shard は scripts/server_test_shard.py が出すパッケージだけを回す。
+    #     名指し以外は全部 rest に入る（引き算で決まるので新しい
+    #     パッケージも漏れない）
+    #   - server-coverage が「全 shard の一覧の和 = go list ./...、重なり
+    #     無し」を確かめてから、プロファイルを合算して 45% のゲートを掛ける
+    #   - RLS の専有リハーサルと integration E2E は、それぞれ 1 つの shard で
+    #     1 回だけ走らせる（各 shard は自分の postgres を持つ）
+    #
+    # timeout は shard 1 つあたり。旧 45 分は 1 ジョブで全部を回す前提の値。
+    timeout-minutes: 30
+    name: Server Tests (Go) (${{ matrix.shard }})
+    needs: changes
+    if: needs.changes.outputs.server == 'true' || needs.changes.outputs.all == 'true'
+    # ★**このジョブは `runs-on` を変えるだけでは自前ランナーで通らない。**
+    #
+    # 予算ブロック中に必須相当（運用ルール 2026-06-11 合意）を取りたくて
+    # 変数化を試したが、**measured 2026-11-24 (#2102) で不可だと分かった** ——
+    # Codex のレビュー指摘（P1）で気づき、リポジトリの中身で確かめた:
+    #
+    #	宣言している `services:`   postgres / nats（Docker 起動）
+    #	ランナー側               `deploy/ci-runner/compose.yml` の 5 行目
+    #	                         「docker socket はマウントしない」
+    #	→ サービスの初期化で落ちる。`localhost` にも繋がらない
+    #
+    # 代わりの経路は既にある —— `ci-selfhosted.yml` は `CI_PG_ADMIN_URL` で
+    # 使い捨て DB を作り、`CI_NATS_URL` を渡す。**ここを変数化するなら、
+    # その仕掛けをこのジョブにも入れることになる**（ci.yml と
+    # ci-selfhosted.yml を実質まとめる変更で、別の判断が要る）。
+    runs-on: ubuntu-latest
+    strategy:
+      # 1 つ落ちても他は最後まで回す。どこが落ちたかを 1 回で全部見るため。
+      fail-fast: false
+      matrix:
+        shard: [store, handlers, rest]
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: timescale/timescaledb:latest-pg16
+        env:
+          POSTGRES_DB: edrplatform_test
+          POSTGRES_USER: edr
+          POSTGRES_PASSWORD: testpassword
+        ports: ["5432:5432"]
+        # ヘルスチェックは `postgres` に当てる。edrplatform_test は migration の後に
+        # seal される（台帳 P4-37）ので、そこへ当てると 10 秒ごとに
+        # `database "edrplatform_test" is not currently accepting connections` が
+        # サービスのログに積もり、**試験が誤って元の DB につないだ跡と見分けが
+        # つかなくなる**（#2246 の初回 run で 106 件、すべてこの 10 秒周期だった）。
+        options: >-
+          --health-cmd "pg_isready -U edr -d postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      nats:
+        image: nats:2.10-alpine
+        ports: ["4222:4222"]
+        options: >-
+          --health-cmd "nc -z localhost 4222 || exit 1"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+
+    steps:
+      # 履歴は要らない（golangci-lint は server-lint へ移した）。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Go
+        timeout-minutes: 10
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      # ★**ビルドキャッシュは setup-go とは別に持つ。** setup-go の組み込み
+      # キャッシュは鍵が server/go.sum のハッシュだけで、server-vulncheck・
+      # license-notice・rules-validate と**同じ鍵を共有する**。先に終わった
+      # ジョブ（1〜2 分で終わる方）が保存し、以後は「一致したので保存しない」
+      # で固定される。ビルドキャッシュの中身はそのジョブがビルドしたもの
+      # だけで、ここでビルドするもの（-race、vet、staticcheck）はほとんど
+      # 入っていない。go.sum が変わるまで、毎回まっさらからコンパイルしていた。
+      #
+      # モジュール（~/go/pkg/mod、約 780 MB）はどのジョブでも同じなので、
+      # setup-go の共有キャッシュから取る。ここで持つのは ~/.cache/go-build
+      # だけで、**ジョブ（shard）ごとに鍵を分け**、main の push でだけ保存する
+      # （鍵は週ごと。PR はその週の、無ければ直近の週の main のものを引く）。
+      # 同じ鍵の下にモジュールまで重ねて持つと、4 つのキャッシュで 3 GB を
+      # 超え、リポジトリ全体の 10 GB の枠から他のジョブのキャッシュを追い出す。
+      # 鍵の末尾は週（理由は server-lint の Cache week を参照）
+      - name: Cache week
+        id: cachewk
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go build cache
+        id: gocache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+          key: go-server-test-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('server/go.sum') }}-${{ steps.cachewk.outputs.week }}
+          restore-keys: |
+            go-server-test-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('server/go.sum') }}-
+            go-server-test-${{ matrix.shard }}-${{ runner.os }}-
+
+      - name: Run migrations
+        working-directory: server
+        env:
+          DATABASE_URL: postgres://edr:testpassword@localhost:5432/edrplatform_test
+        run: |
+          # ★**本番の起動と同じ経路で流し、失敗を捨てない（見直し B7）。**
+          # 本番は cmd/api の RUN_MIGRATIONS=true → store.RunMigrations で、
+          # 1 ファイルを 1 トランザクションで流し、1 本でも落ちれば巻き戻して
+          # api が起動しない。cmd/migrate はその関数をそのまま呼ぶ。
+          #
+          # 以前は `psql -f … 2>/dev/null || true` だった。失敗した文を飛ばし、
+          # 終了コードも捨て、しかも文ごとに autocommit するので、本番の起動で
+          # 落ちる migration（例: CREATE INDEX CONCURRENTLY はトランザクション
+          # の中で使えない）がここでは緑で通っていた。実測 2026-12-21:
+          # 627 本を 41 秒（psql 1 回の 28 秒と同じ桁）。
+          #
+          # 落ちたらファイル名・行番号・SQLSTATE を ::error で出して赤にする。
+          # 並び順は store.MigrationFiles（ファイル名の辞書順）で、本番と同じ。
+          go run ./cmd/migrate -dir migrations
+          # ★**ここから先、この DB は鋳型専用（台帳 P4-37）。** 試験は
+          # `go test -exec scripts/go-test-pkgdb.sh` でパッケージごとの複製に
+          # つなぐ。1 つの DB を全パッケージで共有すると、表全体を数える検査が
+          # 隣のパッケージの書き込みで偽の赤になる。timescaledb の背景ワーカーが
+          # つなぎに来ると複製が断られるので、接続そのものを止める。
+          bash ../scripts/go-test-pkgdb.sh seal "$DATABASE_URL"
 
       - name: Unit tests (with coverage)
         working-directory: server
@@ -275,6 +538,7 @@ jobs:
           # same migrated postgres service so the integration suite actually runs.
           TEST_DATABASE_URL: postgres://edr:testpassword@localhost:5432/edrplatform_test
           NATS_URL: nats://localhost:4222
+          SHARD: ${{ matrix.shard }}
         # -timeout は **package ごと** に効きます。120s では
         # internal/api/handlers と internal/store が、まだテストを走らせている
         # 途中で打ち切られていました（実測 2026-08-13: 120.855s / 120.122s、
@@ -287,10 +551,43 @@ jobs:
         # 打ち切られている間は、その package のテスト結果もカバレッジも
         # 「落ちた」以上のことを何も言いません。まず最後まで走らせます。
         # pool の共有は測ってから別途（280 個は明らかに要りません）。
+        #
+        # ★**`-count=1` は外さないこと。** このジョブはビルドキャッシュ
+        # （~/.cache/go-build）を main から引き継ぐ。Go はそこにテストの
+        # **結果**も入れ、入力（バイナリ・読んだ環境変数・ファイル）が
+        # 同じなら走らせずに `(cached)` で済ませる。**DB の中身は入力に
+        # 数えられない**ので、DB を当てるテストが実 DB に触らないまま
+        # 緑になる。`-count=1` で結果のキャッシュだけを切り、コンパイルの
+        # キャッシュは使う。
+        #
+        # 出力は `tee` で残し、パッケージごとの所要時間を次の step で注釈に
+        # する。`pipefail` が無いと `tee` の 0 が `go test` の失敗を隠す。
         run: |
-          go test -race -timeout 600s \
-            -coverprofile=coverage.out -covermode=atomic \
-            ./...
+          set -o pipefail
+          python3 ../scripts/server_test_shard.py "$SHARD" > ../server-test-packages-$SHARD.txt
+          echo "shard $SHARD: $(wc -l < ../server-test-packages-$SHARD.txt) パッケージ"
+          # -exec: パッケージごとに DB を複製してから走らせる（台帳 P4-37。
+          # 上の Run migrations の seal を参照）
+          go test -race -count=1 -timeout 600s \
+            -exec "bash $PWD/../scripts/go-test-pkgdb.sh" \
+            -coverprofile=coverage-$SHARD.out -covermode=atomic \
+            $(cat ../server-test-packages-$SHARD.txt) 2>&1 | tee ../gotest-$SHARD.txt
+
+      - name: Per-package test durations
+        if: always()
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: python3 scripts/go_test_timing.py gotest-$SHARD.txt --annotate --title "slowest packages ($SHARD)"
+
+      - name: Upload coverage profile (shard)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: server-coverage-shard-${{ matrix.shard }}
+          path: |
+            server/coverage-${{ matrix.shard }}.out
+            server-test-packages-${{ matrix.shard }}.txt
+          if-no-files-found: error
+          retention-days: 3
 
       # RLS を fail-closed にしたときに何が起きるかを、**落とす前に**測る。
       #
@@ -305,12 +602,15 @@ jobs:
       # 落ちて不安定になり、不安定な検査は無視され、無視される検査は
       # 消える。だから別の step で、その package だけを走らせる。
       - name: RLS fail-closed rehearsal (exclusive database)
+        if: matrix.shard == 'store'
         working-directory: server
         env:
           TEST_DATABASE_URL: postgres://edr:testpassword@localhost:5432/edrplatform_test
           RLS_FAILCLOSED: "1"
         run: |
-          go test -timeout 180s ./internal/store/ -run 'FailClosed|StrictSwap|AppRoleExists' -v
+          # 元の DB は seal 済み（つながらない）。複製を専有する
+          go test -count=1 -timeout 180s -exec "bash $PWD/../scripts/go-test-pkgdb.sh" \
+            ./internal/store/ -run 'FailClosed|StrictSwap|AppRoleExists' -v
 
       # Synthetic-injection E2E: drives crafted events through the real
       # AlertPipeline → real Postgres INSERT path and asserts an alert row lands.
@@ -318,18 +618,157 @@ jobs:
       # the migrated postgres service (DATABASE_URL). Guards the "silent break"
       # class (inert rule / failed INSERT) that pure-logic tests cannot see.
       - name: Synthetic injection E2E (integration)
+        if: matrix.shard == 'handlers'
         working-directory: server
         env:
           DATABASE_URL: postgres://edr:testpassword@localhost:5432/edrplatform_test
           NATS_URL: nats://localhost:4222
         run: |
-          go test -tags integration -race -timeout 120s \
-            ./internal/detection/...
+          # 元の DB は seal 済み（つながらない）。パッケージごとの複製へ
+          go test -tags integration -race -count=1 -timeout 180s \
+            -exec "bash $PWD/../scripts/go-test-pkgdb.sh" \
+            ./internal/detection/... ./internal/scheduler/...
+
+      - name: Save Go build cache
+        # その週の鍵が既にあれば保存しない（完全一致 = cache-hit）
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gocache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+          key: go-server-test-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('server/go.sum') }}-${{ steps.cachewk.outputs.week }}
+
+  server-coverage:
+    # shard ごとのカバレッジを 1 つに合わせ、**合わせたもの**に 45% の
+    # ゲートを掛ける。報告（表・バッジ・PR コメント・Codecov）も
+    # 合わせたものから作る。ゲートと報告の中身は分割前と同じ。
+    #
+    # 合わせる前に、各 shard が回したパッケージの和が `go list ./...` と
+    # 一致することを確かめる。**matrix から shard が 1 つ落ちても、残りの
+    # 合算は 45% を超えうる**——そのとき落ちるのはこの検査だけ。
+    # ★**15 分では混み合った時間帯に当たる**（2026-12-01 実測）。予算が戻った直後に
+    # 2 本の PR を再実行したところ、**同じジョブ・同じレーンで 2.1 倍のばらつき**が出た:
+    #
+    #	#2097  00:32:49→00:47:54  15 分 05 秒  **cancelled**（再実行の群が全部動いていた）
+    #	#2137  00:47:57→00:55:13   7 分 16 秒  success（その群が終わった後）
+    #
+    # cancelled の方は**全 16 ステップが success**だった —— 閾値チェック（53%）も、
+    # PR へのコメント投稿も終えた 5 秒後に切られている。**仕事は終わっているのに
+    # 判定だけが消える**形で、集約（ci-verdict）が「終えられなかったジョブがあります:
+    # server-coverage」で赤になる。
+    #
+    # ★**上限の根拠は片側しか測れていない。** 空いているときの 7 分 16 秒は実測だが、
+    # **混んでいるときの本当の所要は不明**（15 分で切られたので「15 分 05 秒より長い」
+    # としか言えない）。30 は空いているときの約 4 倍で、観測したばらつき（2.1 倍）の
+    # 倍を見込んだ値。**測り切った値ではない**ので、当たるようなら測り直すこと。
+    #
+    # ★**なぜ 2 CPU のレーンに載っているのか**（当初「ファイルは ubuntu-latest と
+    # 書いてあるのに API は自前ランナーを報告する」と見えて説明できなかった分の答え）:
+    # #2103（11-30T05:31Z マージ）が上の `runs-on` を変数に変えた。**`pull_request`
+    # の走行はマージ参照（base＋head）のワークフローを使う**ので、こちらの枝の写しが
+    # 古いまま `ubuntu-latest` でも、main 側の定義（`CI_RUNNER_LIGHT`）が効いていた。
+    # ファイルと実際のレーンが食い違って見えたのは、読んでいた写しが古かっただけで、
+    # 不可解な挙動ではない。
+    timeout-minutes: 30
+    name: Server Coverage (Go)
+    needs: [changes, server-test]
+    if: needs.changes.outputs.server == 'true' || needs.changes.outputs.all == 'true'
+    # ★**普段はホストで走らせ、予算が尽きたときだけ自前ランナーへ逃がす。**
+    # 逃がす口は `CI_RUNNER_COVERAGE` 1 つで、**既定では未設定**なので挙動は
+    # `ubuntu-latest` のまま（`CI_RUNNER_SLOW` / `CI_RUNNER_EBPF` と同じ形）。
+    #
+    #   詰まったら  gh variable set CI_RUNNER_COVERAGE --body edr-selfhosted-light
+    #   戻すとき    gh variable delete CI_RUNNER_COVERAGE
+    #
+    # このジョブは試験を走らせない（server-test が出した coverage-*.out を連結して
+    # 閾値を見るだけ）。**重い server-test は意図的に ubuntu-latest のまま** ——
+    # 2026-11-24 に自前ランナーで `-race` 付きのビルドを回したら
+    # `compile: signal: killed`（メモリ不足）で落ちた実測がある。
+    #
+    # **実測 (2026-11-24 11:43Z)**: PR #2098（1.4.52 の版上げ）が
+    # `Server Coverage (Go)` だけで止まっていた。server-test は通っていて、
+    # **連結する側だけが開始できない**状態：
+    #   failure steps=0 / 注釈 "The job was not started because an Actions
+    #   budget is preventing further use."
+    # 軽いホストのジョブ（Workflow files are loadable など）は同時刻に
+    # 通っていたので、**軽いから通るのではなく残り予算次第**である。
+    #
+    # ★**効く範囲はここまで。** `needs: [changes, server-test]` なので、
+    # **`server-test` 自身が開始できない全面ブロックでは、このジョブは
+    # 逃がしてもスキップされる**（依存が満たされない）。効くのは上の
+    # 11-24 のように **`server-test` だけは通った**場合である。
+    # 「予算ブロックでも必ず回る」ではない。
+    #
+    # ★**逃がす先は `light`（cpus:2）。`slow`（cpus:1）ではない。** `light` も
+    # `slow` も `mem_limit: 768m` で違いは CPU だけ（`deploy/ci-runner/compose.yml`）。
+    # 2026-11-30 に `Mutation Harness` を `slow` へ移したら **15 分 06 秒**
+    # （重いランナーでの 5 分 41 秒の 2.65 倍）で、**理由は `cpus: 1`。メモリは
+    # 518/768 MiB で余っていた**。`go tool cover` のために `setup-go` を踏む
+    # このジョブを 1 CPU に置く意味は無い。
+    #
+    # ★★**常時 `CI_RUNNER_LIGHT` にはしない。実測で 17 倍遅い。**
+    # #2103 で常時そちらへ向けたが、2026-12-01 に初めて走って緑になった値がこれ:
+    #
+    #   ubuntu-latest         33s / 33s / 37s / 38s   （12-01 00:46〜00:57Z）
+    #   edr-selfhosted-light  **595s ＝ 9 分 55 秒**   （同 00:56〜01:06Z）
+    #
+    # **同じ時刻・同じ混み具合の比較**なので時間帯では説明がつかない。768m /
+    # 2 CPU で**通る**ことは確かめられたが、**ジョブ上限 15 分の 66% を使い、
+    # 軽量レーンを 10 分占有する**（`Targeted checks` / `Heartbeat` / `Gitleaks` /
+    # `radar` / `Debt Ledger` が同じレーンを共有）。**保険が効くのは予算が尽きた
+    # ときだけなのに、費用は毎回かかっていた。**
+    #
+    # ★軽量レーン側は**1 回の観測**で、ばらつきは分かっていない。設定したまま
+    # 放置すると、11-30 に `Mutation Harness` で踏んだ「上限に対して薄く、負荷の
+    # ぶれで時間切れ」と同じ形になりうる。**予算が戻ったら変数を消すこと。**
+    runs-on: ${{ vars.CI_RUNNER_COVERAGE || 'ubuntu-latest' }}
+    # カバレッジの表を PR にコメントするので pull-requests: write が要る
+    # （旧 coverage.yml から移設。下の「Post coverage comment on PR」を参照）。
+    # ジョブ単位で付ける。トップレベルに置くと他のジョブの既定権限まで
+    # 上書きしてしまう。
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # `go tool cover` はソースとモジュールを読むので Go が要る。ここは
+      # コンパイルしないので、setup-go の既定のキャッシュ（モジュール）で足りる。
+      - name: Set up Go
+        timeout-minutes: 10
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Download coverage profiles
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: server-coverage-shard-*
+          path: shards
+          merge-multiple: true
+
+      - name: Every package ran in exactly one shard
+        run: python3 scripts/server_test_shard.py --check shards/server-test-packages-*.txt
+
+      # atomic のプロファイルは 1 行目が `mode: atomic`、残りがブロック行。
+      # ファイルは 1 つのパッケージにしか属さず、パッケージは 1 つの shard
+      # でしか回らない（直前の検査）ので、ブロック行は連結するだけで
+      # 分割前の 1 本と同じ集合になる。
+      - name: Merge coverage profiles
+        working-directory: server
+        run: |
+          set -euo pipefail
+          ls ../shards/server/coverage-*.out
+          awk 'FNR==1 && /^mode:/ { if (!m++) print; next } { print }' \
+            ../shards/server/coverage-*.out > coverage.out
+          test "$(grep -c '^mode:' coverage.out)" = 1
+          wc -l coverage.out
 
       - name: Check coverage threshold (35%)
         working-directory: server
         # 公開版のカバレッジゲート。
-        # 商用版のゲート (45%) は、全ハンドラを登録するルータテストを含めて
+        # 商用版のゲート (53%) は、全ハンドラを登録するルータテストを含めて
         # 測った値で、そのテストは公開版に含まれないため到達できない。
         # ここでは「大きな後退だけを捕まえる床」を置いている。
         # 2026-08-12: 実測 35.9%（ci.yml と coverage.yml の独立した 2 経路で一致）。
@@ -360,8 +799,9 @@ jobs:
       # frontend だけの変更でもサーバテストが丸ごと走っていた。
       # Codecov へのアップロードも二重だった。
       #
-      # 成果物はどれも coverage.out の後処理でしかない。既にこのジョブが
-      # coverage.out を持っているので、ここでやれば追加コストは数秒で済む。
+      # 成果物はどれも coverage.out の後処理でしかない。このジョブが
+      # shard の分を合算した coverage.out を持っているので、ここでやれば
+      # 追加コストは数秒で済む。
       - name: Generate per-package coverage table
         id: coverage_table
         working-directory: server
@@ -379,7 +819,7 @@ jobs:
           # ワークフローだった頃からのもの。当時は独自に "40%" を持っていて、
           # 実ゲート 35% を通っている PR に「❌ Fail」と出し続けていた。
           #
-          # server-test のブロックに限定して探すのは、agent-test にも同名の
+          # server-coverage のブロックに限定して探すのは、agent-test にも同名の
           # ステップが 30% 版で存在し、素朴な grep ではジョブの並び次第で
           # 静かに別の数字を拾うため。同居した今も同じ。
           #
@@ -388,8 +828,8 @@ jobs:
           # 渡す以上、コメント中のリテラルも grep にマッチしてしまい、
           # head -1 の順序次第で誤った値を拾う。まさにこの仕掛けが防ごうと
           # している事故を、説明文で再現することになる。
-          GATE=$(awk '/^  server-test:/{f=1}
-                      f && /^  [a-z][a-z0-9-]*:[[:space:]]*$/ && !/^  server-test:/{f=0}
+          GATE=$(awk '/^  server-coverage:/{f=1}
+                      f && /^  [a-z][a-z0-9-]*:[[:space:]]*$/ && !/^  server-coverage:/{f=0}
                       f' ../.github/workflows/ci.yml \
             | grep -oE 'Check coverage threshold \(([0-9]+)%\)' | grep -oE '[0-9]+' | head -1)
           if [ -z "$GATE" ]; then
@@ -428,7 +868,7 @@ jobs:
           echo "badge_color=${COLOR}" >> "$GITHUB_OUTPUT"
 
       - name: Upload coverage report
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: server-coverage
           path: |
@@ -439,7 +879,7 @@ jobs:
           retention-days: 14
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
         continue-on-error: true   # Non-blocking if token not configured
         with:
           files: server/coverage.out
@@ -487,7 +927,7 @@ jobs:
               '',
               '> Full HTML report is available as a workflow artifact.',
               '> The build-blocking gate is the `Check coverage threshold`',
-              '> step in this same job.',
+              '> step in the Server Coverage (Go) job.',
             ].join('\n');
 
             const { data: comments } = await github.rest.issues.listComments({
@@ -516,12 +956,6 @@ jobs:
               });
             }
 
-      - name: Build all services
-        working-directory: server
-        run: |
-          go build ./cmd/api/...
-          go build ./cmd/ingestion/...
-          go build ./cmd/detection/...
 
   # ── Detection rule validation ────────────────────────────────
   # rules/ (Sigma YAML under rules/sigma/**, YARA under rules/yara/**) had no
@@ -545,7 +979,7 @@ jobs:
 
       - name: Set up Go
         timeout-minutes: 10
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
@@ -564,7 +998,25 @@ jobs:
     name: Agent Build (Go cross-compile)
     needs: changes
     if: needs.changes.outputs.agent == 'true' || needs.changes.outputs.all == 'true'
-    runs-on: ubuntu-latest
+    # ★ubuntu-latest にしない。このジョブは eBPF を**ランナーの clang/libbpf と
+    # ランナー自身のカーネルの BTF（vmlinux.h）**で生成する。ubuntu-latest は
+    # 2026-10-19 から Ubuntu 26 に移るので、そのままだとコードを 1 行も変えずに
+    # 配る eBPF の中身が変わる。上げるときは別の PR で、生成物の差分と実機ロードを
+    # 確かめてから。
+    # ★**このジョブは `runs-on` を変えるだけでは自前ランナーで通らない。**
+    #
+    # 予算ブロック中に必須相当を取りたくて変数化を試したが、**実測
+    # 2026-11-24 (#2102) で不可**だった。Codex のレビュー指摘（P1）で気づき、
+    # リポジトリの中身で確かめた:
+    #
+    #	linux の行       `sudo apt-get update` と `sudo bpftool btf dump`
+    #	ランナー側       `deploy/ci-runner/Dockerfile`「**sudo は入っていない**」
+    #	                 `USER runner`（uid 1001）で動く
+    #	→ `Generate report-only eBPF bindings` で落ちる
+    #
+    # `agent-ebpf.yml` は自前ランナーでは**プリインストールの clang / bpftool を
+    # sudo 無しで使う**形で書き分けている。ここを変数化するなら同じ書き分けが要る。
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         include:
@@ -577,7 +1029,7 @@ jobs:
 
       - name: Set up Go
         timeout-minutes: 10
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: agent/go.mod
           cache-dependency-path: agent/go.sum
@@ -597,7 +1049,7 @@ jobs:
         working-directory: agent
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm libbpf-dev libelf-dev zlib1g-dev pkg-config gcc make git
+          sudo apt-get install -y clang llvm libbpf-dev libelf-dev zlib1g-dev pkg-config gcc make git libssl-dev
           test -r /sys/kernel/btf/vmlinux || { echo "runner kernel has no BTF (/sys/kernel/btf/vmlinux)"; exit 1; }
           git clone --depth 1 --recurse-submodules https://github.com/libbpf/bpftool.git /tmp/bpftool
           make -C /tmp/bpftool/src
@@ -637,7 +1089,12 @@ jobs:
           # .o 全体の byte 比較はできない（BTF 由来のデバッグ情報がランナーごとに変わる）
           # ので、C ソースだけで決まるプログラムセクションの大きさを比べる。
           # 対象は .go 側と同じくワイルドカード（列挙しない）。
-          secs() { readelf -SW "$1" | awk '/PROGBITS/ && $2 ~ /\// {print $2, $6}'; }
+          #
+          # readelf は番号を "[ 3]" と出す。1 桁だと "[" と "3]" が別の欄になり、
+          # 名前が $3 にずれる。以前の `awk '$2 ~ /\//'` はそのため**番号 10 以上の
+          # セクションしか比べていなかった**（filemonitor_bpfel.o は 4 本とも 10 未満で、
+          # 1 本も見ていなかった。2026-09-29 に Docker で確認）。番号を剥がしてから読む。
+          secs() { readelf -SW "$1" | sed -n 's/^ *\[ *[0-9]*\] *//p' | awk '$2=="PROGBITS" && $1 ~ /\// {print $1, $5}'; }
           stale=0
           checked=0
           for f in internal/platform/linux/*_bpfel.o internal/platform/linux/*_bpfeb.o; do
@@ -656,6 +1113,43 @@ jobs:
           [ "$checked" -gt 0 ] || { echo "::error::no committed .o was compared — the check is not running" >&2; exit 1; }
           [ "$stale" = 0 ] || exit 1
 
+      # ライセンス文字列の検査。上のドリフト検査では捕まらない。
+      # secs() は「名前に / を含む PROGBITS」＝プログラムセクションだけを見るので、
+      # license セクション（名前に / を含まない）は比較対象に入っていない。
+      # つまり .bpf.c の SEC("license") を書き換えて .o を再生成し忘れても、
+      # 上の検査は素通りする。
+      #
+      # この文字列は法務上の意味を持つ（配布物の実際のライセンス宣言そのもの）と
+      # 同時に、カーネルのロード可否も決める。"Proprietary" 等にすると
+      # gpl_only ヘルパを使う本ディレクトリのセンサは一切ロードできない。
+      # 経緯と許容される文字列は agent/ebpf/README.md を参照。
+      - name: Check eBPF license declaration (Linux only)
+        if: matrix.goos == 'linux'
+        working-directory: agent
+        run: |
+          expected="Dual MIT/GPL"
+          checked=0
+          bad=0
+          for f in internal/platform/linux/*_bpfel.o internal/platform/linux/*_bpfeb.o; do
+            [ -f "$f" ] || continue
+            checked=$((checked + 1))
+            # セクションを丸ごと取り出して比較する。grep だと "Dual MIT/GPL" が
+            # "GPL" を含むため、旧宣言との区別がつかない。
+            # objcopy は使えない。x86 ホストの binutils はビッグエンディアンの
+            # BPF ELF (*_bpfeb.o) を "Unable to recognise the format" で拒否する
+            # ため、bpfeb 側で必ず落ちる。readelf はセクションのバイト列を
+            # 読むだけなので、どちらのエンディアンでも通る。
+            actual=$(readelf -p license "$f" 2>/dev/null | sed -n 's/^ *\[ *0\] *//p')
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::$f の license セクションが '$actual' です（期待値: '$expected'）。agent/ebpf/README.md を参照し、'make generate-ebpf' で再生成して commit してください" >&2
+              bad=1
+            fi
+          done
+          echo "checked $checked committed .o files for the license declaration"
+          # 0 件で通ると「検査がある」という誤った安心だけが残る。
+          [ "$checked" -gt 0 ] || { echo "::error::no committed .o was checked — the license gate is not running" >&2; exit 1; }
+          [ "$bad" = 0 ] || exit 1
+
       - name: Build agent
         working-directory: agent
         env:
@@ -672,11 +1166,48 @@ jobs:
           CGO_ENABLED: "0"
         run: go build -ldflags="-s -w" -o edr-watchdog-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.suffix }} ./cmd/watchdog/...
 
+      # **このステップがビルドした 2 つだけを名指しで上げる。**
+      #
+      # 以前は `agent/edr-*` というワイルドカードだった。agent/ に紛れ込んだ
+      # ファイルがそのまま成果物に乗り、当時の deploy-binaries（2026-12-15 に
+      # 廃止）を経由して downloads/ へ配られていた。実際に乗っていた:
+      #
+      #   agent/edr-agent-linux  19MB  vcs.time=2026-04-08T16:16:30Z
+      #
+      # ビルド出力を誤ってコミットしたもので、**毎回この成果物に入り、毎回
+      # downloads/edr-agent-linux として配られていた。** 中身が変わらないので
+      # git の差分にも出ず、5 か月間 2026-04-08 のバイナリが配布され続けた
+      # （「配布物の鮮度がばらばら」の正体）。ファイル自体は削除したが、
+      # ワイルドカードのままでは次に何か置かれたときに同じことが起きる。
+      #
+      # if-no-files-found: error —— ビルド名が変わって 0 件になったとき、
+      # 空の成果物を静かに上げると、受け取る側は「変化なし」と区別できない。
       - name: Upload agent binaries
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: agent-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: agent/edr-*
+          if-no-files-found: error
+          path: |
+            agent/edr-agent-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.suffix }}
+            agent/edr-watchdog-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.suffix }}
+
+      # release.yml の linux/arm64 と同じ手順を、ここで毎回走らせる。
+      #
+      # release.yml はタグでしか走らない。arm64 向けの再生成は #575 で入ったが、
+      # 最後のリリースより後だったため一度も実行されず、x86 の vmlinux.h に
+      # struct user_pt_regs が無くて必ず落ちる状態のまま 2 か月置かれていた
+      # （docs/debt/P2.md の P2-8）。走らない手順は壊れても誰も気づかない。
+      #
+      # 上のビルドと成果物の後に置くこと。ここでバインディングを arm64 向けに
+      # 上書きするので、前に置くとドリフト検査と linux/amd64 の成果物を壊す。
+      - name: arm64 eBPF generation, as release.yml does it (Linux only)
+        timeout-minutes: 10
+        if: matrix.goos == 'linux'
+        working-directory: agent
+        run: |
+          make vmlinux-arm64
+          make generate-ebpf EBPF_TARGET_ARCH=arm64
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags ebpf -o /tmp/edr-agent-linux-arm64 ./cmd/agent/...
 
   # ── Agent unit tests ─────────────────────────────────────────
   # Runs the agent Go test suite natively on linux/amd64. The agent-build job
@@ -690,13 +1221,18 @@ jobs:
     name: Agent Tests (Go)
     needs: changes
     if: needs.changes.outputs.agent == 'true' || needs.changes.outputs.all == 'true'
-    runs-on: ubuntu-latest
+    # ★ubuntu-latest にしない。このジョブは eBPF を**ランナーの clang/libbpf と
+    # ランナー自身のカーネルの BTF（vmlinux.h）**で生成する。ubuntu-latest は
+    # 2026-10-19 から Ubuntu 26 に移るので、そのままだとコードを 1 行も変えずに
+    # 配る eBPF の中身が変わる。上げるときは別の PR で、生成物の差分と実機ロードを
+    # 確かめてから。
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Go
         timeout-minutes: 10
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: agent/go.mod
           cache-dependency-path: agent/go.sum
@@ -719,7 +1255,7 @@ jobs:
         timeout-minutes: 10
         working-directory: agent
         run: |
-          go install honnef.co/go/tools/cmd/staticcheck@v0.7.0
+          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
           GOOS=windows staticcheck ./...
 
       # Free 版は Windows 専用。ubuntu ランナーではテストを実行できないので、
@@ -770,7 +1306,7 @@ jobs:
 
       - name: Set up Go
         timeout-minutes: 10
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
@@ -814,7 +1350,7 @@ jobs:
 
       - name: Set up Go
         timeout-minutes: 10
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: agent/go.mod
           cache-dependency-path: agent/go.sum
@@ -837,11 +1373,78 @@ jobs:
     name: Frontend Build (Next.js)
     needs: changes
     if: needs.changes.outputs.frontend == 'true' || needs.changes.outputs.all == 'true'
+    # ★**予算ブロック中は、ここが取れないとどの PR もマージできない。**
+    #
+    # 運用ルール（2026-06-11 合意）は「必須相当 `Server Tests (Go)` /
+    # `Frontend Build (Next.js)` / `Agent Build (Go cross-compile)` /
+    # `Gitleaks` が pass してからマージ。赤のまま入れない」である。
+    # ところがこの 3 本は固定 `runs-on: ubuntu-latest` だったので、
+    # **予算ブロック中は原理的に pass にできなかった** ——
+    # ルールを守ると全コード PR が止まる。
+    #
+    # 実測 (2026-11-24、#2099): ホストのジョブは全部 `steps=0` ＋
+    # 注記「The job was not started because an Actions budget is
+    # preventing further use.」。`Gitleaks` だけが変数化されていたので緑、
+    # 残り 3 本は赤のままだった。
+    #
+    # ★`CI_RUNNER_SLOW` が無ければ `CI_RUNNER` に落ち、どちらも無ければ
+    # 従来どおりホストで走る。**予算が戻ったら変数を消すだけで元に戻る。**
+    #
+    # ★**行き先は `CI_RUNNER`（`edr-selfhosted`）に限る。`CI_RUNNER_SLOW` に
+    # 送ってはいけない。**
+    #
+    #	`edr-selfhosted`        mem 3g  / 4 CPU   ← ここ。ci-selfhosted.yml の
+    #	                                            重いジョブが既に動いている
+    #	`edr-selfhosted-light`  mem 768m / 2 CPU
+    #	`edr-selfhosted-slow`   mem 768m / 2 CPU   ← **Mutation Harness 専用**（2026-12-15 に 1→2）
+    #
+    # `deploy/ci-runner/compose.yml` の `runner-slow` のコメントどおり、768m は
+    # 「変異ハーネスは純 Python で go test を回さない」という理由で選ばれた値で、
+    # **`-race` の go test や Next のビルドを送ると OOM kill になる**
+    # （`memswap_limit` が同値なのでスワップにも逃げられず、落ち方は
+    # `::error::` ではないので、道具不足を名指しする仕掛けも効かない）。
+    #
+    # ★実際に一度 `CI_RUNNER_SLOW` 優先で書いて 7 ジョブを queue に入れた
+    # （2026-11-24、#2102）。compose のコメントを読んで気づき、run を
+    # cancel して向け直した。**走らせていたら OOM kill で 40 分を失っていた。**
+    #
+    # ★**自前ランナーはこの PC の Docker なので直列になる。** ブロック中の
+    # 退避路であって、ホストの置き換えではない。
+    # ★**このジョブも `runs-on` を変えるだけでは自前ランナーで通らない。**
+    # 道具は揃っている（`services:` も `sudo` も使わない）が、**遅すぎる**。
+    #
+    # 実測 (2026-11-24、#2102。`edr-selfhosted` = mem 3g / 4 CPU):
+    #
+    #	1 回目  Node の既定ヒープ（約 1.5GB）に当たって 16 分で
+    #	        `JavaScript heap out of memory` → 終了コード 134
+    #	2 回目  `--max-old-space-size=2048` を渡したら OOM はしなくなったが、
+    #	        **40 分（timeout-minutes）を走り切れずに cancelled**
+    #	待ち    着手まで **61 分** queued（3 台とも busy。全 PR の判定が
+    #	        1 台の PC に集まるため）
+    #
+    # ★**落ち方が変わっただけだった。** ホストでは数分で終わる検査なので、
+    # 持ち時間を延ばすのではなく**この退避をやめる**のが正しい。
+    #
+    # ★Node のヒープ上限もここには置かない —— このジョブはホストでしか走らず、
+    # ホストの既定の方が大きい（渡すと**下げてしまう**）。
+    #
+    # ★**`ci-selfhosted.yml` の型検査は、同じランナーで落ちない。** 一度
+    # 「あちらも OOM するはず」と書いて上限を入れたが、**実測で外れた**:
+    #
+    #	ci-selfhosted.yml の targeted-frontend  19:20→19:32（12 分）success
+    #	                                        19:57→20:09（12.5 分）success
+    #	                                        （どちらも上限の指定なし、
+    #	                                          edr-ci-6d3f22155cfa）
+    #
+    # 観測できる違いは**このステップが先に `npx next typegen` を走らせる**
+    # ことで、あちらは `npx tsc --noEmit` だけである。★**それが原因だとは
+    # 確かめていない**（ジョブ全体の作業量も違う）。分かっているのは
+    # 「ここでは落ち、あちらでは落ちない」という事実だけ。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: "24"
           cache: npm
@@ -851,13 +1454,56 @@ jobs:
         working-directory: frontend
         run: npm install --prefer-offline
 
+      # ★ESLint の結果をファイル単位でキャッシュする。手元の実測（2026-10-14）で
+      # キャッシュ無し 430 秒 → 有り 34 秒。設定（eslint.config.mjs）に型情報を
+      # 使うルールもファイルをまたぐルールも無いので、ファイル単位のキャッシュで
+      # 結果は変わらない。--cache-strategy content: checkout で mtime が毎回
+      # 変わるので内容で判定する。
+      # 鍵は package-lock.json と eslint.config.mjs のハッシュ＋週。**restore-keys は
+      # 同じハッシュの中だけ**に留める —— プラグインや設定が変わったら必ず
+      # まっさらから検査する（ESLint はプラグインの版の変化をキャッシュの
+      # 無効化に使わない）。置き場は node_modules/.cache（git も ESLint も見ない）。
+      - name: Cache week
+        id: cachewk
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore ESLint cache
+        id: eslintcache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: frontend/node_modules/.cache/eslint
+          key: eslint-${{ runner.os }}-${{ hashFiles('frontend/package-lock.json', 'frontend/eslint.config.mjs') }}-${{ steps.cachewk.outputs.week }}
+          restore-keys: |
+            eslint-${{ runner.os }}-${{ hashFiles('frontend/package-lock.json', 'frontend/eslint.config.mjs') }}-
+
       - name: Lint
         working-directory: frontend
-        run: npm run lint
+        run: npm run lint -- --cache --cache-strategy content --cache-location node_modules/.cache/eslint/
 
+      - name: Save ESLint cache
+        # その週の鍵が既にあれば保存しない（完全一致 = cache-hit）。保存は main の push だけ
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.eslintcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: frontend/node_modules/.cache/eslint
+          key: eslint-${{ runner.os }}-${{ hashFiles('frontend/package-lock.json', 'frontend/eslint.config.mjs') }}-${{ steps.cachewk.outputs.week }}
+
+      # ★typegen を先に回す。ページの params 型などを検めるのは next が生成する
+      # .next/types/validator.ts で、これが無い tsc はそこを見ない（以前の CI は
+      # ビルド内の型検査でだけそれを拾っていた）。ここで両方を 1 回で済ませ、
+      # Build の型検査は EDR_CI_TYPECHECKED=1 で飛ばす（frontend/next.config.js）。
       - name: Type check
         working-directory: frontend
-        run: npx tsc --noEmit
+        run: |
+          npx next typegen
+          npx tsc --noEmit
+
+      # CLAUDE.md の約束（MOCK_* を USE_MOCK / m() / mockOr() を通さずに参照しない）
+      # を見る。以前は scripts/verify.sh からしか呼ばれておらず、2026-09-14 から
+      # 赤のまま誰にも見えていなかった (#1201)。
+      - name: Mock guard
+        working-directory: frontend
+        run: node scripts/check-mock-guards.mjs
 
       # Vitest unit/component tests (frontend/tests/**). Previously these were
       # never run in CI — only lint, typecheck, build, and the separate
@@ -873,23 +1519,96 @@ jobs:
         working-directory: frontend
         env:
           NEXT_PUBLIC_API_URL: /api/v1
+          # 型は上の Type check で検査済み（typegen + tsc）。ビルド内で同じ検査を
+          # もう一度しない（75 秒）。
+          EDR_CI_TYPECHECKED: '1'
         run: npm run build
 
       - name: Upload build
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: frontend-build
           path: frontend/.next/standalone
           retention-days: 1
 
   scripts-test:
-    timeout-minutes: 20
+    # ★**20 分は 2 CPU の速度で決めた値で、1 CPU では足りない**（2026-11-30 実測）。
+    # `CI_RUNNER_SLOW`（`edr-selfhosted-slow`、768m / **1 CPU**）が同日に設定され、
+    # このジョブがそこへ移った。ワークフローも試験も 1 行も変えていないのに、
+    # **ジョブが遅い機械へ移って持ち時間に当たるようになった**（#2128 が記録した
+    # 「道具の無い機械へ移った」と同じ型で、今回は道具ではなく CPU）。
+    #
+    # main（`b61d79a07`）でもこの PR の枝でも、`Alert rules fire …` が 10 分で
+    # 切られ、**後続の 6 ステップが skipped になっていた** —— `Doc links resolve`・
+    # `Actions are pinned to commit SHAs`・`.env.example covers what compose needs`・
+    # `The route-spelling audit`・**`No mutation left applied`**。
+    # 赤は出ていたが、この 6 つの判定は 1 つも出ていない（未実行は判定ではない）。
+    #
+    # 持ち時間の根拠（下の `Alert rules fire …` の注記に内訳）:
+    #
+    #	ステップ 1〜30     404 秒 ＝ 6 分 44 秒（1 CPU で実測）
+    #	ステップ 31        799 秒 ＝ 13 分 19 秒（見積り。10 分で切られて未完走）
+    #	ステップ 32〜37      11 秒（4 CPU で実測）→ 1 CPU 換算 約 30 秒
+    #	ばらつき           ×1.4（同じ 10 分で main は 9 本・枝は 15 本進んだ）
+    #	                   → 悪い日で 9:26 + 18:40 + 0:30 ≒ 28 分 36 秒
+    #
+    # ★**上限は「ステップ 31 の上限 25 分の積み上げ」ではなく「実所要の悪い日」で
+    # 置いている。** 前者だと 25 + 9:26 + 0:30 ＝ 35 分になるが、自前ランナーは
+    # この PC の Docker で直列なので、**ハングしたときにレーンを占める最悪時間**が
+    # そのまま実費になる。28 分 36 秒に約 3 分半の余裕を足して 32 とした。
+    #
+    # ★**ステップ 31 の上限（21 分）との組み合わせが整合している。** 上限どおりに
+    # 伸びても 6:44 + 21:00 + 0:30 ＝ 28 分 14 秒、悪い日でも 9:26 + 21:00 + 0:30 ＝
+    # 30 分 56 秒で、どちらもここ（32 分）を下回る。**だから異常時に先に当たるのは
+    # 必ずステップ側**で、「どのステップで止まったか」が名前で出る。
+    #
+    # 一度 step 25 / job 32 で置いたが、その組み合わせでは 6:44 + 25:00 + 0:30 ＝
+    # 32 分 14 秒となり、**ステップの上限がジョブの上限に隠れて**「ジョブが時間切れ」
+    # とだけ出る形だった（ステップ 31 が 10 分で切られていた 11-30 の赤は、まさに
+    # ステップ名が出たから原因が分かったものである）。
+    #
+    # ★**レーンは動かさない。** `slow` が 1 CPU なのは「他のレーンを飢えさせない」
+    # ためで（自前ランナーはこの PC の Docker なので直列。着手まで 61 分 queued の
+    # 実測あり）、2 CPU の `light` へ移すと 2.65 倍速くなる代わりに**その分を他の
+    # ジョブから奪う**。遅いまま持ち時間を与える方を選んだ。
+    #
+    # ★★**2026-12-15: `slow` を 2 CPU にし、`CI_RUNNER_SLOW` を設定し直した。**
+    # 上の判断の結果、`CI_RUNNER_SLOW` は 11-30 に外されたままで、このジョブは
+    # **重いランナー（`edr-selfhosted`）で走っていた** —— 奪っていたのは `light`
+    # ではなく、Targeted checks の唯一のレーンだった。2026-12-14 02:30Z〜12-15
+    # 01:40Z の 23 時間で、重いレーンの実走 1,237 分のうち **385 分（31%）がこの
+    # ジョブ**、稼働率 89%、Targeted checks の待ちは中央値 210 分・最長 615 分。
+    # 同じ間 `slow` は **0 本**だった。CPU の上限は 4（重い）+ 2（light）+
+    # 2（slow）= 8 でホストの 8 コアに収まるので、他のレーンからは奪わない。
+    timeout-minutes: 32
     name: Mutation Harness
-    runs-on: ubuntu-latest
+    # 予算ブロック中はリポジトリ変数 CI_RUNNER にセルフホストのラベルを
+    # 入れて退避する。**予算が戻ったら変数を消すだけで元に戻る**
+    # （docs-gate.yml と同じ形）。
+    #
+    # 2026-10-26 実測: 直近 12 PR・340 回の実行で、この検査は
+    # **一度も実走していない**（最大 3 秒・全件 failure＝起動すらして
+    # いない）。走らない検査は、守っているつもりの穴になる。
+    #
+    # ★**重いランナーの滞留の主因がこのジョブだった**（2026-10-27 実測）。
+    # 1 PR イベントが重いランナーへ送る作業は 781〜1776 秒で、そのうち
+    # **このジョブ 1 本が 665 秒**（最大時でも 37%、最小時なら 85%）。
+    # 残りの Cross-PR consistency (35 秒) と Debt Ledger (42 秒) は合わせて
+    # 4〜10% しかなく、短いものを動かしても滞留は解けない。
+    #
+    # このジョブは `scripts/mutate_test.py`（純 Python。`['true']` /
+    # `['false']` / `sleep` を起こすだけで go test は回さない）なので、
+    # **Go も DB も要らない専用レーン**へ出す。軽量ランナーに相乗りさせない
+    # 理由は `deploy/ci-runner/compose.yml` の `runner-slow` のコメント
+    # （11 分の後ろに毎時の Heartbeat が並ぶ）。
+    #
+    # `CI_RUNNER_SLOW` が無ければ従来どおり `CI_RUNNER` に落ちるので、
+    # **ランナーを立てるまでは今と同じ挙動**。
+    runs-on: ${{ vars.CI_RUNNER_SLOW || vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
 
@@ -912,6 +1631,35 @@ jobs:
       - name: Skip accounting counts what it says it counts
         run: python3 scripts/skip_report_test.py
 
+      # Server Tests (Go) の shard 分け。**分け方が 1 つでも漏れると、その
+      # パッケージはどこでも走らずに緑になる。** 合算側（server-coverage）は
+      # 毎回実物で確かめるが、確かめる道具そのものの判定をここで留める。
+      - name: Server test shards cover every package exactly once
+        run: python3 scripts/server_test_shard_test.py
+
+      # パッケージごとの所要時間を注釈に出す道具。合否は持たないが、
+      # 数え損ねたときに「遅いもの 0 件」と言わないことを留める。
+      - name: Go test timing reads every package summary
+        run: python3 scripts/go_test_timing_test.py
+
+      # **この突き合わせは、これまで CI に載っていなかった。**
+      #
+      # `ci-local.sh` は起動時に自分で `ci_local_covers_ci.py` を回し、
+      # ci.yml と食い違っていればそこで止まる。だがそれは**誰かが手元で
+      # ci-local.sh を走らせたときにしか起きない**。CI 側には同じ検査が
+      # 無かったので、ci.yml にステップが増えるたびに引き受け漏れが静かに
+      # 積もり、次に手元で回した人が「走り出す前に止まる」形で初めて気づく。
+      #
+      # 実測 (2026-10-06): 5 ステップ溜まっていた（ci-verdict の 2 本、
+      # agent-build の arm64 eBPF 生成、scripts-test の 2 本）。その間
+      # `ci-local.sh` は**一切回せない状態**で、Actions が 2 週間止まって
+      # 唯一のゲートだった期間と重なっている。
+      #
+      # このジョブは if 条件を持たない（毎 PR 走る）ので、ここに置けば
+      # 漏れはその PR で赤くなる。python3 だけで数秒で終わる。
+      - name: ci-local.sh still covers ci.yml
+        run: python3 scripts/ci_local_covers_ci.py
+
       # Alertmanager の設定は Go から読まれないので、`go test ./...` は
       # 1行も触りません。**フィールド名が v0.27 のスキーマに合っているかは、
       # 起動して初めて分かります。** docker は要らず、秘密はダミーで、
@@ -930,14 +1678,178 @@ jobs:
         timeout-minutes: 10
         run: python3 scripts/recalibrate_ratchets_test.py
 
+      # 公開版の上限表は**本流の値の写し**を持っており、食い違うと
+      # `adjust-ratchets.py` が落ちる。**ただし落ちるのは公開版を生成した
+      # ときで、本流の CI はそこを通らない。** 上限を動かした PR は緑のまま
+      # 通り、公開版を作ろうとした人だけが気づく。実際に 2 回起きている
+      # （2026-09-08 / 09-11。あちらの註にそう書いてあっても防げなかった）。
+      - name: The public-snapshot ceiling table still matches mainline
+        timeout-minutes: 5
+        run: python3 scripts/ratchet_mirror_test.py
+
+      # 公開版に無い画面の E2E を外す道具。外し足りないと公開リポジトリの夜間が
+      # 毎晩赤になり、外しすぎると試験が減ったまま緑になる。
+      - name: The public-snapshot E2E trimmer drops only absent pages
+        timeout-minutes: 5
+        run: python3 scripts/trim_e2e_test.py
+
       - name: Alertmanager config loads, delivers, and inhibits
         run: bash scripts/check-alertmanager.sh
+
+      # セキュリティグループのラチェットの**判定だけ**を見ます。
+      # 実 AWS に当てる方は sg-audit.yml（週 1、OIDC が要る）。
+      #
+      # 初版の走査は管理ポートを手で列挙していて、**21 (FTP) を入れ忘れて
+      # いました** —— default SG を「SSH 全開 1 件」と報告したが、実際は 3 件。
+      # この検査は「列挙に頼っていない」ことを名前の無いポートで留めます。
+      - name: The SG audit counts what it says it counts
+        run: python3 scripts/sg_audit_test.py
+
+      # helm chart が実際に描画できること。実測 (2026-10-14):
+      # `deploy/helm/kizashi` は terraform が指し運用文書が顧客に案内する
+      # 唯一の chart なのに、**2026-03-20 に作られてから一度も
+      # `helm template` が通っていなかった**（既定の構成で YAML が壊れる）。
+      # lint も描画も CI に無く、気づく経路が存在しなかった。
+      # 退避先の自前ランナーには helm も docker も無い。下の検査は**skip しない**
+      # 作りなので、道具が無ければ赤になる（それが正しい）。ubuntu-latest では
+      # docker があったので要らなかった段を、走る場所に合わせて足す。
+      # 既にあるなら何もしない。
+      #
+      # ★**取ってきた物は `RUNNER_TOOL_CACHE` に版ごとに残し、次の実行で使い回す。**
+      # 以前は毎回 `RUNNER_TEMP`（ジョブごとに消える）へ取っていて、退避先の
+      # 自前ランナー（`runner-slow`、1 CPU）ではこの段だけで **304〜750 秒**
+      # かかっていた。ジョブの上限は 20 分なので、遅い回は後ろの
+      # 「Alert rules fire …」の途中で打ち切られる（実測 2026-11-10: 07:35Z の
+      # main への push と 08:01Z の #1840 が 2 回続けてそうなった）。
+      # 自前ランナーの `_work/_tool`（= `RUNNER_TOOL_CACHE`）は compose の
+      # ボリュームなので残る。ubuntu-latest では毎回空なので今までと同じ。
+      # 使い回すときも**版を読んで確かめ**、合わなければ取り直す。
+      - name: Install helm and promtool
+        timeout-minutes: 20
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          tools="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/edr-ci-tools"
+          mkdir -p "$tools"
+
+          # **ここで `exit 0` を書かないこと。** 2 つ目の道具を飛ばします。
+          if command -v helm >/dev/null 2>&1; then
+            helm version
+          else
+          ver=v3.16.3
+          hdir="$tools/helm-${ver}"
+          if [ -x "$hdir/helm" ] && "$hdir/helm" version --short 2>/dev/null | grep -q "^${ver}+"; then
+            echo "helm ${ver} を使い回します: $hdir"
+            cp "$hdir/helm" "$RUNNER_TEMP/bin/helm"
+          else
+          base="https://get.helm.sh/helm-${ver}-linux-amd64.tar.gz"
+          curl -fsSL --max-time 600 --retry 5 --retry-delay 2 --retry-all-errors \
+            "$base" -o "$RUNNER_TEMP/helm.tgz"
+          curl -fsSL --max-time 120 --retry 5 --retry-delay 2 --retry-all-errors \
+            "$base.sha256sum" -o "$RUNNER_TEMP/helm.sha256sum"
+          # 取ってきた物が公開値と一致することを、展開する前に確かめる。
+          expected="$(awk '{print $1}' "$RUNNER_TEMP/helm.sha256sum")"
+          echo "$expected  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP"
+          mv "$RUNNER_TEMP/linux-amd64/helm" "$RUNNER_TEMP/bin/helm"
+          chmod +x "$RUNNER_TEMP/bin/helm"
+          # 検証を通った物だけを残す。置くのは別名で書いてから入れ替える
+          # （途中で切れた物を次の実行が使わないように）。
+          rm -rf "$hdir.tmp" && mkdir -p "$hdir.tmp"             && cp "$RUNNER_TEMP/bin/helm" "$hdir.tmp/helm"             && rm -rf "$hdir" && mv "$hdir.tmp" "$hdir" || true
+          fi
+          "$RUNNER_TEMP/bin/helm" version
+          fi
+
+          # promtool も同じ事情。**版は本番と揃える** ——
+          # docker-compose.monitoring.yml の prom/prometheus:v2.52.0 と同じ。
+          # 違う版の promtool で通しても、本番で通る証拠にならない。
+          if command -v promtool >/dev/null 2>&1; then
+            promtool --version
+            exit 0
+          fi
+          # ここは段の最後なので早期 exit でよい。
+          pver=2.52.0
+          pdir="$tools/promtool-${pver}"
+          if [ -x "$pdir/promtool" ] && "$pdir/promtool" --version 2>&1 | grep -q "version ${pver} "; then
+            echo "promtool ${pver} を使い回します: $pdir"
+            cp "$pdir/promtool" "$RUNNER_TEMP/bin/promtool"
+            "$RUNNER_TEMP/bin/promtool" --version
+            exit 0
+          fi
+          pbase="https://github.com/prometheus/prometheus/releases/download/v${pver}/prometheus-${pver}.linux-amd64.tar.gz"
+          curl -fsSL --max-time 900 --retry 5 --retry-delay 2 --retry-all-errors \
+            "$pbase" -o "$RUNNER_TEMP/prom.tgz"
+          if ! gzip -t "$RUNNER_TEMP/prom.tgz"; then
+            echo "promtool の取得が壊れています（途中で切れた可能性）" >&2
+            exit 1
+          fi
+          tar -xzf "$RUNNER_TEMP/prom.tgz" -C "$RUNNER_TEMP" \
+            "prometheus-${pver}.linux-amd64/promtool"
+          mv "$RUNNER_TEMP/prometheus-${pver}.linux-amd64/promtool" "$RUNNER_TEMP/bin/promtool"
+          chmod +x "$RUNNER_TEMP/bin/promtool"
+          "$RUNNER_TEMP/bin/promtool" --version
+          rm -rf "$pdir.tmp" && mkdir -p "$pdir.tmp"             && cp "$RUNNER_TEMP/bin/promtool" "$pdir.tmp/promtool"             && rm -rf "$pdir" && mv "$pdir.tmp" "$pdir" || true
+
+      - name: Helm charts lint and render
+        timeout-minutes: 10
+        run: bash scripts/helm_charts_render.sh
 
       # 上の道具そのもの。**確かめる道具が壊れていることが、いちばん高く
       # つきます** —— 以後どの実行も「問題なし」と報告し、それは正しく
       # 見えます。終了コードの約束（0/1/2）を単体で留めます。
       - name: The Alertmanager check reports what it says it reports
         run: python3 scripts/check_alertmanager_test.py
+
+      # migration 番号の衝突を開いている PR 全部と突き合わせる判定そのもの
+      # （merge-gate.yml の radar と手元の両方が呼ぶ）。**gh が読めないときに
+      # 「衝突 0 件」と言わない**ことを、終了コード 2 として留める。
+      - name: The migration collision radar reports unknown, not zero, when gh fails
+        run: python3 scripts/migration_collision_radar_test.py
+      # ci-verdict の文面は `changes = failure` の中身で正反対になる
+      # （割り当たらなかったなら「再実行しないこと」）。**読めないときに
+      # 「割り当ては正常だった」と言わない**ことも、ここで留める。
+      - name: The CI verdict never tells you to re-run a run that never started
+        run: python3 scripts/ci_verdict_message_test.py
+      # プラン階層の表は 3 枚あり、すべて手書きで、言語をまたいでいる。
+      # **この job におくのは経路フィルタがかからないから**。Go だけを直した PR でも、
+      # TSX だけを直した PR でも走る必要がある。server 側の job に置くと、
+      # 画面だけを触った変更でスキップされて気づけない。
+      - name: The checker still fails on tables that drifted
+        run: python3 scripts/plan_tier_tables_agree_test.py
+      - name: Plan tier tables agree across Go and the console
+        run: python3 scripts/plan_tier_tables_agree.py
+
+      # 検証サーバの「実機確認中」の印を書く道具。**壊れると、他人の印を上書き
+      # しても「印を取りました」と言う** —— 検証中の api を別のセッションが
+      # 入れ替える事故（2026-09-24、2026-10-05）がそのまま戻る。
+      - name: The verify marker is never overwritten or released by someone else
+        run: python3 scripts/verify_marker_test.py
+
+      # docker.yml の検証環境への配備（4 サービスをまとめて入れ替える）が、
+      # 実機確認中の印を取ってから入れ替えること。**この経路だけが印を見て
+      # いなかった。** docker.yml の組み立てそのものを動かして確かめる。
+      - name: The verification deploy refuses to replace services while someone is verifying
+        run: python3 deploy/scripts/ci_deploy_marker_test.py
+
+      # NOTICE 生成器の**判定**そのもの。壊れても NOTICE は今まで通り生成され、
+      # 出力は成功と見分けが付きません。実際 golang-etw (GPLv3) は 5 か月のあいだ
+      # 「NOTICE に載っていない」という形でしか現れませんでした。コピーレフトを
+      # 取りこぼさないこと、判らないライセンスを素通りさせないことを留めます。
+      - name: The NOTICE generator still recognises copyleft
+        run: python3 scripts/gen_notice_test.py
+
+      # 出荷物そのものを測る側の判定。gen_notice_test.py が守るのは
+      # **宣言** (go.mod) の読み方で、こちらは **downloads/ に置かれた
+      # バイナリ** の読み方。2026-09-01 の見逃しは前者が緑のまま後者が
+      # 存在しなかったことによる。
+      - name: The shipped-binary gate still fails on stale and copyleft builds
+        run: python3 scripts/check_shipped_binaries_test.py
+
+      # 検証 EC2 の変更記録（deploy/scripts/edr-change.sh）。壊れ方として高くつくのは
+      # **書いたつもりで書いていない**ことと**秘匿値を書く**こと —— 後者は追記専用の
+      # ファイルに残って消せない。
+      - name: The EC2 change log masks secrets and never fails silently
+        run: python3 scripts/edr_change_test.py
 
       - name: Install PyYAML
         timeout-minutes: 10
@@ -977,6 +1889,113 @@ jobs:
           python3 scripts/check_prometheus_rules.py
           python3 scripts/check_prometheus_rules_test.py
 
+      # 上は「読まれるか」。こちらは「その式が、鳴るべきときに鳴り、鳴るべき
+      # でないときに黙るか」。端末ごとの健全性（1.4.20 の後退 2 件）の判定を、
+      # 本番と同じ promtool で再現入力に通す。0=通過 1=落ちた 2=走らせられない。
+      #
+      # deploy/prometheus/tests/ の試験は**全部**ここで回る。試験の名前は
+      # ここに書かない —— 以前は scheduler_never_ran_test.yml だけを別の
+      # ステップで名指ししていて、`_test.yml` と綴った残り 3 本はどこからも
+      # 走っていなかった。*.test.yml 以外のファイルが tests/ にあれば
+      # スクリプトが 1 で落とす。
+      #
+      # EDRSchedulerRegisteredButNeverRan は実データでは検証できない（健全な
+      # ときは材料の系列が無く、「正しく黙っている」と「指標が無くて黙って
+      # いる」が同じ形をする）ので、材料を合成した試験がこの中にある。
+      # ★**上限は 10 分では薄い。** この PC は自前 CI ランナーと docker と
+      # go test を分け合うので、同じ step の所要が 3 倍以上ぶれる。
+      #
+      # **実測 (2026-11-30、同日の CI 22 run ぶんを jobs API の step から集計)**:
+      #
+      #   edr-selfhosted      (cpus:4)  緑 16 件  最小 177s / 中位 231s / 最大 493s
+      #   edr-selfhosted-slow (cpus:1)  緑  2 件  351s / 520s
+      #                                 赤  2 件  613s / 614s（= この上限で打ち切り）
+      #
+      # **4 CPU でも最悪 493s ＝ 600s の 82%** しか余裕が無く、11-25 には
+      # 同じ 4 CPU の機で #2098 が同じ step の時間切れで落ちている（落ちた試験は
+      # 1 つも無く、全部 SUCCESS のまま打ち切られる。根拠になるのは
+      # `##[error]The action … has timed out` の 1 行だけ）。
+      #
+      # ★**上げるのは「遅くなったのを隠す」ためではない。** 中身は変わって
+      # いないのに、負荷のぶれだけで赤になる状態を外す。1200s は 4 CPU の
+      # 最悪（493s）の約 2.4 倍、1 CPU の最悪（614s）の約 2.0 倍。
+      #
+      # ★**この step を軽い／遅いレーンへ送るときは、ここの数字を測り直す。**
+      # 2026-11-30 に `CI_RUNNER_SLOW` を設定して `Mutation Harness` を
+      # `cpus:1` のレーンへ移したところ、**main が 2 回この時間切れで赤に
+      # なった**（変数は同日取り消した）。レーンを変えるのは、この上限と
+      # step の所要を突き合わせてから。
+      - name: Alert rules fire on the regressions they were written for
+        # ★**10 分では足りない。20 分は main（#2139）が置いた値で、それを採った。**
+        #
+        # #2139（11-30T07:53Z マージ）が「4 CPU でも 82% 使っていた」として
+        # 10 → 20 にした。こちらは独立に 21 を置いていたが、**±1 分で争う意味は
+        # ないので main の 20 に揃えた**（この PR の 06:12Z の push が先、
+        # #2139 のマージが後。同じ箇所を 2 人で測っていた）。
+        #
+        # この PR 側で測った値（別の機械で全 18 本を本番と同じ promtool v2.52.0 で
+        # 計測し、ランナーの実測 14 本と突き合わせた倍率 8.84 で換算）:
+        #
+        #	1 CPU の所要    799 秒 ＝ 13 分 19 秒（悪い日 ×1.4 ＝ 18 分 40 秒）
+        #	4 CPU の実測    5 分 53 秒 / 4 分 06 秒 / 9 分 47 秒（3 回で 3 倍の幅）
+        #
+        # **4 CPU でも 9 分 47 秒＝元の制限の 98% まで行った**ので、#2139 の
+        # 「82% 使っていた」と同じ結論になる。20 は 1 CPU の悪い日（18 分 40 秒）
+        # も上回る。
+        #
+        # ★**試験を軽くする方は選ばなかった。** 重い本は長い `for:` を持つ事例で、
+        # 所要は評価回数（窓 ÷ interval）で決まる。interval を伸ばせば縮むが、
+        # **5 分を超えると系列が stale になって `for:` の計時がやり直され、
+        # 「発火するはずの事例が一度も発火しないまま緑」になる**（この穴は
+        # 2026-11-24 に実際に踏んで直した）。速さのために試験の意味を壊す取引は
+        # しない。
+        timeout-minutes: 20
+        run: bash scripts/check-prometheus-rule-tests.sh
+
+      # compose が渡す用意をしている env が、.env.example に書かれていること。
+      # **「設定したのに効かない」の裏返し** —— あちらは .env に書いても
+      # compose が渡していなかった。こちらは渡す用意はあるのに、書く場所が
+      # 示されていない。ALERT_WATCHDOG_URL がそれで、未設定だと
+      # デッドマンスイッチが armed にならないまま外形は正常に見えていた。
+      - name: .env.example covers what compose needs
+        run: python3 scripts/check_env_example.py
+
+      # 文書どうしのリンクが辿れること。**辿れない参照は、読む人にとって
+      # 「無い」のと同じ。** 実測 2026-11-12: 50 種・215 箇所が実在しない
+      # パスを指していた（英語名で書かれているが実体は日本語名、という
+      # 改名の取り残し）。直したうえで、増やさないためにここで見る。
+      # コードへの参照は見ない —— 台帳が「削除した」と書いている名前など、
+      # 実在しなくて正当なものが多いため。
+      - name: Doc links resolve
+        run: python3 scripts/check_doc_links.py
+
+      # SSM で送る .ps1 が ASCII だけであること。**注記も含めて。**
+      # ssm-run-ps.sh は送る前にファイル全体を検査して落ちる（AWS CLI が
+      # paramfile を cp932 として復号するため）。2026-12-08 に
+      # enable-psmodule-logging.ps1 が日本語の文書名を注記に書いて踏み、
+      # **手順として書いた呼び出しが実行できない**状態だった。
+      - name: SSM-sent PowerShell scripts are ASCII
+        run: python3 scripts/check_ps1_ascii.py
+
+      # action が commit SHA で固定されていること。**タグは動く。**
+      # 実測 2026-11-12: 159 件のうち 36 件が未固定で、うち 4 件は
+      # `docker.yml`（packages: write と id-token: write を持つ）の中の
+      # 第三者 action だった。同じ action が別の場所では固定されていたので、
+      # 方針ではなく取りこぼしである。
+      - name: Actions are pinned to commit SHAs
+        run: python3 scripts/check_action_pins.py
+
+      # 綴り違いの走査（audit-route-spelling.js）が、経路そのものを取り違えないこと。
+      # gin の router.Routes() と突き合わせた実測で、直す前は /api/v1 配下
+      # 1,610 本に対して取りこぼし 112 本・捏造 82 本だった。合成の木で、
+      # 原因になった形（変数名の再利用・引数の群・コメント内の登録・クエリ文字列）
+      # を 1 つずつ見る。node が要る。
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "24"
+      - name: The route-spelling audit resolves routes the way gin does
+        run: python3 scripts/audit_route_spelling_test.py
+
       # 誰かが変異を残したまま commit していないこと。
       - name: No mutation left applied
         run: |
@@ -986,3 +2005,224 @@ jobs:
             exit 1
           fi
 
+  license-notice:
+    timeout-minutes: 20
+    name: License & NOTICE
+    runs-on: ubuntu-latest
+    needs: changes
+    # 依存が動きうるのは server / agent / frontend。docs だけの変更では回さない。
+    if: needs.changes.outputs.server == 'true' || needs.changes.outputs.agent == 'true' || needs.changes.outputs.frontend == 'true' || needs.changes.outputs.all == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      # ライセンス本文はモジュールキャッシュから読むので、先に落としておく。
+      # ここを飛ばすと「ライセンス不明」で落ちる（黙って空にはならない）。
+      - name: Download Go modules
+        run: |
+          (cd server && go mod download)
+          (cd agent && go mod download)
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm install --prefer-offline
+
+      # この job の本体は NOTICE の体裁ではなく、**許諾型でない依存が出荷物に
+      # 入っていないこと**の確認です。gen_notice.py は GPL/AGPL/LGPL/MPL や
+      # 判定できないライセンスを見つけると非ゼロで終了します。
+      #
+      # 2026-08-28 まで Windows エージェントは golang-etw (GPLv3) を静的リンク
+      # して配布していましたが、NOTICE には 1 行も載っておらず、どの検査にも
+      # 映っていませんでした。手書きの一覧は「入っていないこと」を証明できません。
+      - name: NOTICE matches the dependencies actually shipped
+        run: python3 scripts/gen_notice.py --check
+
+  ci-verdict:
+    # **スキップは「通った」ではありません。**
+    #
+    # `changes` はパスを見て下流に何を走らせるか決めるジョブで、11 本が
+    # `needs: changes` で繋がっています。**`changes` が落ちると、その 11 本は
+    # 「失敗」ではなく「スキップ」になります** —— 経路フィルタで正しく
+    # 省かれたときと、外形がまったく同じです。
+    #
+    # 実測 (2026-10-06): 予算ブロック明けでランナーが混み、`changes` が
+    # `timeout-minutes: 5` に当たりました（11:35:55 開始 → 11:41:00、5 分 5 秒）。
+    # GitHub は timeout 超過を `cancelled` として記録するので、**赤ではなく
+    # 取り消しとして現れ、`Server Tests` 以下は全部スキップ**になりました。
+    # 結果として main の先端は、誰も気づかないまま CI の判定を持っていません
+    # でした。一覧の見た目は、agent を触らない PR と区別がつきません。
+    #
+    # このジョブはその差を外に出します。**`always()` で必ず走り**、
+    # `changes` が成功していないか、どれか 1 本でも failure / cancelled なら
+    # 落ちます。スキップを許すのは `changes` が成功したときだけです ——
+    # そのときのスキップは経路フィルタの仕事で、正しい省略だからです。
+    timeout-minutes: 5
+    name: 検査が実際に走ったか
+    # ★**このジョブだけは、黙っているプールの外で走らせる。**
+    #
+    # 2026-10-27 実測: GitHub ホストのプールが割り当てを返さなくなり、
+    # 上の 15 本が「ランナーに割り当たる前に 2 秒で failure」になったとき、
+    # **この検出器自身が同じ理由で沈黙した**（`runner_id` 0・`steps` 無し・
+    # `output` が空）。緑にはならないので素通りではないが、**何が走らなかった
+    # かを名指しできない** —— 読む側には、本物の赤と見分けがつかない。
+    #
+    # 同じ分に Security Scan・Workflow Lint・Merge Gate だけが緑だったのは、
+    # **それらが既にここへ退避済みだから**で、プールが半分生きていたわけでは
+    # ない（切り分けを誤りやすいので書いておく）。
+    #
+    # 検出器を、検出したい故障と同じ資源に載せないこと。軽い（checkout
+    # もビルドも無く、`needs` を python3 で読むだけ）ので heartbeat.yml と
+    # 同じく CI_RUNNER_LIGHT を優先する。python3 はランナーに入っている
+    # （deploy/ci-runner/Dockerfile。退避済みの scripts-test も使う）。
+    # **予算が戻ったら変数を消すだけで元に戻る。**
+    #
+    # 残る限界: どちらのプールにもランナーが無ければ、このジョブも待つ
+    # だけで報告できない。そこは変数の付け替えでは埋まらない。
+    runs-on: ${{ vars.CI_RUNNER_LIGHT || vars.CI_RUNNER || 'ubuntu-latest' }}
+    if: always()
+    needs:
+      - changes
+      - server-lint
+      - server-test
+      - server-coverage
+      - rules-validate
+      - agent-build
+      - agent-test
+      - server-vulncheck
+      - agent-vulncheck
+      - frontend-build
+      - sdk-test
+      - scripts-test
+      - license-notice
+      - backup-test
+    # ジョブ一覧（割り当てが返ったか）を読むために要る。
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      # ★★ このジョブは checkout しない。踏んだので残す。 ★★
+      #
+      # このジョブには元々 checkout が無かった（`needs` を読むだけ）。
+      # 判定スクリプトを置くために足し、さらに `sparse-checkout: scripts` を
+      # 付けたところ、**同じ軽量ランナーを使う他のワークフローが壊れた**。
+      #
+      #   2026-10-27 05:31Z  Workflow Lint  ./docs/ci/本流へ渡す作業一覧.md がありません
+      #   2026-10-27 05:33Z  Gitleaks       open .gitleaks.toml: no such file or directory
+      #
+      # どちらもファイルはリポジトリにある。**この枝でだけ**、sparse を
+      # 入れた前後で緑から赤に変わった。
+      #
+      # ★ **機構はまだ突き止めていない。** sparse を外しても、作業ツリーの
+      #   sparse 設定を解除するステップを足しても、両方とも赤のままだった
+      #   （`actions/checkout` 自身が `git sparse-checkout disable` を
+      #   実行していることもログで確認済み。つまり後始末は元から効いている）。
+      #   **「更新したファイル数」を「木の大きさ」と読み違えて 2 度、原因を
+      #   誤って断定した。** 分かっているのは「このジョブが共有の作業ツリーに
+      #   触り始めてから壊れた」ことだけ。
+      #
+      # だから**触るのをやめる**。判定スクリプトは API で取る。作業ツリーに
+      # 一切触らないので、他のジョブへ影響が出ようがない。
+      - name: 判定スクリプトを取る（作業ツリーに触らない）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # ★ `-f` が要る。無いと **HTTP の誤りの本文がそのままファイルになる**。
+          #   GitHub のエラー本文は `{"message": "Not Found", …}` で、これは
+          #   **Python として valid な辞書リテラル**なので、`python3` が
+          #   何も出さずに終了コード 0 で終わる。つまり下の判定が丸ごと
+          #   迂回され、**ゲートが黙って通る**（実測で確認）。
+          #   `--retry-all-errors` も `-f` が無いと HTTP の誤りを再試行しない。
+          curl -sSf --max-time 30 --retry 3 --retry-all-errors \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/scripts/ci_verdict_message.py?ref=$GITHUB_SHA" \
+            -o "$RUNNER_TEMP/ci_verdict_message.py" || true
+          # ★ 200 でも中身が別物でありうる（`Accept` が効かなければ API は
+          #   JSON のメタデータを 200 で返す。それも valid な Python）。
+          #   **取れた中身が判定器であること**を確かめる。違えば捨てる ——
+          #   空にしておけば、下のステップが unknown として理由を出して落ちる。
+          if ! grep -q '^def classify(' "$RUNNER_TEMP/ci_verdict_message.py" 2>/dev/null; then
+            rm -f "$RUNNER_TEMP/ci_verdict_message.py"
+          fi
+          [ -s "$RUNNER_TEMP/ci_verdict_message.py" ] \
+            && echo "判定スクリプトを取れました" \
+            || echo "判定スクリプトを取れませんでした（下で理由を出して落ちます）"
+
+      # この run のジョブ一覧。**取れなくても止めない** —— 取れなければ
+      # 下の判定が unknown になり、ゲートはそう言って落ちる。
+      # `|| true` なのはそのため（ここで落とすと、何も言えずに終わる）。
+      - name: この run のジョブ一覧を読む（取れなくてもよい）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # ここも `-f` が要る。無いとエラー本文がファイルになり、
+          # **「ジョブ一覧を読めました」と出したのに次のステップが
+          # 「読めなかったので判定できません」と言う**という、障害の切り分け中に
+          # いちばん困る食い違いが出る。
+          curl -sSf --max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
+            -o "$RUNNER_TEMP/jobs.json" || true
+          [ -s "$RUNNER_TEMP/jobs.json" ] && echo "ジョブ一覧を読めました" || echo "ジョブ一覧を読めませんでした（判定は unknown になります）"
+
+      # **同じ `changes = failure` でも、助言は正反対になる。**
+      #
+      #   ランナーに乗って落ちた   → 再実行してください（2026-10-06 の場面）
+      #   割り当たらずに落ちた     → 再実行しないこと（2026-10-27 の場面。
+      #                              docs/ops/CI停止中の回し方.md が禁じている）
+      #
+      # 以前はどちらでも「再実行してください」と言っていた。**この故障のとき
+      # 唯一喋れるジョブが、運用文書と逆を勧めていた。** 当て推量ではなく
+      # ジョブの runner_id / steps で見分け、読めなければ unknown と言う。
+      #
+      # スクリプトを取れなかったときも**黙らない**。ここで何も言わずに
+      # 落ちると、このジョブを足した意味が無くなる。
+      - name: changes が成功していること
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          if [ ! -s "$RUNNER_TEMP/ci_verdict_message.py" ]; then
+            # **changes が成功していれば、ここは通す。** 取得に失敗しただけで
+            # 赤い注釈を出すと、健全な run に偽の警報が残る（素振りで踏んだ）。
+            if [ "$CHANGES_RESULT" = "success" ]; then
+              echo "changes = success（判定スクリプトは取得できなかったが、判定する対象が無い）"
+              exit 0
+            fi
+            echo "::error::changes が $CHANGES_RESULT です。下流 11 本のスキップは経路フィルタではありません。**判定スクリプトを取得できなかったので原因は判定できません**（unknown）。落ちたジョブの runner_id と steps を見てください。runner_id が 0 で steps が無ければ割り当て不能で、再実行しても同じです（docs/ops/CI停止中の回し方.md）"
+            exit 1
+          fi
+          python3 "$RUNNER_TEMP/ci_verdict_message.py" --changes-result "$CHANGES_RESULT" --jobs "$RUNNER_TEMP/jobs.json"
+      - name: failure / cancelled のジョブが無いこと
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          # **jq ではなく python3 で読みます。** jq が無い・式を誤ると
+          # `bad` が空になり、このステップは黙って通ります —— 検査の
+          # 失敗が合格に見える形です。python3 なら解釈に失敗した時点で
+          # 非ゼロで落ち、手元でも同じものを回せます。
+          python3 - <<'EOF'
+          import json, os, sys
+          needs = json.loads(os.environ['NEEDS'])
+          for name in sorted(needs):
+              print('%-10s %s' % (needs[name].get('result'), name))
+          bad = sorted(n for n, v in needs.items()
+                       if v.get('result') in ('failure', 'cancelled'))
+          if bad:
+              print('::error::終えられなかったジョブがあります: ' + ' '.join(bad))
+              sys.exit(1)
+          EOF

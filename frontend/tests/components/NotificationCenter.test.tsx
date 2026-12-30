@@ -25,7 +25,10 @@ vi.mock('next/navigation', () => ({ useRouter: () => ({ push: vi.fn() }) }))
 const MOCK_TEXT = 'Mimikatz'
 
 afterEach(cleanup)
-beforeEach(() => vi.restoreAllMocks())
+beforeEach(() => {
+  vi.restoreAllMocks()
+  localStorage.clear()
+})
 
 function wrap(fetchImpl: typeof fetch) {
   vi.stubGlobal('fetch', fetchImpl)
@@ -41,6 +44,20 @@ function wrap(fetchImpl: typeof fetch) {
 
 const ok = (body: unknown) =>
   Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) } as Response)
+
+const unread = (items: unknown[], count = items.length) =>
+  ok({ count, urgent_alerts: count, new_incidents: 0, items })
+
+const realAlert = {
+  id: 'alert:a1',
+  kind: 'alert',
+  type: 'alert_critical',
+  title: '本物のアラート',
+  message: 'サーバから来ました',
+  severity: 10,
+  created_at: new Date().toISOString(),
+  link: '/alerts/a1',
+}
 
 describe('ヘッダーの通知ベル', () => {
   it('取得できなかったときに作り物を出さない', async () => {
@@ -62,7 +79,7 @@ describe('ヘッダーの通知ベル', () => {
   })
 
   it('本当に0件のときは0件と言う', async () => {
-    wrap((() => ok([])) as unknown as typeof fetch)
+    wrap((() => unread([])) as unknown as typeof fetch)
     await userEvent.click(screen.getByRole('button', { name: /通知|notification/i }))
 
     await waitFor(() => expect(screen.getByText('通知はありません')).toBeTruthy())
@@ -71,21 +88,65 @@ describe('ヘッダーの通知ベル', () => {
   })
 
   it('サーバが返した通知はそのまま出す', async () => {
-    wrap((() =>
-      ok([
-        {
-          id: 'n1',
-          type: 'alert_critical',
-          title: '本物のアラート',
-          message: 'サーバから来ました',
-          read: false,
-          created_at: new Date().toISOString(),
-          link: '/alerts',
-        },
-      ])) as unknown as typeof fetch)
+    wrap((() => unread([realAlert])) as unknown as typeof fetch)
     await userEvent.click(screen.getByRole('button', { name: /通知|notification/i }))
 
     await waitFor(() => expect(screen.getByText('本物のアラート')).toBeTruthy())
     expect(screen.queryByText(new RegExp(MOCK_TEXT))).toBeNull()
+  })
+
+  // 以前のサーバは件数だけを返しており、`apiFetchList` がそれを黙って [] に
+  // していた（重大な警報があってもベルは「通知はありません」）。項目の無い
+  // 応答を 0 件と言わないこと。
+  it('件数だけの応答を「通知はありません」と言わない', async () => {
+    wrap((() => ok({ count: 3, urgent_alerts: 3, new_incidents: 0 })) as unknown as typeof fetch)
+    await userEvent.click(screen.getByRole('button', { name: /通知|notification/i }))
+
+    await waitFor(() => expect(screen.getByRole('alert')).toBeTruthy())
+    expect(screen.queryByText('通知はありません')).toBeNull()
+  })
+
+  // 既読の経路はサーバに無い（以前は 404 を黙って捨てていた）。既読はブラウザに
+  // だけ覚え、サーバには何も送らないこと。そしてそう書いてあること。
+  it('既読はブラウザにだけ保存し、サーバへは送らない', async () => {
+    const calls: Array<{ url: string; method: string }> = []
+    wrap(((url: string, init?: RequestInit) => {
+      calls.push({ url: String(url), method: init?.method ?? 'GET' })
+      return unread([realAlert])
+    }) as unknown as typeof fetch)
+    await userEvent.click(screen.getByRole('button', { name: /通知|notification/i }))
+    await waitFor(() => expect(screen.getByText('1 件未読')).toBeTruthy())
+
+    await userEvent.click(screen.getByText('すべて既読'))
+
+    expect(screen.queryByText('1 件未読')).toBeNull()
+    expect(calls.filter(c => c.method !== 'GET')).toEqual([])
+    const stored = Object.keys(localStorage)
+      .filter(k => k.startsWith('edr_notifications_read:'))
+      .map(k => localStorage.getItem(k))
+    expect(stored.join()).toContain('alert:a1')
+    expect(screen.getByText(/既読はこのブラウザにだけ保存されます/)).toBeTruthy()
+  })
+
+  // 別のタブが後から保存した既読を、このタブの保存が上書きで消さないこと。
+  it('別のタブで保存された既読を消さない', async () => {
+    wrap((() => unread([realAlert])) as unknown as typeof fetch)
+    await userEvent.click(screen.getByRole('button', { name: /通知|notification/i }))
+    await waitFor(() => expect(screen.getByText('1 件未読')).toBeTruthy())
+
+    // このタブが開いた後に、別のタブが incident:i9 を既読にした
+    localStorage.setItem('edr_notifications_read:anon', JSON.stringify(['incident:i9']))
+
+    await userEvent.click(screen.getByText('すべて既読'))
+    const saved = JSON.parse(localStorage.getItem('edr_notifications_read:anon') || '[]')
+    expect(saved).toContain('incident:i9')
+    expect(saved).toContain('alert:a1')
+  })
+
+  it('表示しきれない件数を「ほか N 件」と言う', async () => {
+    wrap((() => unread([realAlert], 30)) as unknown as typeof fetch)
+    await userEvent.click(screen.getByRole('button', { name: /通知|notification/i }))
+
+    await waitFor(() => expect(screen.getByText(/ほか 29 件/)).toBeTruthy())
   })
 })

@@ -10,6 +10,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/edr-platform/server/internal/srcscan"
 )
 
 // IOC alerts carry no structured back-reference to the indicator that produced
@@ -120,7 +122,7 @@ func TestIOCStatsDoesNotDiscardTheAlertCountError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
-	src := stripStoreComments(string(b))
+	src := stripStoreComments(srcscan.Code(b))
 
 	start := strings.Index(src, "stats.Alerts7d")
 	if start < 0 {
@@ -200,7 +202,7 @@ func TestBothIOCProducersUseTheSharedPrefixes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", path, err)
 		}
-		src := stripStoreComments(string(b))
+		src := stripStoreComments(srcscan.Code(b))
 
 		if !strings.Contains(src, tc.usage) {
 			t.Errorf("%s が %s を使っていません", tc.file, tc.usage)

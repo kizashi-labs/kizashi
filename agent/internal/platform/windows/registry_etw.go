@@ -8,10 +8,11 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
-	etw "github.com/0xrawsec/golang-etw/etw"
 	"github.com/edr-platform/agent/internal/collector"
+	etw "github.com/edr-platform/agent/internal/platform/windows/etw"
 	"github.com/google/uuid"
 	"golang.org/x/sys/windows/registry"
 )
@@ -27,6 +28,31 @@ const (
 	// firehose; on overflow the map is reset (paths rebuild as keys are reopened),
 	// trading a brief window of partial paths for bounded memory.
 	kcbMapCap = 1 << 17 // 131072
+
+	// registryMatchAnyKeyword は購読するキーワード。値は
+	// `logman query providers Microsoft-Windows-Kernel-Registry` が出す一覧から取った。
+	// handleETWEvent が使うのは次の 4 つだけ:
+	//
+	//	CreateKey 0x1000 / OpenKey 0x2000   KeyObject→パスの対応と、作成の報告
+	//	SetValueKey 0x100                   値の書き込み（modify）
+	//	DeleteValueKey 0x200                値の削除（delete）
+	//
+	// ★**以前は全ビット（0xFFFF…）で購読していた。** その場合、QueryValueKey・
+	// EnumerateKey・EnumerateValueKey・QueryKey・CloseKey など**読み取り側**も
+	// 全部届き、コールバックが TDH で全プロパティを文字列にしてから捨てていた
+	// （QueryValueKey は handleETWEvent の 2 つ目の return で、その他は
+	// ValueName が無いので 1 つ目の return で捨てる）。
+	//
+	// Amazon Inspector の棚卸し（6 時間ごと）はレジストリを大量に**読む**。
+	// ENDPOINT-01 の 08:1xZ の波では EDR-Agent-Registry の EventsLost が
+	// 119,993 件増えた（2026-12-14）。捨てるだけのイベントを、デコードする前に
+	// カーネル側で落とす。
+	registryKeywordSetValueKey    uint64 = 0x100
+	registryKeywordDeleteValueKey uint64 = 0x200
+	registryKeywordCreateKey      uint64 = 0x1000
+	registryKeywordOpenKey        uint64 = 0x2000
+	registryMatchAnyKeyword              = registryKeywordCreateKey | registryKeywordOpenKey |
+		registryKeywordSetValueKey | registryKeywordDeleteValueKey
 )
 
 // ETWRegistryCollector captures registry modifications via the
@@ -37,11 +63,14 @@ const (
 // auto-start / persistence (ASEP) keys so the provider's firehose does not flood
 // the pipeline; CreateKey/OpenKey events are consumed only to resolve full paths.
 //
-// Limitation: golang-etw does not populate this provider's event System header,
-// so the acting process (Execution.ProcessID) is unavailable; events carry the
-// key/value/data depth but not the writer PID. Opt-in via EDR_AGENT_ETW (shared
-// with the other ETW collectors); a no-op when disabled or if the session can't
-// start.
+// The writer is taken from the event header (System.Execution.ProcessID) and
+// resolved to a user (P4-14). This used to be documented as unavailable: the
+// GPL golang-etw library this collector was written against did not populate
+// the System header for this provider. The in-house receiver (package etw)
+// fills it from EVENT_HEADER for every provider, and cmd/etw-verify checks the
+// marker write comes back with the harness's own PID and user. Opt-in via
+// EDR_AGENT_ETW (shared with the other ETW collectors); a no-op when disabled
+// or if the session can't start.
 type ETWRegistryCollector struct {
 	cancel      context.CancelFunc
 	out         chan<- collector.RegistryEvent
@@ -77,6 +106,8 @@ func (c *ETWRegistryCollector) startETW(ctx context.Context) error {
 		return err
 	}
 	goSuperviseETWSession(ctx, registrySessionName, cons, c.establishETW, c.teardownETW)
+	// 届いた件数を見張る（etw_liveness.go の etwLivenessWatched）。
+	registerETWLiveness(ctx, registrySessionName, sensorETWRegistry, etwSilentAlwaysFlowing, registryETWDelivered.Load)
 	return nil
 }
 
@@ -86,9 +117,10 @@ func (c *ETWRegistryCollector) establishETW(ctx context.Context) (*etw.Consumer,
 		return nil, fmt.Errorf("resolve kernel-registry provider: %w", err)
 	}
 	// Every Kernel-Registry event carries an operation keyword (SetValueKey,
-	// CreateKey, …). MatchAnyKeyword must be all-ones to receive them; left at 0
-	// the provider delivers nothing (the manifest has no keyword-0 events).
-	prov.MatchAnyKeyword = 0xFFFFFFFFFFFFFFFF
+	// CreateKey, …). Left at 0 the provider delivers nothing (the manifest has no
+	// keyword-0 events), so the mask names the four operations handleETWEvent
+	// reads; the read-side operations are left out (registryMatchAnyKeyword).
+	prov.MatchAnyKeyword = registryMatchAnyKeyword
 	prov.EnableLevel = 0xFF
 
 	session := etw.NewRealTimeSession(registrySessionName)
@@ -99,6 +131,7 @@ func (c *ETWRegistryCollector) establishETW(ctx context.Context) (*etw.Consumer,
 
 	consumer := etw.NewRealTimeConsumer(ctx).FromSessions(session)
 	consumer.EventCallback = func(e *etw.Event) error {
+		registryETWDelivered.Add(1) // 捨てる前に数える
 		c.handleETWEvent(e)
 		return nil
 	}
@@ -124,9 +157,10 @@ func (c *ETWRegistryCollector) teardownETW() {
 }
 
 // handleETWEvent classifies events by their property signature rather than by
-// EventID: golang-etw does not populate the System header (EventID/Opcode/
-// Execution all come through as 0) for this manifest provider, so the EventData
-// fields are the only reliable discriminator.
+// EventID. (That choice dates from golang-etw, which left the System header
+// zeroed for this manifest provider; the in-house receiver fills it, and the
+// writer PID is now read from it in emit. The property-signature dispatch is
+// kept as is — it is what the ASEP checks in cmd/etw-verify were proven with.)
 //
 //	CreateKey/OpenKey  → has RelativeName (+ KeyObject)         → path tracking
 //	SetValueKey        → has ValueName + Type (+ PreviousDataType)
@@ -144,7 +178,7 @@ func (c *ETWRegistryCollector) handleETWEvent(e *etw.Event) {
 		c.trackKey(e, rel)
 		if disp, _ := e.GetPropertyString("Disposition"); strings.TrimSpace(disp) == "1" {
 			if path := c.pathForKeyObject(e); isSensitiveRegPath(path) {
-				c.emit(path, "", "create")
+				c.emit(path, "", "create", e.System.Execution.ProcessID, actorTime(e, time.Now()))
 			}
 		}
 		return
@@ -165,9 +199,9 @@ func (c *ETWRegistryCollector) handleETWEvent(e *etw.Event) {
 		return
 	}
 	if hasType {
-		c.emit(path, valueName, "modify")
+		c.emit(path, valueName, "modify", e.System.Execution.ProcessID, actorTime(e, time.Now()))
 	} else {
-		c.emit(path, valueName, "delete")
+		c.emit(path, valueName, "delete", e.System.Execution.ProcessID, actorTime(e, time.Now()))
 	}
 }
 
@@ -212,7 +246,7 @@ func (c *ETWRegistryCollector) pathForKeyObject(e *etw.Event) string {
 }
 
 // emit resolves the hive/value data (best-effort) and sends a RegistryEvent.
-func (c *ETWRegistryCollector) emit(keyPath, valueName, action string) {
+func (c *ETWRegistryCollector) emit(keyPath, valueName, action string, pid uint32, occurred time.Time) {
 	data := ""
 	if action == "modify" && valueName != "" {
 		if full, d, ok := resolveValue(keyPath, valueName); ok {
@@ -226,9 +260,23 @@ func (c *ETWRegistryCollector) emit(keyPath, valueName, action string) {
 		ValueName: valueName,
 		ValueData: data,
 		Action:    action,
-		// PID/ProcessName intentionally unset: see the type doc — golang-etw zeroes
-		// the System header for this provider and the actor PID is not an EventData
-		// field, so the writing process is not recoverable here.
+		// ProcessName is left unset on purpose: the server aliases process_name
+		// onto Sigma's Image (alert_pipeline's Image fallback), so filling it
+		// changes which registry rules' Image filters match — its own change.
+	}
+	// 書いた利用者（P4-14）。ヘッダの PID は書いたスレッドのプロセス
+	// （Kernel-Registry は呼び出し元の文脈で記録される）。0 と System(4) は
+	// 引く相手がいないか引けないので、PID ごと付けない。
+	//
+	// 判定には書き込みが**起きた**時刻（ETW ヘッダ）を使う。届いた時刻
+	// （evt.Timestamp = time.Now()）で判定すると、セッションのバッファ
+	// （FlushTimer 1 秒）の間に書き手が終わり PID が使い回されたとき、後から
+	// 始まった別のプロセスの利用者を書き手として付けてしまう（#2334 の Codex の指摘）。
+	if pid != 0 && pid != systemProcessID && pid != 0xFFFFFFFF {
+		evt.PID = pid
+		if name, err := usernameForProcessAt(pid, occurred); err == nil {
+			evt.Username = name
+		}
 	}
 	select {
 	case c.out <- evt:
@@ -379,3 +427,6 @@ func splitHive(path string) (registry.Key, string, bool) {
 	}
 	return 0, "", false
 }
+
+// registryETWDelivered はこのセッションに届いた ETW イベントの累計（絞り込みの前）。
+var registryETWDelivered atomic.Uint64

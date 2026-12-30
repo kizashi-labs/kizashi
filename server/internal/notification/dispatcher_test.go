@@ -168,9 +168,9 @@ func TestDispatcher_Notify_SetsDashboardURL(t *testing.T) {
 		AlertID: "abc123", Severity: 5, CreatedAt: time.Now(),
 	})
 
-	// DashboardURL is set inside Notify; verify by checking the baseURL field
-	if d.baseURL != baseURL {
-		t.Fatalf("baseURL mismatch: got %q, want %q", d.baseURL, baseURL)
+	// DashboardURL is set inside Notify; verify by checking the dashboardURL field
+	if d.dashboardURL != baseURL {
+		t.Fatalf("baseURL mismatch: got %q, want %q", d.dashboardURL, baseURL)
 	}
 	_ = capturedURL
 }

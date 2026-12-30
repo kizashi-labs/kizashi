@@ -33,6 +33,9 @@ type SSOConfig struct {
 type SSOPublicProvider struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
+	// Provider は "oidc" か "saml"。ログイン画面はこれでボタンの行き先を決める
+	// （OIDC はサーバの /auth/oidc/login から IdP へ、SAML は IdP 起点）。
+	Provider string `json:"provider"`
 }
 
 // SSOConfigStore handles CRUD for sso_configs.
@@ -249,7 +252,7 @@ func (s *SSOConfigStore) ListEnabledFull(ctx context.Context) ([]SSOConfig, erro
 // This is called by the login page to determine whether to show the SSO button.
 func (s *SSOConfigStore) ListEnabled(ctx context.Context) ([]SSOPublicProvider, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, name FROM sso_configs WHERE enabled = true ORDER BY name`)
+		SELECT id, name, provider FROM sso_configs WHERE enabled = true ORDER BY name`)
 	if err != nil {
 		return nil, fmt.Errorf("有効なSSO設定一覧の取得に失敗しました: %w", err)
 	}
@@ -258,7 +261,7 @@ func (s *SSOConfigStore) ListEnabled(ctx context.Context) ([]SSOPublicProvider, 
 	var providers []SSOPublicProvider
 	for rows.Next() {
 		var p SSOPublicProvider
-		if err := rows.Scan(&p.ID, &p.Name); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.Provider); err != nil {
 			return nil, fmt.Errorf("SSO設定行のスキャンに失敗しました: %w", err)
 		}
 		providers = append(providers, p)

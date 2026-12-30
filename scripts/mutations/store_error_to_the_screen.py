@@ -63,9 +63,9 @@ CASES = [
          '\tif err != nil && !absent(err) {\n\t\treturn nil, err\n\t}',
          '\talertBuckets, _ := h.Store.AlertTimeline(ctx, 24)',
      '24時間の時系列が、読めなくても「アラート0件」のグラフになる'),
-    (RI, '\t_, detTotal, err := h.ruleStore.List(c.Request.Context(), store.RuleFilter{Limit: 1})\n'
+    (RI, '\t_, detTotal, err := h.ruleStore.List(c.Request.Context(), store.RuleFilter{Limit: 1, VisibleTenant: tenantID})\n'
          '\tif !ReadOK(c, err) {\n\t\treturn\n\t}',
-         '\t_, detTotal, _ := h.ruleStore.List(c.Request.Context(), store.RuleFilter{Limit: 1})',
+         '\t_, detTotal, _ := h.ruleStore.List(c.Request.Context(), store.RuleFilter{Limit: 1, VisibleTenant: tenantID})',
      '**「検知ルール 0 件」**（元の実装。ルールが無い配置と DB に'
      '届かない配置が同じ表示です）'),
     (SU, '\t\tlatest, err := h.store.LatestAvailable(c.Request.Context())\n'

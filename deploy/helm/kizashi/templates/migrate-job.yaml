@@ -1,0 +1,88 @@
+{{- /*
+  migration を 1 回だけ当てる Job（2026-12-22、見直し B15）。
+
+  compose は api の起動時に当てる（RUN_MIGRATIONS=true。api は 1 台）。ここでは api を
+  複数台で動かすので、起動時に当てると複数の Pod が同時に store.RunMigrations を流す
+  （排他が無い）。api の RUN_MIGRATIONS は false にして、ここで当てる。
+
+  中身は api イメージの `api-server migrate`（server/cmd/api/migrate_cmd.go）で、本番の
+  起動と同じ store.RunMigrations と provisionServiceRoles を呼ぶ。ingestion / detection の
+  専用ロールのパスワードは Secret のファイルが正（api・ingestion・detection も同じものを載せる）。
+
+  hook なので `helm install --no-hooks` では走らない。そのときも api の Pod は
+  initContainer の `await-migrations` で待つ（古いスキーマで動き出さない）。
+*/ -}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "kizashi.fullname" . }}-migrate
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kizashi.componentLabels" (dict "root" . "component" "migrate") | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    # Secret（-10）の後。
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ .Values.migrate.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.migrate.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "kizashi.componentLabels" (dict "root" . "component" "migrate") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      # pre-install の時点ではこの chart の ServiceAccount はまだ無い。API は叩かない。
+      automountServiceAccountToken: false
+      {{- include "kizashi.imagePullSecrets" . | nindent 6 }}
+      {{- with .Values.api.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: migrate
+          image: {{ include "kizashi.image" (dict "root" . "image" .Values.api.image) }}
+          imagePullPolicy: {{ .Values.api.image.pullPolicy }}
+          args: ["migrate"]
+          {{- with .Values.api.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            # migration は所有者の権限が要る（api と同じ。パスワードは DSN に埋めない）。
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "kizashi.dbSecretName" . }}
+                  key: {{ include "kizashi.dbSecretKey" . }}
+            - name: DATABASE_URL
+              value: {{ include "kizashi.databaseURL" . | quote }}
+            - name: INGEST_DB_PASSWORD_FILE
+              value: /run/edr-signer/ingest-db-password
+            - name: DETECT_DB_PASSWORD_FILE
+              value: /run/edr-detect-db/detect-db-password
+            - name: LOG_LEVEL
+              value: "info"
+          resources:
+            {{- toYaml .Values.migrate.resources | nindent 12 }}
+          volumeMounts:
+            - name: ingest-db
+              mountPath: /run/edr-signer
+              readOnly: true
+            - name: detect-db
+              mountPath: /run/edr-detect-db
+              readOnly: true
+      volumes:
+        - name: ingest-db
+          secret:
+            secretName: {{ include "kizashi.secretName" . }}
+            items:
+              - key: ingest-db-password
+                path: ingest-db-password
+        - name: detect-db
+          secret:
+            secretName: {{ include "kizashi.secretName" . }}
+            items:
+              - key: detect-db-password
+                path: detect-db-password

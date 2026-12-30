@@ -4,9 +4,13 @@
 $BASE = "https://203-0-113-10.nip.io"
 
 # ─── Login ───
+# The password is read from the environment, never written here
+# (it used to be hard-coded in plain text).
+if (-not $env:EDR_ADMIN_PASSWORD) { Write-Error "Set EDR_ADMIN_PASSWORD"; exit 1 }
+$loginBody = @{ email = "admin@example.com"; password = $env:EDR_ADMIN_PASSWORD } | ConvertTo-Json
 $loginResp = Invoke-RestMethod -Method POST "$BASE/api/v1/auth/login" `
     -ContentType "application/json" `
-    -Body '{"email":"admin@example.com","password":"Admin1234!"}'
+    -Body $loginBody
 $TOKEN = $loginResp.token
 if (-not $TOKEN) { Write-Error "Login failed"; exit 1 }
 Write-Host "Logged in. Token: $($TOKEN.Substring(0,20))..."
@@ -537,18 +541,23 @@ logsource:
   category: process_creation
   product: windows
 detection:
-  delete_logs:
+  # 削除コマンドと削除対象は別の選択にする。
+  # 同じ選択に CommandLine|contains を 2 回書くと YAML の重複キーになり、
+  # ルール全体がパースできずコンパイルされない (=検知が丸ごと効かない)。
+  # 画面上は有効に見えるので、壊れていること自体が見えない形になる。
+  delete_verb:
     Image|endswith:
       - '\cmd.exe'
       - '\powershell.exe'
     CommandLine|contains:
       - 'del /f /q'
       - 'Remove-Item -Force'
+  log_target:
     CommandLine|contains:
       - '.log'
       - '\Logs\'
       - 'Prefetch'
-  condition: delete_logs
+  condition: delete_verb and log_target
 level: medium
 "@) { $ok++ }
 

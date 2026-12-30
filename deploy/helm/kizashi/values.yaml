@@ -18,8 +18,12 @@ global:
     port: 5432
     # -- Database name
     database: "kizashi"
-    # -- Database user
+    # -- Database user（所有者。migration を当てる。api と migrate の Job だけが使う）
+    #    ingestion は edr_ingest、detection は edr_detect で繋ぐ（migration 560 / 562 が作り、
+    #    api がパスワードを付ける。所有者に CREATEROLE が要る）。
     user: "kizashi"
+    # -- sslmode for every DSN the chart builds
+    sslmode: "require"
     # -- Plaintext password (used only when createSecrets=true; prefer secretRef in prod)
     password: ""
     # -- Reference an existing Secret for the DB password
@@ -35,6 +39,9 @@ global:
 
   nats:
     # -- NATS cluster URLs (3-node cluster by default)
+    # ★NATS は認証つきで動かすこと（deploy/nats/auth.conf、見直し A1）。サービスごとの
+    #   資格（api / ingestion / detection）は下の Secret の nats-*-password で、NATS 側にも
+    #   同じ値を渡す。commands.> に publish できるのは api だけ。
     urls:
       - "nats://nats-0.nats-headless:4222"
       - "nats://nats-1.nats-headless:4222"
@@ -42,32 +49,72 @@ global:
 
 # -- Create a Kubernetes Secret from the plaintext values above.
 #    Set to false and provide existingSecret refs for production deployments.
+#    false にするときは、secretName の Secret に次の鍵も用意すること（どれも chart が
+#    Pod へファイルで載せる。値の形は templates/secrets.yaml の注記）:
+#      ingest-db-password / detect-db-password   16 進 64 文字
+#      ca-signer-token                           32 文字以上
+#      nats-api-password / nats-ingestion-password / nats-detection-password
+#                                                英数字だけ・先頭は英字
 createSecrets: true
 
 # -- Name of the created secret (when createSecrets=true)
 secretName: "kizashi-credentials"
 
 # =============================================================================
+# Images
+# =============================================================================
+# イメージは .github/workflows/docker.yml が push する名前（ghcr.io/<owner>/edr-platform-<service>）。
+# 以前は kizashi/api:1.0.0 のような**どこにも push されていない名前**だった（見直し B15）。
+# タグは docker.yml が付ける `main`・`sha-<7>`・`x.y.z`（v を外した形）。本番では
+# 動かない `sha-<7>` に固定すること（`main` は次の push で中身が変わる）。
+# envcheck の TestK8sAndHelmUseThePushedImages が docker.yml・compose と突き合わせる。
+
+# =============================================================================
+# migrate Job（pre-install / pre-upgrade の hook）
+# =============================================================================
+# migration は api の起動時ではなく、この Job が 1 回だけ当てる（api は複数台で動くので、
+# 起動時に当てると同時に流れる）。api イメージの `api-server migrate`。
+migrate:
+  backoffLimit: 1
+  activeDeadlineSeconds: 1800
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "128Mi"
+    limits:
+      cpu: "1000m"
+      memory: "512Mi"
+
+# =============================================================================
 # API Server
 # =============================================================================
 api:
   # -- Number of API server replicas
-  replicaCount: 2
+  # 2 台以上（または autoscaling）にするなら ca.existingSecret が要る（下の注記）。
+  replicaCount: 1
 
   image:
-    repository: "kizashi/api"
-    tag: "1.0.0"
+    repository: "ghcr.io/kizashi-labs/kizashi-server-api"
+    tag: "main"
     pullPolicy: IfNotPresent
 
   # -- Ports exposed by the API container
+  # api は gRPC を待ち受けません（cmd/api に grpc.NewServer が無い）。
+  # エージェントの gRPC は ingestion の 9091 です。
   ports:
     http: 8080
-    grpc: 9090
+    # CA の署名口（casigner）。ClusterIP の <fullname>-ca-signer にだけ出す。
+    caSigner: 8092
+
+  # -- 端末証明書の CA（ca.crt / ca.key を持つ Secret の名前）
+  # 空なら Pod ごとの emptyDir に起動時に作る —— **Pod が入れ替わるたびに CA が変わり、
+  # 登録済みの端末は全部繋がらなくなる**。本番では必ず渡すこと。2 台以上では必須。
+  ca:
+    existingSecret: ""
 
   service:
     type: ClusterIP
     httpPort: 8080
-    grpcPort: 9090
     annotations: {}
 
   resources:
@@ -89,9 +136,12 @@ api:
     failureThreshold: 3
 
   # -- Readiness probe configuration
+  # 準備完了は /readyz。**以前は /healthz（生存の別名）を見ていた**ので、
+  # DB を失った Pod も Ready のままトラフィックを受け続けた。
+  # /readyz は internal/health/probe.go が pool.Ping と nats の状態を見る。
   readinessProbe:
     httpGet:
-      path: /healthz
+      path: /readyz
       port: http
     initialDelaySeconds: 5
     periodSeconds: 10
@@ -121,10 +171,17 @@ api:
   podAnnotations: {}
 
   # -- Pod security context
+  # api イメージの利用者 edr（uid 10001、server/Dockerfile）。compose では入口
+  # （api-entrypoint.sh）が root で起動して置き場の持ち主を直してから 10001 へ降りるが、
+  # k8s では最初から 10001 で起動し、入口は何もせずに exec する（置き場は emptyDir と
+  # Secret なので直す物が無い）。以前は 1000 で、イメージのどの利用者とも合わなかった。
   podSecurityContext:
     runAsNonRoot: true
-    runAsUser: 1000
-    fsGroup: 1000
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
 
   # -- Container security context
   securityContext:
@@ -142,12 +199,21 @@ ingestion:
   replicaCount: 2
 
   image:
-    repository: "kizashi/ingestion"
-    tag: "1.0.0"
+    repository: "ghcr.io/kizashi-labs/kizashi-server-ingest"
+    tag: "main"
     pullPolicy: IfNotPresent
 
   ports:
     grpc: 9091
+    metrics: 8082
+
+  # -- エージェントとの mTLS（台帳 P1-13）。新しい配備の既定は mTLS（compose の .env.example と同じ）。
+  # hosts には**端末が繋ぐ名前/IP**（カンマ区切り）を入れる。api にも同じ値が渡り、
+  # api はここに無い名前の取り込み口のサーバ証明書を断る。
+  # ★必須。enabled のまま空だと描画が fail する（空では ingestion が起動時に断るため）。
+  tls:
+    enabled: true
+    hosts: ""
 
   service:
     type: ClusterIP
@@ -162,6 +228,9 @@ ingestion:
       cpu: "2000m"
       memory: "1Gi"
 
+  # 生存は gRPC の口が開いているかで足りる（そこが本体）。
+  # 準備完了は DB と NATS に届くかを見る —— tcpSocket では、
+  # **DB を失った取り込み口にも端末を繋ぎ続けてしまう。**
   livenessProbe:
     tcpSocket:
       port: grpc
@@ -171,8 +240,9 @@ ingestion:
     failureThreshold: 3
 
   readinessProbe:
-    tcpSocket:
-      port: grpc
+    httpGet:
+      path: /readyz
+      port: metrics
     initialDelaySeconds: 5
     periodSeconds: 10
     timeoutSeconds: 3
@@ -191,10 +261,15 @@ ingestion:
   affinity: {}
   podAnnotations: {}
 
+  # ingestion / detection のイメージは nobody（65534）で動く（server/Dockerfile の USER）。
+  # compose も同じ（cap_drop: ALL・no-new-privileges）。以前は 1000 だった。
   podSecurityContext:
     runAsNonRoot: true
-    runAsUser: 1000
-    fsGroup: 1000
+    runAsUser: 65534
+    runAsGroup: 65534
+    fsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
 
   securityContext:
     allowPrivilegeEscalation: false
@@ -207,20 +282,22 @@ ingestion:
 # Detection Engine
 # =============================================================================
 detection:
-  # -- Number of detection engine replicas
-  replicaCount: 2
+  # ★台数の値は無い。detection は 1 台固定（templates/detection-deployment.yaml の注記）。
+  # 以前は replicaCount: 2 ＋ autoscaling だった（見直し B15）。
 
   image:
-    repository: "kizashi/detection"
-    tag: "1.0.0"
+    repository: "ghcr.io/kizashi-labs/kizashi-server-detect"
+    tag: "main"
     pullPolicy: IfNotPresent
 
+  # cmd/detection は gRPC を待ち受けない。開けるのは
+  # getEnv("METRICS_PORT", "8081") の HTTP ひとつだけ。
   ports:
-    grpc: 9092
+    metrics: 8081
 
   service:
     type: ClusterIP
-    grpcPort: 9092
+    metricsPort: 8081
     annotations: {}
 
   resources:
@@ -231,28 +308,25 @@ detection:
       cpu: "4000m"
       memory: "4Gi"
 
+  # 生存は「プロセスが居るか」、準備完了は「DB と NATS に届くか」。
+  # /readyz は internal/health/probe.go が pool.Ping と nats の状態を見る。
   livenessProbe:
-    tcpSocket:
-      port: grpc
+    httpGet:
+      path: /healthz
+      port: metrics
     initialDelaySeconds: 20
     periodSeconds: 30
     timeoutSeconds: 5
     failureThreshold: 3
 
   readinessProbe:
-    tcpSocket:
-      port: grpc
+    httpGet:
+      path: /readyz
+      port: metrics
     initialDelaySeconds: 10
     periodSeconds: 15
     timeoutSeconds: 3
     failureThreshold: 3
-
-  autoscaling:
-    enabled: false
-    minReplicas: 2
-    maxReplicas: 6
-    targetCPUUtilizationPercentage: 75
-    targetMemoryUtilizationPercentage: 80
 
   extraEnv: []
   nodeSelector: {}
@@ -260,10 +334,15 @@ detection:
   affinity: {}
   podAnnotations: {}
 
+  # ingestion / detection のイメージは nobody（65534）で動く（server/Dockerfile の USER）。
+  # compose も同じ（cap_drop: ALL・no-new-privileges）。以前は 1000 だった。
   podSecurityContext:
     runAsNonRoot: true
-    runAsUser: 1000
-    fsGroup: 1000
+    runAsUser: 65534
+    runAsGroup: 65534
+    fsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
 
   securityContext:
     allowPrivilegeEscalation: false
@@ -280,8 +359,8 @@ frontend:
   replicaCount: 2
 
   image:
-    repository: "kizashi/frontend"
-    tag: "1.0.0"
+    repository: "ghcr.io/kizashi-labs/kizashi-frontend"
+    tag: "main"
     pullPolicy: IfNotPresent
 
   ports:
@@ -331,10 +410,14 @@ frontend:
   affinity: {}
   podAnnotations: {}
 
+  # frontend のイメージは nextjs（uid 1001、frontend/Dockerfile）。以前は 1000 だった。
   podSecurityContext:
     runAsNonRoot: true
-    runAsUser: 1000
-    fsGroup: 1000
+    runAsUser: 1001
+    runAsGroup: 1001
+    fsGroup: 1001
+    seccompProfile:
+      type: RuntimeDefault
 
   securityContext:
     allowPrivilegeEscalation: false
@@ -351,7 +434,8 @@ ingress:
   className: "nginx"
   host: "kizashi.example.com"
   annotations:
-    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+    # 設定バックアップの復元（サーバの上限 50MB）より少し上。ほかの要求はサーバが 10MB で断る。
+    nginx.ingress.kubernetes.io/proxy-body-size: "51m"
     nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
   tls:

@@ -15,16 +15,18 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/edr-platform/server/internal/store"
 )
 
 // newTestHub は NATS 無しのハブを返す。
 func newTestHub() *WebSocketHub {
-	return NewWebSocketHub(nil)
+	return NewWebSocketHub(nil, nil)
 }
 
 // addClient はテスト用のクライアントをハブへ直接登録する。
 func addClient(h *WebSocketHub, m map[string]*sseClient, id, agentID string, buf int) *sseClient {
-	c := &sseClient{id: id, ch: make(chan []byte, buf), agentID: agentID}
+	c := &sseClient{id: id, ch: make(chan []byte, buf), agentID: agentID, tenantID: store.DefaultTenantID}
 	h.mu.Lock()
 	m[id] = c
 	h.mu.Unlock()
@@ -63,7 +65,7 @@ func TestBroadcast_DeliversToAllAlertClients(t *testing.T) {
 	a := addClient(h, h.clients, "c1", "", 4)
 	b := addClient(h, h.clients, "c2", "", 4)
 
-	h.Broadcast(map[string]any{"type": "alert", "id": 7})
+	h.Broadcast("", map[string]any{"type": "alert", "id": 7})
 
 	for name, c := range map[string]*sseClient{"c1": a, "c2": b} {
 		var got map[string]any
@@ -89,7 +91,7 @@ func TestBroadcast_FullBufferDoesNotBlock(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		h.Broadcast(map[string]any{"type": "alert"})
+		h.Broadcast("", map[string]any{"type": "alert"})
 		close(done)
 	}()
 
@@ -108,7 +110,7 @@ func TestBroadcast_UnmarshalableMessageIsDropped(t *testing.T) {
 	c := addClient(h, h.clients, "c1", "", 2)
 
 	// チャネルは JSON にできない。エラーで握って配信しない。
-	h.Broadcast(map[string]any{"bad": make(chan int)})
+	h.Broadcast("", map[string]any{"bad": make(chan int)})
 
 	select {
 	case got := <-c.ch:
@@ -122,7 +124,7 @@ func TestBroadcastCloud_OnlyReachesCloudClients(t *testing.T) {
 	cloud := addClient(h, h.cloudClients, "cloud1", "", 4)
 	alert := addClient(h, h.clients, "alert1", "", 4)
 
-	h.BroadcastCloud(map[string]any{"type": "cloud"})
+	h.BroadcastCloud("", map[string]any{"type": "cloud"})
 
 	recv(t, cloud)
 	select {
@@ -137,7 +139,7 @@ func TestBroadcastBilling_OnlyReachesBillingClients(t *testing.T) {
 	billing := addClient(h, h.billingClients, "b1", "", 4)
 	alert := addClient(h, h.clients, "a1", "", 4)
 
-	h.BroadcastBilling(map[string]any{"type": "subscription"})
+	h.BroadcastBilling("", map[string]any{"type": "subscription"})
 
 	recv(t, billing)
 	select {
@@ -157,7 +159,7 @@ func TestBroadcastToAgent_FiltersByAgentID(t *testing.T) {
 	other := addClient(h, h.clients, "other", "agent-B", 4)
 	all := addClient(h, h.clients, "all", "", 4) // 全件購読
 
-	h.BroadcastToAgent(target, map[string]any{"type": "event"})
+	h.BroadcastToAgent("", target, map[string]any{"type": "event"})
 
 	recv(t, match)
 
@@ -187,7 +189,7 @@ func TestHandleAlerts_SendsWelcomeAndStreams(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		h.HandleAlerts(w, req)
+		h.HandleAlerts(w, req, store.DefaultTenantID)
 		close(done)
 	}()
 
@@ -207,7 +209,7 @@ func TestHandleAlerts_SendsWelcomeAndStreams(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	h.Broadcast(map[string]any{"type": "alert", "id": 1})
+	h.Broadcast("", map[string]any{"type": "alert", "id": 1})
 	time.Sleep(150 * time.Millisecond)
 
 	// 切断してハンドラを終わらせる。
@@ -250,7 +252,7 @@ func TestHandleSSE_NonFlusherIsRejected(t *testing.T) {
 
 	w := &nonFlusherWriter{header: http.Header{}}
 	req := httptest.NewRequest(http.MethodGet, "/ws/alerts", nil)
-	h.HandleAlerts(w, req)
+	h.HandleAlerts(w, req, store.DefaultTenantID)
 
 	if w.status != http.StatusInternalServerError {
 		t.Errorf("status = %d, want 500", w.status)

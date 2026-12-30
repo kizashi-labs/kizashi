@@ -33,20 +33,30 @@ func parseTimeParam(s string) (*time.Time, error) {
 	return &t, nil
 }
 
-// timeRangeParams reads ?from and ?to, answering 400 and reporting false when
-// either is unreadable.
-func timeRangeParams(c *gin.Context) (from, to *time.Time, ok bool) {
-	from, err := parseTimeParam(c.Query("from"))
+// timeBounds は期間の両端の値を読む。どちらかが読めなければ 400 を返して
+// false を報告する（呼び手はそのまま return する）。空は「指定なし」で nil。
+//
+// クエリの名前は端点ごとに違う（from / to、start / end、since / until）ので、
+// 値を受け取る。名前は呼び手の本体に残る —— API の説明との突き合わせ
+// （TestAPIDocsQueryParamsAreReadByHandlers）はそこを読む。
+func timeBounds(c *gin.Context, fromRaw, toRaw string) (from, to *time.Time, ok bool) {
+	from, err := parseTimeParam(fromRaw)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return nil, nil, false
 	}
-	to, err = parseTimeParam(c.Query("to"))
+	to, err = parseTimeParam(toRaw)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return nil, nil, false
 	}
 	return from, to, true
+}
+
+// timeRangeParams reads ?from and ?to, answering 400 and reporting false when
+// either is unreadable.
+func timeRangeParams(c *gin.Context) (from, to *time.Time, ok bool) {
+	return timeBounds(c, c.Query("from"), c.Query("to"))
 }
 
 // AlertHandler provides alert management endpoints.
@@ -61,13 +71,70 @@ func NewAlertHandler(s *store.AlertStore, agentStore *store.AgentStore) *AlertHa
 	return &AlertHandler{Store: s, AgentStore: agentStore}
 }
 
-// List returns a paginated list of alerts with optional filtering.
-// GET /api/v1/alerts?status=open&severity=7&agent_id=xxx&page=1&per_page=20
-func (h *AlertHandler) List(c *gin.Context) {
-	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
-	perPage, _ := strconv.Atoi(c.DefaultQuery("per_page", "20"))
-	page, perPage, offset := clampPageParams(page, perPage, 20, 100)
+// listableAlertStatuses は一覧の ?status= に受ける状態。表の CHECK
+// （alerts_status_check）と同じ 5 つで、自動で閉じた auto_resolved も絞れる。
+var listableAlertStatuses = map[string]bool{
+	"open": true, "investigating": true, "resolved": true,
+	"false_positive": true, "auto_resolved": true,
+}
 
+// parseAlertStatusList reads ?status=open,investigating.
+//
+// 以前は 1 つの値をそのまま照合していました。トリアージ画面は複数選択を
+// カンマで繋いで送るので `status = 'open,investigating'` になり、**必ず
+// 0 件**でした。画面の「対応中」「クローズ」（in_progress / closed）も表に
+// 無い状態で、同じく 0 件でした（見直し B1）。知らない値は 400 にします ——
+// 0 件で返すと「該当なし」と区別がつきません。
+func parseAlertStatusList(raw string) ([]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, s := range strings.Split(raw, ",") {
+		s = strings.TrimSpace(s)
+		if !listableAlertStatuses[s] {
+			return nil, fmt.Errorf("statusは open / investigating / resolved / false_positive / auto_resolved をカンマ区切りで指定してください: %q", s)
+		}
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+
+// parseAlertSort reads ?sort_by= and ?sort_dir=.
+//
+// 以前は読んでいませんでした。画面は列見出しで並べ替えを送っていましたが、
+// 一覧は常に作成日時の新しい順で、**並んだように見えるだけ**でした
+// （見直し B1）。受ける列は store.AlertSortColumns（索引で答えられる列）
+// だけ（いまは created_at。重大度の索引は 596 で落ちている）で、それ以外は
+// 400 にします。
+func parseAlertSort(by, dir string) (sortBy string, asc bool, err error) {
+	if by != "" && !store.IsAlertSortColumn(by) {
+		return "", false, fmt.Errorf("sort_byは %s のどれかで指定してください: %q",
+			strings.Join(store.AlertSortColumns, " / "), by)
+	}
+	switch dir {
+	case "", "desc":
+		asc = false
+	case "asc":
+		asc = true
+	default:
+		return "", false, fmt.Errorf("sort_dirは asc か desc で指定してください: %q", dir)
+	}
+	return by, asc, nil
+}
+
+// alertFilterFromQuery は一覧と CSV 書き出しが共に使う絞り込みを読む。読めない
+// 値は 400 を返して false を報告する。
+//
+// ★書き出しは以前これを自前で組んでいて、一覧より狭かった。`severity_max` と
+// `mitre_technique` を読まず、読めない `severity` は 0（＝指定なし）にしていた。
+// 画面は重大度を「9:10」の形で送っていたので、**重大度「クリティカル」で絞った
+// CSV に全部の重大度が入っていた**（エラーは出ない）。
+func alertFilterFromQuery(c *gin.Context) (filter store.AlertFilter, ok bool) {
 	severityStr := c.Query("severity")
 	var severity int
 	if severityStr != "" {
@@ -76,7 +143,7 @@ func (h *AlertHandler) List(c *gin.Context) {
 		// Minimum is 1: the store uses Severity==0 as "no filter" sentinel.
 		if err != nil || severity < 1 || severity > 10 {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "severityは1〜10の整数で指定してください"})
-			return
+			return filter, false
 		}
 	}
 	severityMaxStr := c.Query("severity_max")
@@ -86,18 +153,31 @@ func (h *AlertHandler) List(c *gin.Context) {
 		severityMax, err = strconv.Atoi(severityMaxStr)
 		if err != nil || severityMax < 1 || severityMax > 10 {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "severity_maxは1〜10の整数で指定してください"})
-			return
+			return filter, false
 		}
 	}
 
 	fromTime, toTime, ok := timeRangeParams(c)
 	if !ok {
-		return
+		return filter, false
 	}
-	filter := store.AlertFilter{
-		Status:         c.Query("status"),
+	statuses, err := parseAlertStatusList(c.Query("status"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return filter, false
+	}
+	sortBy, sortAsc, err := parseAlertSort(c.Query("sort_by"), c.Query("sort_dir"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return filter, false
+	}
+	return store.AlertFilter{
+		Statuses:       statuses,
+		SortBy:         sortBy,
+		SortAsc:        sortAsc,
 		AgentID:        c.Query("agent_id"),
 		RuleID:         c.Query("rule_id"),
+		RuleKey:        c.Query("rule_key"),
 		Severity:       severity,
 		SeverityMax:    severityMax,
 		Search:         c.Query("search"),
@@ -105,9 +185,23 @@ func (h *AlertHandler) List(c *gin.Context) {
 		FromTime:       fromTime,
 		ToTime:         toTime,
 		AIInvestigated: c.Query("ai_investigated") == "true",
-		Limit:          perPage,
-		Offset:         offset,
+	}, true
+}
+
+// List returns a paginated list of alerts with optional filtering.
+// GET /api/v1/alerts?status=open,investigating&severity=7&severity_max=8&agent_id=xxx
+//
+//	&from=<RFC3339>&to=<RFC3339>&sort_by=severity&sort_dir=desc&page=1&per_page=20
+func (h *AlertHandler) List(c *gin.Context) {
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	perPage, _ := strconv.Atoi(c.DefaultQuery("per_page", "20"))
+	page, perPage, offset := clampPageParams(page, perPage, 20, 100)
+
+	filter, ok := alertFilterFromQuery(c)
+	if !ok {
+		return
 	}
+	filter.Limit, filter.Offset = perPage, offset
 
 	alerts, total, err := h.Store.ListAlerts(c.Request.Context(), filter)
 	if err != nil {
@@ -151,6 +245,16 @@ func (h *AlertHandler) Get(c *gin.Context) {
 // PUT /api/v1/alerts/:id
 func (h *AlertHandler) Update(c *gin.Context) {
 	id := c.Param("id")
+	// 状態を変えると alert_status_changes（テナント列も RLS も無い）に履歴が
+	// 残る。先に親のテナントを確かめる（コメントと同じ）。
+	tenantID, ok := TenantOrAbort(c)
+	if !ok {
+		return
+	}
+	if !h.Store.AlertInTenant(c.Request.Context(), id, tenantID) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "アラートが見つかりません"})
+		return
+	}
 
 	var req struct {
 		Status     *string `json:"status"`
@@ -176,8 +280,18 @@ func (h *AlertHandler) Update(c *gin.Context) {
 
 // AddComment persists a comment on an alert.
 // POST /api/v1/alerts/:id/comments
+//
+// コメントの表は親のテナントを持たないので、先にアラートのテナントを確かめる。
 func (h *AlertHandler) AddComment(c *gin.Context) {
 	alertID := c.Param("id")
+	tenantID, ok := TenantOrAbort(c)
+	if !ok {
+		return
+	}
+	if !h.Store.AlertInTenant(c.Request.Context(), alertID, tenantID) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "アラートが見つかりません"})
+		return
+	}
 
 	var req struct {
 		Content string `json:"content" binding:"required"`
@@ -574,6 +688,15 @@ func (h *AlertHandler) Graph(c *gin.Context) {
 func (h *AlertHandler) StatusHistory(c *gin.Context) {
 	id := c.Param("id")
 	ctx := c.Request.Context()
+	// alert_status_changes は RLS を持たないので、先にアラートのテナントを確かめる。
+	tenantID, ok := TenantOrAbort(c)
+	if !ok {
+		return
+	}
+	if !h.Store.AlertInTenant(ctx, id, tenantID) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "アラートが見つかりません"})
+		return
+	}
 
 	type HistoryEntry struct {
 		ID         string  `json:"id"`
@@ -633,6 +756,14 @@ func (h *AlertHandler) Related(c *gin.Context) {
 // GET /api/v1/alerts/:id/comments
 func (h *AlertHandler) ListComments(c *gin.Context) {
 	alertID := c.Param("id")
+	tenantID, ok := TenantOrAbort(c)
+	if !ok {
+		return
+	}
+	if !h.Store.AlertInTenant(c.Request.Context(), alertID, tenantID) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "アラートが見つかりません"})
+		return
+	}
 	comments, err := h.Store.ListComments(c.Request.Context(), alertID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "コメントの取得に失敗しました"})
@@ -648,6 +779,14 @@ func (h *AlertHandler) ListComments(c *gin.Context) {
 // PUT /api/v1/alerts/:id/assign
 func (h *AlertHandler) Assign(c *gin.Context) {
 	id := c.Param("id")
+	tenantID, ok := TenantOrAbort(c)
+	if !ok {
+		return
+	}
+	if !h.Store.AlertInTenant(c.Request.Context(), id, tenantID) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "アラートが見つかりません"})
+		return
+	}
 
 	var req struct {
 		AssignedTo *string `json:"assigned_to"` // null to unassign
@@ -696,11 +835,21 @@ func (h *AlertHandler) BulkUpdate(c *gin.Context) {
 		return
 	}
 
+	tenantID, ok := TenantOrAbort(c)
+	if !ok {
+		return
+	}
+
 	ctx := c.Request.Context()
 	updated := 0
 	var failed []string
 
 	for _, id := range req.IDs {
+		// 他テナントの ID は「失敗」に数える（存在しない ID と同じ扱い）。
+		if !h.Store.AlertInTenant(ctx, id, tenantID) {
+			failed = append(failed, id)
+			continue
+		}
 		if err := h.Store.UpdateAlert(ctx, id, req.Status, nil, req.AssignedTo); err != nil {
 			failed = append(failed, id)
 			continue
@@ -910,26 +1059,14 @@ func (h *AlertHandler) buildEventTimeline(ctx context.Context) ([]map[string]any
 	return result, nil
 }
 
-// Export streams filtered alerts as a UTF-8 CSV file.
+// Export streams filtered alerts as a UTF-8 CSV file. 絞り込みは List と同じ。
 // GET /api/v1/alerts/export
 func (h *AlertHandler) Export(c *gin.Context) {
-	severityStr := c.Query("severity")
-	severity, _ := strconv.Atoi(severityStr)
-
-	fromTime, toTime, ok := timeRangeParams(c)
+	filter, ok := alertFilterFromQuery(c)
 	if !ok {
 		return
 	}
-	filter := store.AlertFilter{
-		Status:   c.Query("status"),
-		AgentID:  c.Query("agent_id"),
-		Severity: severity,
-		Search:   c.Query("search"),
-		FromTime: fromTime,
-		ToTime:   toTime,
-		Limit:    10000,
-		Offset:   0,
-	}
+	filter.Limit = 10000
 
 	alerts, _, err := h.Store.ListAlerts(c.Request.Context(), filter)
 	if err != nil {

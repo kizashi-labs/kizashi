@@ -44,9 +44,17 @@ func TestListAlertsSurvivesNullAgentID(t *testing.T) {
 
 	// Only the columns ListAlerts touches. A throwaway schema keeps the real
 	// tables out of reach.
+	//
+	// ★**自前のスキーマは、本物の列に追随しなければならない。** 2026-11-20、
+	// `ListAlerts` が退役端末を除く述語（`ag.status IN (…)`）を持ったとき、
+	// ここに `status` 列が無いので **`column ag.status does not exist`**
+	// （42703）で落ちた。**手元では TEST_DATABASE_URL が無くて skip され、
+	// CI の store シャードだけで出た。** 台帳
+	// `issue_throwaway_schema_must_track_columns` と同じ形。
 	if _, err := pool.Exec(ctx, `
 		CREATE TABLE agents (
-			id UUID PRIMARY KEY, hostname TEXT, os_type TEXT);
+			id UUID PRIMARY KEY, hostname TEXT, os_type TEXT,
+			status TEXT NOT NULL DEFAULT 'online');
 		CREATE TABLE rules (
 			id UUID PRIMARY KEY, name TEXT);
 		CREATE TABLE users (
@@ -70,12 +78,25 @@ func TestListAlertsSurvivesNullAgentID(t *testing.T) {
 			-- この検査が赤くなる**。
 			tags JSONB NOT NULL DEFAULT '[]'::jsonb,
 			assigned_to TEXT, resolved_at TIMESTAMPTZ,
-			created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL);
+			created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL,
+			-- migration 480 の列。ListAlerts が al.event_time を読むので、
+			-- tags と同じ理由でここに要る。**列を足すたびにこの使い捨て
+			-- スキーマも追随させること** —— 抜けると 42703 で落ち、
+			-- NULL agent_id の話とは無関係の理由でこの検査が赤くなる
+			-- (tags のときと今回で 2 回目)。
+			event_time TIMESTAMPTZ,
+			-- migration 490 と、回数 (occurrences) の数え方が読む列。
+			-- 3 回目。
+			event_ids UUID[], merged_into UUID,
+			-- migration 578（台帳 P4-28）。ListAlerts が al.rule_key を読む。4 回目。
+			rule_key TEXT);
 		CREATE TABLE alert_comments (
 			id UUID PRIMARY KEY DEFAULT gen_random_uuid(), alert_id UUID);
 
-		INSERT INTO agents (id, hostname, os_type)
-			VALUES ('11111111-1111-1111-1111-111111111111', 'ip-10-0-0-10', 'linux');
+		INSERT INTO agents (id, hostname, os_type, status) VALUES
+			('11111111-1111-1111-1111-111111111111', 'ip-10-0-0-10', 'linux', 'online'),
+			-- ★退役端末。この端末のアラートは一覧に出てはいけない（2026-11-20）。
+			('22222222-2222-2222-2222-222222222222', 'retired-host', 'linux', 'deleted');
 
 		-- Newest first, mirroring the live ordering: two ordinary alerts, then the
 		-- NULL-agent MDM alert, then the ones that disappeared behind it.

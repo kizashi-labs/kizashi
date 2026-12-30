@@ -66,4 +66,9 @@ const (
 	sensorETWThread    = "etw_remote_thread"
 	sensorETWImageLoad = "etw_image_load"
 	sensorETWPSModule  = "etw_ps_module"
+	sensorETWNetwork   = "etw_network"
+	sensorETWDNS       = "etw_dns"
+	// pipe_poll.go: not ETW (Kernel-File never reports NPFS), but it reports
+	// through the same liveness watch.
+	sensorPipePoll = "pipe_poll"
 )

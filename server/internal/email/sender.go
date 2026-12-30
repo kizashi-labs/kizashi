@@ -15,17 +15,15 @@ package email
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"fmt"
 	"github.com/edr-platform/server/internal/mailhdr"
+	"github.com/edr-platform/server/internal/safego"
+	"github.com/edr-platform/server/internal/smtpx"
 	"html/template"
 	"log/slog"
-	"net"
-	"net/smtp"
 	"os"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // Sender is a thread-safe SMTP client with STARTTLS support.
@@ -51,7 +49,8 @@ func NewSenderFromEnv() *Sender {
 		port = p
 	}
 	from := os.Getenv("SMTP_FROM")
-	user := os.Getenv("SMTP_USERNAME")
+	// 綴りは2組ある。env.go を参照。
+	user := SMTPUsernameFromEnv()
 	if from == "" {
 		from = user
 	}
@@ -59,7 +58,7 @@ func NewSenderFromEnv() *Sender {
 		host:    host,
 		port:    port,
 		user:    user,
-		pass:    os.Getenv("SMTP_PASSWORD"),
+		pass:    SMTPPasswordFromEnv(),
 		from:    from,
 		baseURL: os.Getenv("EDR_BASE_URL"),
 	}
@@ -77,7 +76,7 @@ func (s *Sender) Send(ctx context.Context, to, subject, htmlBody string) error {
 	}
 
 	var msg bytes.Buffer
-	msg.WriteString(fmt.Sprintf("From: Kizashi <%s>\r\n", mailhdr.Sanitize(s.from)))
+	msg.WriteString("From: " + mailhdr.From("Kizashi", s.from) + "\r\n")
 	msg.WriteString(fmt.Sprintf("To: %s\r\n", mailhdr.Sanitize(to)))
 	msg.WriteString(fmt.Sprintf("Subject: %s\r\n", mailhdr.Sanitize(subject)))
 	msg.WriteString("MIME-Version: 1.0\r\n")
@@ -86,9 +85,9 @@ func (s *Sender) Send(ctx context.Context, to, subject, htmlBody string) error {
 	msg.WriteString(htmlBody)
 
 	done := make(chan error, 1)
-	go func() {
+	safego.Go("email.Sender.Send", func() {
 		done <- s.dialAndSend(s.from, to, msg.Bytes())
-	}()
+	})
 
 	select {
 	case <-ctx.Done():
@@ -98,51 +97,23 @@ func (s *Sender) Send(ctx context.Context, to, subject, htmlBody string) error {
 	}
 }
 
-// dialAndSend opens an SMTP connection, upgrades to STARTTLS, authenticates,
-// and delivers the message.
+// dialAndSend は internal/smtpx への委譲。
+//
+// **この経路は招待・パスワード再設定・メール確認を運ぶ。** 壊すと利用者が
+// 締め出される側に倒れるので、安全側の既定はそのまま渡す（証明書を検証し、
+// STARTTLS に失敗したら平文へ落とさない）。
+//
+// 元の実装との差は 2 つ。どちらも意図的:
+//   - 接続のタイムアウトが 15 秒 → 10 秒（smtpx の既定）
+//   - 送信後に QUIT を送るようになった（元は w.Close() で終わっていた）
 func (s *Sender) dialAndSend(from, to string, msg []byte) error {
-	addr := net.JoinHostPort(s.host, fmt.Sprintf("%d", s.port))
-	conn, err := net.DialTimeout("tcp", addr, 15*time.Second)
-	if err != nil {
-		return fmt.Errorf("smtp dial %s: %w", addr, err)
-	}
-
-	c, err := smtp.NewClient(conn, s.host)
-	if err != nil {
-		return fmt.Errorf("smtp client: %w", err)
-	}
-	defer c.Close()
-
-	// Attempt STARTTLS upgrade
-	if ok, _ := c.Extension("STARTTLS"); ok {
-		tlsCfg := &tls.Config{ServerName: s.host, MinVersion: tls.VersionTLS12}
-		if err := c.StartTLS(tlsCfg); err != nil {
-			return fmt.Errorf("starttls: %w", err)
-		}
-	}
-
-	// Auth (optional — some internal/dev servers skip it)
-	if s.user != "" {
-		auth := smtp.PlainAuth("", s.user, s.pass, s.host)
-		if err := c.Auth(auth); err != nil {
-			return fmt.Errorf("smtp auth: %w", err)
-		}
-	}
-
-	if err := c.Mail(from); err != nil {
-		return fmt.Errorf("MAIL FROM: %w", err)
-	}
-	if err := c.Rcpt(to); err != nil {
-		return fmt.Errorf("RCPT TO: %w", err)
-	}
-	w, err := c.Data()
-	if err != nil {
-		return fmt.Errorf("DATA: %w", err)
-	}
-	if _, err := w.Write(msg); err != nil {
-		return fmt.Errorf("write body: %w", err)
-	}
-	return w.Close()
+	return smtpx.Send(
+		smtpx.Config{
+			Host: s.host, Port: strconv.Itoa(s.port),
+			User: s.user, Pass: s.pass,
+		},
+		from, []string{to}, msg,
+	)
 }
 
 // ─── Template helpers ─────────────────────────────────────────────────────────
@@ -218,7 +189,7 @@ const emailBase = `<!DOCTYPE html>
       <table cellpadding="0" cellspacing="0">
         <tr>
           <td style="background:#e8002d;width:28px;height:28px;border-radius:6px;text-align:center;vertical-align:middle">
-            <span style="color:white;font-size:16px;font-weight:bold">V</span>
+            <span style="color:white;font-size:16px;font-weight:bold">N</span>
           </td>
           <td style="padding-left:10px;color:#e2e8f4;font-size:15px;font-weight:600">Kizashi</td>
         </tr>

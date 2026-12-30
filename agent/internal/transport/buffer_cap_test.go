@@ -56,7 +56,8 @@ func TestRingBuffer_FileCountCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRingBuffer: %v", err)
 	}
-	rb.maxFiles = 5 // white-box override for a fast test
+	rb.maxFiles = 5  // white-box override for a fast test
+	rb.segTarget = 1 // one record per segment, so the COUNT cap is what bites
 
 	for i := 0; i < 50; i++ {
 		if err := rb.Write([]byte("tiny")); err != nil {
@@ -79,7 +80,8 @@ func TestRingBuffer_ShrinkOnDrain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRingBuffer: %v", err)
 	}
-	rb.shrinkAt = 3 // white-box: trigger shrink after a small peak
+	rb.shrinkAt = 3  // white-box: trigger shrink after a small peak
+	rb.segTarget = 1 // one record per segment, so 5 writes make 5 files
 
 	for i := 0; i < 5; i++ {
 		if err := rb.Write([]byte("x")); err != nil {

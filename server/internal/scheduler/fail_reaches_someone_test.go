@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/edr-platform/server/internal/srcscan"
 )
 
 // fail が「数から消すための呼び出し」にならないための検査です。
@@ -69,7 +71,7 @@ func TestFailWritesSomewhereOtherThanTheLog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%s を読めません: %v", tickSourcePath, err)
 	}
-	body := funcBody(string(src), "Fail")
+	body := srcscan.Code([]byte(funcBody(string(src), "Fail")))
 	if body == "" {
 		t.Fatal("Fail の定義が見つかりません")
 	}
@@ -78,7 +80,7 @@ func TestFailWritesSomewhereOtherThanTheLog(t *testing.T) {
 			"受け取るものは何も変わらないまま、107箇所が数から消えます", missing)
 	}
 
-	track := funcBody(string(src), "Run")
+	track := funcBody(srcscan.Code(src), "Run")
 	if track == "" {
 		t.Fatal("Run の定義が見つかりません")
 	}
@@ -120,7 +122,7 @@ func TestTrackRunDoesNotStampSuccessAfterAFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%s を読めません: %v", tickSourcePath, err)
 	}
-	body := funcBody(string(src), "Run")
+	body := funcBody(srcscan.Code(src), "Run")
 	fi := strings.Index(body, "metrics.SchedulerFailures")
 	si := strings.Index(body, "metrics.SchedulerLastSuccessTimestamp")
 	if fi < 0 || si < 0 {
@@ -185,7 +187,7 @@ func TestTheSchedulerWrappersStillPointAtTheRealThing(t *testing.T) {
 		{"trackRun", "tick.Run("},
 		{"failing", "tick.Failing("},
 	} {
-		body := funcBody(string(src), c.fn)
+		body := srcscan.Code([]byte(funcBody(string(src), c.fn)))
 		if body == "" {
 			t.Errorf("%s の定義が見つかりません", c.fn)
 			continue

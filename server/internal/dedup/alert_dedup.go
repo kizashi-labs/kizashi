@@ -23,15 +23,29 @@ type AlertDeduplicator struct {
 	interval        time.Duration
 }
 
+// TitleWindow / TechniqueWindow は 2 つのパスがまとめる時間幅。
+//
+// **通知の間引き（detection.notifyGate）がこの値をそのまま読みます。**
+// 通知を「重複排除の結果に従わせる」には、群の切り方と同じ幅で切る必要が
+// あり、写しを持つとどちらかだけが動きます。
+const (
+	TitleWindow     = 1 * time.Hour
+	TechniqueWindow = 6 * time.Minute
+	// SameEventWindow は同一イベントのパスが見る幅。**同じ event_id は同じ事象
+	// そのもの**なので、幅は重ならない別の事象を分けるためではなく、server-detect
+	// の遅れ（消費の遅延が慢性的）を待つためにある。
+	SameEventWindow = 1 * time.Hour
+)
+
 func NewAlertDeduplicator(pool *pgxpool.Pool) *AlertDeduplicator {
 	return &AlertDeduplicator{
 		pool:       pool,
-		windowSize: 1 * time.Hour, // merge same-title alerts within 1 hour
+		windowSize: TitleWindow, // merge same-title alerts within 1 hour
 		// techniqueWindow MUST exceed `interval`, otherwise cross-engine duplicates age out
 		// of the window before a tick runs and are never merged (caught in live testing).
 		// 6m window + 2m interval guarantees a tick fires while the pair is still in-window,
 		// while staying tight enough that distinct later incidents are not over-merged.
-		techniqueWindow: 6 * time.Minute,
+		techniqueWindow: TechniqueWindow,
 		interval:        2 * time.Minute,
 	}
 }
@@ -46,10 +60,25 @@ func (d *AlertDeduplicator) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			tick.Run(ctx, "alert_dedup", d.tick)
+			tick.Exclusive(ctx, d.pool, alertDedupJob, d.interval, d.tick)
 		}
 	}
 }
+
+// alertDedupJob is the scheduler_leases key: one pass per interval, cluster-wide.
+//
+// **レプリカごとに走らせない。** Helm の既定では api が 2 レプリカで、この
+// 重複排除はその両方で動いていた。同じ群を 2 つが同時に処理すると、
+// dedup_count が二重に足され、統合先の付け替え（repointMerged）が相手の
+// 統合と入れ違って回数が少なく出る（#1265 のレビューで指摘）。
+// 他の周期ワーカー（heartbeat_monitor / correlation_engine など）と同じく
+// scheduler_leases で窓を取った 1 つだけが走る。
+//
+// Run の枝に tick.Exclusive を直接書いているのは、周期ワーカーの検査
+// （internal/tick/tracked_workers_test.go）が包み手の呼び出しを枝の中に
+// 求めるため。exclusive_test.go が、Run がこの名前で Exclusive を呼ぶことと、
+// この名前と間隔で 2 つ目が譲ることの両方を確かめる。
+const alertDedupJob = "alert_dedup"
 
 // tick is one deduplication pass. Extracted from Run so tests exercise the
 // production order rather than restating it.
@@ -66,6 +95,7 @@ func (d *AlertDeduplicator) Run(ctx context.Context) {
 func (d *AlertDeduplicator) tick(ctx context.Context) {
 	d.deduplicate(ctx)
 	d.deduplicateByTechnique(ctx)
+	d.deduplicateBySameEvent(ctx)
 }
 
 // TechniqueDedupKey fingerprints a cross-engine same-technique group (a technique seen
@@ -187,7 +217,7 @@ func (d *AlertDeduplicator) deduplicate(ctx context.Context) {
 		var closed closeOutcome
 		for _, dupID := range dupIDs {
 			_, err := d.pool.Exec(ctx,
-				`UPDATE alerts SET status='resolved', dedup_key=$1,
+				`UPDATE alerts SET status='resolved', dedup_key=$1, merged_into=$2::UUID,
                  description=COALESCE(description,'') || ' [重複排除: ' || $2 || ' に統合]',
                  updated_at=NOW() WHERE id=$3::UUID`,
 				key, g.keepID, dupID,
@@ -198,6 +228,7 @@ func (d *AlertDeduplicator) deduplicate(ctx context.Context) {
 			tick.Fail(ctx, closed.last, "重複アラートを閉じられませんでした。画面には重複が並んだままです",
 				"title", g.title, "failed", closed.failed, "of", closed.total)
 		}
+		d.repointMerged(ctx, g.keepID, dupIDs)
 
 		if len(dupIDs) > 0 {
 			slog.Info("重複アラートを統合", "title", g.title, "merged", len(dupIDs), "kept", g.keepID)
@@ -337,7 +368,7 @@ func (d *AlertDeduplicator) deduplicateByTechnique(ctx context.Context) {
 		var closed closeOutcome
 		for _, dupID := range dupIDs {
 			_, err := d.pool.Exec(ctx,
-				`UPDATE alerts SET status='resolved', dedup_key=$1,
+				`UPDATE alerts SET status='resolved', dedup_key=$1, merged_into=$2::UUID,
                  description=COALESCE(description,'') || ' [二重エンジン重複排除: ' || $2 || ' に統合]',
                  updated_at=NOW() WHERE id=$3::UUID`,
 				key, g.keepID, dupID,
@@ -348,6 +379,169 @@ func (d *AlertDeduplicator) deduplicateByTechnique(ctx context.Context) {
 			tick.Fail(ctx, closed.last, "二重エンジンの重複アラートを閉じられませんでした。画面には重複が並んだままです",
 				"technique", g.technique, "failed", closed.failed, "of", closed.total)
 		}
+		d.repointMerged(ctx, g.keepID, dupIDs)
 		slog.Info("二重エンジン重複アラートを統合", "technique", g.technique, "merged", len(dupIDs), "kept", g.keepID)
+	}
+}
+
+// SameEventDedupKey fingerprints the alerts that several rules raised on one event.
+func SameEventDedupKey(agentID, eventIDs, source string) string {
+	h := md5.New() //nolint:gosec // G401: dedup fingerprint, not cryptographic
+	_, _ = fmt.Fprintf(h, "event|%s|%s|%s", agentID, eventIDs, source)
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+// deduplicateBySameEvent merges alerts that DIFFERENT rules raised on the SAME event.
+//
+// ★**1 つのイベントに 5 本のルールが当たると、アラートが 5 件並んでいた。**
+// Windows の `WmiPrvSE.exe → powershell.exe` 1 回で、WMI 系の 5 ルール（重大度 5〜8）が
+// 同時に鳴り、既存の 2 つのパスを通っても 5 件のまま残った（WIN-ENDPOINT-02 で
+// 毎時 5 件。2026-10-21 実測。起動元は AWS の `AWS-GatherSoftwareInventory`）。
+// title のパスはルールが違うので束ねず、technique のパスは各アラートが最初の
+// 技法タグしか持たないので T1047 と T1021.006 に割れる。
+//
+// どちらのエンジンも `event_ids` に元のイベントの id を入れるので、それで束ねる。
+// **検知は落とさない** —— 残すのは重大度がいちばん高いもの（同じなら古いもの）で、
+// 他のルールの名前はその説明に書き足す。束ねた行は消さずに resolved にして
+// merged_into で指す（他の 2 つのパスと同じ）。発生回数の数え方
+// （store の occurrences）は event_ids で数えるので、束ねても 1 回のまま。
+//
+// **束ねるのは同じ source のものだけ。** 鍵が (agent_id, event_ids) だけだと、
+// 同じイベントに当たった IOC 一致や挙動検知まで Sigma のアラートに吸収され、
+// source で絞り込む分析者から消える（レビューの指摘）。
+//
+// 束ねたルールと技法は、残した行の説明の ⟦…⟧ 1 か所にまとめ、束ね直すたびに
+// 書き換える（遅れて届いた重複のたびに一覧が増えていかないように）。ルール名は
+// `[Sigma] …` と角かっこを含むので、区切りは別の記号にしてある。技法を
+// mitre_technique 列に複数持たせる場所は無いので、ここは文字でしか残らない。
+func (d *AlertDeduplicator) deduplicateBySameEvent(ctx context.Context) {
+	rows, err := d.pool.Query(ctx, `
+        SELECT
+            COALESCE(agent_id::TEXT, ''),
+            event_ids::TEXT,
+            COALESCE(source, ''),
+            (ARRAY_AGG(id::TEXT ORDER BY severity DESC, created_at ASC))[1] AS keep_id,
+            ARRAY_AGG(id::TEXT) AS all_ids,
+            -- 他のパスが先に閉じた行（同じイベント・別ルール）の名前も拾う。
+            -- open の行だけを見ると、technique のパスが先に束ねたルールが
+            -- 説明から消える（試験で実際に落ちた）。
+            (SELECT ARRAY_AGG(DISTINCT a2.title ORDER BY a2.title) FROM alerts a2
+              WHERE a2.event_ids = alerts.event_ids
+                AND a2.agent_id IS NOT DISTINCT FROM alerts.agent_id
+                AND a2.source IS NOT DISTINCT FROM alerts.source
+                AND a2.created_at >= NOW() - $1::INTERVAL) AS titles,
+            (SELECT COALESCE(ARRAY_AGG(DISTINCT a3.mitre_technique ORDER BY a3.mitre_technique)
+                             FILTER (WHERE a3.mitre_technique IS NOT NULL AND a3.mitre_technique <> ''), '{}')
+               FROM alerts a3
+              WHERE a3.event_ids = alerts.event_ids
+                AND a3.agent_id IS NOT DISTINCT FROM alerts.agent_id
+                AND a3.source IS NOT DISTINCT FROM alerts.source
+                AND a3.created_at >= NOW() - $1::INTERVAL) AS techniques
+        FROM alerts
+        WHERE status = 'open'
+          AND event_ids IS NOT NULL
+          AND cardinality(event_ids) > 0
+          AND created_at >= NOW() - $1::INTERVAL
+        GROUP BY agent_id, event_ids, source
+        HAVING COUNT(*) > 1 AND COUNT(DISTINCT title) > 1
+        LIMIT 100`,
+		fmt.Sprintf("%d seconds", int(SameEventWindow.Seconds())),
+	)
+	if err != nil {
+		tick.FailComponent(ctx, "alert_dedup", err, "同一イベント重複排除クエリ失敗")
+		return
+	}
+	defer rows.Close()
+
+	type eventGroup struct {
+		agentID, eventIDs, source, keepID string
+		allIDs, titles, techniques        []string
+	}
+	var groups []eventGroup
+	for rows.Next() {
+		var g eventGroup
+		if err := rows.Scan(&g.agentID, &g.eventIDs, &g.source, &g.keepID, &g.allIDs, &g.titles, &g.techniques); err != nil {
+			tick.Fail(ctx, err, "同一イベントの重複群を 1 つ読めませんでした。その群は今回まとめません")
+			continue
+		}
+		groups = append(groups, g)
+	}
+	if err := rows.Err(); err != nil {
+		tick.Fail(ctx, err, "同一イベントの重複群の走査が途中で終わりました。今回のパスでまとめられない重複が残ります")
+	}
+	rows.Close()
+
+	for _, g := range groups {
+		key := SameEventDedupKey(g.agentID, g.eventIDs, g.source)
+
+		dupIDs := make([]string, 0, len(g.allIDs))
+		for _, id := range g.allIDs {
+			if id != g.keepID {
+				dupIDs = append(dupIDs, id)
+			}
+		}
+		if len(dupIDs) == 0 {
+			continue
+		}
+
+		// 残す行に、同じイベントに当たったルールと技法を書く（検知の情報は落とさない）。
+		// 前回書いた ⟦…⟧ は取り除いてから書き直す。
+		block := " ⟦同じイベントに当たったルール: " + strings.Join(g.titles, " / ")
+		if len(g.techniques) > 0 {
+			block += " ／ 技法: " + strings.Join(g.techniques, ", ")
+		}
+		block += "⟧"
+		if _, err := d.pool.Exec(ctx,
+			`UPDATE alerts SET dedup_key=$1,
+                 description=regexp_replace(COALESCE(description,''), ' ⟦同じイベントに当たったルール: [^⟧]*⟧', '', 'g') || $3,
+                 updated_at=NOW()
+             WHERE id=$2::UUID`,
+			key, g.keepID, block,
+		); err != nil {
+			tick.Fail(ctx, err, "統合先アラートに同一イベントの印を付けられませんでした", "kept", g.keepID)
+		}
+		var closed closeOutcome
+		for _, dupID := range dupIDs {
+			_, err := d.pool.Exec(ctx,
+				`UPDATE alerts SET status='resolved', dedup_key=$1, merged_into=$2::UUID,
+                 description=COALESCE(description,'') || ' [同一イベント重複排除: ' || $2 || ' に統合]',
+                 updated_at=NOW() WHERE id=$3::UUID`,
+				key, g.keepID, dupID,
+			)
+			closed.add(err)
+		}
+		if closed.needsReporting() {
+			tick.Fail(ctx, closed.last, "同じイベントの重複アラートを閉じられませんでした。画面には重複が並んだままです",
+				"kept", g.keepID, "failed", closed.failed, "of", closed.total)
+		}
+		d.repointMerged(ctx, g.keepID, dupIDs)
+		// 件数は束ねた行を数え直して入れる。足し算だと、先に別のパスが束ねた
+		// 分が入らず、5 本鳴っても「3」と出る（レビューの指摘）。
+		if _, err := d.pool.Exec(ctx,
+			`UPDATE alerts SET dedup_count=(SELECT COUNT(*) FROM alerts m WHERE m.merged_into=$1::UUID)
+             WHERE id=$1::UUID`, g.keepID,
+		); err != nil {
+			tick.Fail(ctx, err, "統合先アラートの件数を数え直せませんでした", "kept", g.keepID)
+		}
+		slog.Info("同じイベントに当たった複数ルールのアラートを統合", "merged", len(dupIDs), "kept", g.keepID, "rules", len(g.titles))
+	}
+}
+
+// repointMerged moves everything previously folded into dupIDs onto keepID.
+//
+// **統合先は常に「いま open の最上位」を指す。** title パスの生き残り B2 が
+// technique パスで古い B1 に畳まれると、B2 に畳まれていた行は B2 を指した
+// ままになる。付け替えないと B1 の回数は WHERE merged_into = B1 から B2 の
+// 配下を取りこぼす（#1256。停止 3 回が「2 回」と出る並びがある）。
+func (d *AlertDeduplicator) repointMerged(ctx context.Context, keepID string, dupIDs []string) {
+	if len(dupIDs) == 0 {
+		return
+	}
+	if _, err := d.pool.Exec(ctx,
+		`UPDATE alerts SET merged_into=$1::UUID WHERE merged_into = ANY($2::UUID[])`,
+		keepID, dupIDs,
+	); err != nil {
+		tick.Fail(ctx, err, "統合済みアラートの付け替えに失敗しました。統合先の回数が少なく出ます",
+			"kept", keepID, "merged", len(dupIDs))
 	}
 }

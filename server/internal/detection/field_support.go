@@ -32,6 +32,7 @@ func SupportedSigmaFields() map[string]bool {
 		"process_name": "x.exe", "pid": float64(1), "ppid": float64(2),
 		"command_line": "x", "image_path": "x.exe", "username": "u", "action": "create",
 		"environment": "LD_PRELOAD=/t/e.so", "integrity_level": "High", "logon_id": "0x3e7",
+		"current_directory": `C:\Users\u\`,
 		// PE VERSIONINFO (Windows agent, best-effort) → OriginalFileName/Description/
 		// Product/Company via the alias layer.
 		"original_file_name": "orig.exe", "file_description": "desc",
@@ -43,6 +44,11 @@ func SupportedSigmaFields() map[string]bool {
 		// dark — the field had no telemetry behind it on any path.
 		"parent_image": "p.exe", "parent_name": "p.exe",
 		"parent_image_path": "p.exe", "parent_process": "p.exe", "parent_command_line": "p",
+		// 祖先の系統 → AncestorImages。エージェントが親の上まで辿って載せる。
+		// 深さ 1 の親では区別できない誤検知を落とすために足した項目なので、
+		// **field-supported として数えないと、除外条件を書いたルールが
+		// 「対応外」として遅延され、静かに死ぬ**。
+		"ancestry": "/bin/sh /usr/bin/python3", "ancestor_images": []interface{}{"/bin/sh"},
 		// hashes
 		"md5": "m", "sha1": "s1", "sha256": "s2", "imphash": "ih",
 		// network

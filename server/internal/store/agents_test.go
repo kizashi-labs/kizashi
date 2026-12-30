@@ -95,24 +95,59 @@ func TestAgentSearchMatchesHostnameAndIP(t *testing.T) {
 	}
 }
 
-// 条件が無いときは WHERE 句そのものを出さないこと。
+// 絞り込みが何も無くても、退役させた端末は一覧に出さないこと。
 //
-// **`WHERE` だけの文字列は構文エラーです。**
-func TestAgentEmptyFilterProducesNoWhereClause(t *testing.T) {
+// 以前この検査は「条件が無いときは WHERE 句を出さない」ことを見ていました
+// （`WHERE` だけの文字列は構文エラーなので）。既定の条件が 1 つ増えたので、
+// **句が出ることと、引数を1つも消費しないことの両方**を見ます。
+// 引数を取る条件として書くと、以降の $n が全部ずれて一覧が丸ごと落ちます。
+func TestAgentEmptyFilterHidesRetiredAgents(t *testing.T) {
 	where, args := agentListWhere(AgentFilter{})
-	if where != "" {
-		t.Errorf("where = %q, want 空", where)
+	if where != "WHERE status != 'deleted'" {
+		t.Errorf("where = %q, want 退役端末だけを外す条件", where)
 	}
 	if len(args) != 0 {
-		t.Errorf("args = %v, want 空", args)
+		t.Errorf("args = %v, want 空（この条件は引数を取りません）", args)
 	}
 }
 
-// TestAgentFilter_EmptyFilterProducesNoClauses は空フィルターが条件なしになることを確認する
-func TestAgentFilter_EmptyFilterProducesNoClauses(t *testing.T) {
+// 退役端末を明示的に指定したときは、その条件が二重にならないこと。
+//
+// **既定の除外と `status = $1` が AND で並ぶと、`status=deleted` の絞り込みが
+// 必ず 0 件になります。**
+func TestAgentStatusFilterOverridesRetiredExclusion(t *testing.T) {
+	where, args := agentListWhere(AgentFilter{Status: "deleted"})
+	if strings.Contains(where, "!= 'deleted'") {
+		t.Errorf("既定の除外が残っています: %q", where)
+	}
+	if where != "WHERE status = $1" {
+		t.Errorf("where = %q, want status = $1", where)
+	}
+	if len(args) != 1 || args[0] != "deleted" {
+		t.Errorf("args = %v, want [deleted]", args)
+	}
+}
+
+// 検索と退役除外が同時に効くとき、プレースホルダの番号がずれないこと。
+func TestAgentSearchKeepsPlaceholderNumbersWithRetiredExclusion(t *testing.T) {
+	where, args := agentListWhere(AgentFilter{Search: "EC2AMAZ"})
+	if len(args) != 1 {
+		t.Fatalf("args = %v, want 1 件", args)
+	}
+	if !strings.Contains(where, "$1") || strings.Contains(where, "$2") {
+		t.Errorf("プレースホルダの番号がずれています: %q", where)
+	}
+	if !strings.Contains(where, "status != 'deleted'") {
+		t.Errorf("退役除外が落ちています: %q", where)
+	}
+}
+
+// TestAgentFilter_EmptyFilterProducesOnlyRetiredExclusion は、空フィルターが
+// 退役端末の除外だけを生み、引数は1つも取らないことを確認する。
+func TestAgentFilter_EmptyFilterProducesOnlyRetiredExclusion(t *testing.T) {
 	clauses, args := buildAgentWhereConditions(AgentFilter{})
-	if len(clauses) != 0 {
-		t.Errorf("空フィルターは条件なしのはず: got %v", clauses)
+	if len(clauses) != 1 || clauses[0] != "status != 'deleted'" {
+		t.Errorf("空フィルターは退役除外だけのはず: got %v", clauses)
 	}
 	if len(args) != 0 {
 		t.Errorf("空フィルターは引数なしのはず: got %v", args)
@@ -122,8 +157,9 @@ func TestAgentFilter_EmptyFilterProducesNoClauses(t *testing.T) {
 // TestAgentFilter_OSTypeProducesClause はOSTypeフィルターが条件を生成することを確認する
 func TestAgentFilter_OSTypeProducesClause(t *testing.T) {
 	clauses, args := buildAgentWhereConditions(AgentFilter{OSType: "linux"})
-	if len(clauses) != 1 {
-		t.Fatalf("OSTypeフィルターは1条件のはず: got %v", clauses)
+	// os_type の条件 + 退役端末の除外。
+	if len(clauses) != 2 {
+		t.Fatalf("OSTypeフィルターは os_type + 退役除外の2条件のはず: got %v", clauses)
 	}
 	if !strings.Contains(clauses[0], "os_type") {
 		t.Errorf("条件に os_type が含まれるべき: %q", clauses[0])

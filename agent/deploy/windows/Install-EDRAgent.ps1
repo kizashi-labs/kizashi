@@ -141,7 +141,7 @@ id       = "$agentId"
 hostname = "$hostname"
 
 [server]
-url         = "$($ServerUrl ?? 'https://edr-server:9090')"
+url         = "$(if ($ServerUrl) { $ServerUrl } else { 'https://edr-server:9090' })"
 ca_cert     = "$($CertDir.Replace('\','\\'))\\ca.pem"
 client_cert = "$($CertDir.Replace('\','\\'))\\agent.crt"
 client_key  = "$($CertDir.Replace('\','\\'))\\agent.key"
@@ -160,10 +160,6 @@ local_buffer_size_mb     = 100
 max_events_per_second    = 1000
 monitored_paths          = ["C:\\Users", "C:\\Windows\\System32", "C:\\Program Files"]
 excluded_paths           = ["C:\\Windows\\WinSxS"]
-excluded_processes       = []
-
-[response]
-auto_response_enabled = true
 
 [logging]
 level       = "info"
@@ -227,10 +223,14 @@ if ($existingSvc) {
 # Set description
 sc.exe description $ServiceName $ServiceDesc | Out-Null
 
-# Configure failure actions: restart after 5s on first 2 failures, 30s thereafter
+# Configure failure actions: restart after 5s on first 2 failures, 30s thereafter.
+# `failure` alone only covers a crash. `failureflag 1` makes the SCM apply the
+# same actions when the service exits non-zero without reporting an error to the
+# SCM -- which is how the watchdog asks to be restarted after a self-update.
 sc.exe failure $ServiceName `
     reset= 86400 `
     actions= restart/5000/restart/5000/restart/30000 | Out-Null
+sc.exe failureflag $ServiceName 1 | Out-Null
 
 # Set service to restart on failure
 $svc = Get-Service -Name $ServiceName

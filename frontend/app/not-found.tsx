@@ -1,5 +1,6 @@
 'use client'
 
+import { inEdition } from '@/lib/edition'
 import Link from 'next/link'
 import { Shield, Home, Bell, Cpu, Search, Activity } from 'lucide-react'
 
@@ -25,7 +26,7 @@ export default function NotFound() {
 
         {/* Primary action */}
         <Link
-          href="/admin/dashboard"
+          href="/dashboard"
           className="inline-flex items-center gap-2 px-5 py-2.5 bg-red-600 hover:bg-red-500 text-white text-sm font-medium rounded-lg transition-colors mb-8"
         >
           <Home className="w-4 h-4" />
@@ -50,13 +51,13 @@ export default function NotFound() {
               <Cpu className="w-4 h-4 text-zinc-500 group-hover:text-zinc-300 transition-colors" />
               <span className="text-xs text-zinc-400 group-hover:text-zinc-200 transition-colors">エンドポイント</span>
             </Link>
-            <Link
+            {inEdition('threat_hunting') && <Link
               href="/threat-hunting"
               className="flex flex-col items-center gap-1.5 p-3 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-zinc-700 hover:bg-zinc-800 transition-all group"
             >
               <Search className="w-4 h-4 text-zinc-500 group-hover:text-zinc-300 transition-colors" />
               <span className="text-xs text-zinc-400 group-hover:text-zinc-200 transition-colors">脅威ハンティング</span>
-            </Link>
+            </Link>}
             <Link
               href="/status"
               className="flex flex-col items-center gap-1.5 p-3 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-zinc-700 hover:bg-zinc-800 transition-all group"

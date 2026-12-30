@@ -1,0 +1,15 @@
+{
+  "_comment": "サーバと端末で、ルールバンドルの版の計算が一致することを留める固定ベクタ。",
+  "_why": "版は中身の SHA-256 で、サーバ(server/internal/rulebundle)と端末(agent/internal/rulebundle)が別モジュールのため実装が 2 つある。片方の JSON のタグ順・項目の出し方が変われば版がずれ、端末は正しいバンドルを『版が違う』として捨てる。どちらの実装もこのベクタで自分を検査する。",
+  "_regenerate": "ここを変えるときは、両方の検査が同時に赤くなることを確かめること。",
+  "schema_version": 1,
+  "input": {
+    "generated_at": "2023-11-14T22:13:20Z",
+    "rules_in_input_order": [
+      {"name": "beta",  "content": "rule beta { condition: true }",   "severity": "high", "tags": ["t1", "t2"]},
+      {"name": "alpha", "content": "rule alpha { condition: false }", "severity": "low"}
+    ]
+  },
+  "expected_version": "2df671ca1964dffa9a578f21cee7f8f89d922d0e40783de6aad2a8759fcf580c",
+  "expected_marshalled": "{\"schema_version\":1,\"version\":\"2df671ca1964dffa9a578f21cee7f8f89d922d0e40783de6aad2a8759fcf580c\",\"generated_at\":\"2023-11-14T22:13:20Z\",\"yara\":[{\"name\":\"alpha\",\"content\":\"rule alpha { condition: false }\",\"severity\":\"low\"},{\"name\":\"beta\",\"content\":\"rule beta { condition: true }\",\"severity\":\"high\",\"tags\":[\"t1\",\"t2\"]}]}"
+}

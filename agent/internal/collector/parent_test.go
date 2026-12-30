@@ -17,7 +17,7 @@ import (
 // live-process lookup cannot cover and the one that matters.
 func TestAParentTheAgentSawIsNamedAfterItExits(t *testing.T) {
 	r := NewParentResolver()
-	r.Observe(4242, "winword.exe", `C:\Program Files\Microsoft Office\winword.exe`)
+	r.Observe(4242, 0, "winword.exe", `C:\Program Files\Microsoft Office\winword.exe`)
 
 	child := &ProcessEvent{PID: 4243, PPID: 4242, ProcessName: "powershell.exe"}
 	r.Fill(child)
@@ -72,7 +72,7 @@ func TestAnUnknownParentIsEmptyNotInvented(t *testing.T) {
 // init — would be given whatever happened to be stored there.
 func TestPidZeroIsNeverRecorded(t *testing.T) {
 	r := NewParentResolver()
-	r.Observe(0, "kernel", "/kernel")
+	r.Observe(0, 0, "kernel", "/kernel")
 
 	r.mu.RLock()
 	_, present := r.cache[0]
@@ -93,7 +93,7 @@ func TestPidZeroIsNeverRecorded(t *testing.T) {
 // only be less accurate than the kernel's own report.
 func TestACollectorSuppliedParentIsNotOverwritten(t *testing.T) {
 	r := NewParentResolver()
-	r.Observe(500, "wrong.exe", "/wrong.exe")
+	r.Observe(500, 0, "wrong.exe", "/wrong.exe")
 
 	child := &ProcessEvent{
 		PID: 501, PPID: 500, ProcessName: "sh",
@@ -115,7 +115,7 @@ func TestTheParentCacheIsBounded(t *testing.T) {
 	r.max = 8
 
 	for pid := uint32(1000); pid < 1100; pid++ {
-		r.Observe(pid, "p", "/p")
+		r.Observe(pid, 0, "p", "/p")
 	}
 
 	r.mu.RLock()
@@ -140,7 +140,7 @@ func TestTheParentCacheIsBounded(t *testing.T) {
 func TestReObservingAPidDoesNotGrowTheCache(t *testing.T) {
 	r := NewParentResolver()
 	for i := 0; i < 50; i++ {
-		r.Observe(777, "same", "/same")
+		r.Observe(777, 0, "same", "/same")
 	}
 	r.mu.RLock()
 	order := len(r.order)
@@ -173,7 +173,7 @@ func TestTheResolverIsSafeUnderConcurrency(t *testing.T) {
 	for w := 0; w < 4; w++ {
 		go func(base uint32) {
 			for i := uint32(0); i < 500; i++ {
-				r.Observe(base+i, "p", "/p")
+				r.Observe(base+i, 0, "p", "/p")
 				_, _ = r.Resolve(base + i)
 			}
 			done <- struct{}{}

@@ -5,8 +5,18 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "kizashi.componentLabels" (dict "root" . "component" "api") | nindent 4 }}
+{{- /*
+  CA（ca.crt / ca.key）は CERT_DIR に 1 組だけ置く。Secret を渡さないと Pod ごとの
+  emptyDir に**それぞれ別の CA を作る**ので、2 台以上では端末の証明書がどの Pod に
+  当たるかで通ったり落ちたりする。だから 2 台以上（HPA を含む）では Secret を必須にする。
+*/ -}}
+{{- if and (or (gt (int .Values.api.replicaCount) 1) .Values.api.autoscaling.enabled) (not .Values.api.ca.existingSecret) }}
+{{- fail "api を 2 台以上（または HPA）で動かすには api.ca.existingSecret（ca.crt と ca.key を持つ Secret）が要ります。無いと Pod ごとに別の CA を作ります" }}
+{{- end }}
 spec:
+  {{- if not .Values.api.autoscaling.enabled }}
   replicas: {{ .Values.api.replicaCount }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "kizashi.componentSelectorLabels" (dict "root" . "component" "api") | nindent 6 }}
@@ -33,6 +43,25 @@ spec:
       securityContext:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      initContainers:
+        # migrate の Job（pre-install / pre-upgrade の hook）が当て終わるまで待つ。
+        # `--no-hooks` で入れたときや Job が落ちたときに、古いスキーマで動き出さない。
+        - name: await-migrations
+          image: {{ include "kizashi.image" (dict "root" . "image" .Values.api.image) }}
+          imagePullPolicy: {{ .Values.api.image.pullPolicy }}
+          args: ["await-migrations"]
+          {{- with .Values.api.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "kizashi.dbSecretName" . }}
+                  key: {{ include "kizashi.dbSecretKey" . }}
+            - name: DATABASE_URL
+              value: {{ include "kizashi.databaseURL" . | quote }}
       containers:
         - name: api
           image: {{ include "kizashi.image" (dict "root" . "image" .Values.api.image) }}
@@ -45,21 +74,62 @@ spec:
             - name: http
               containerPort: {{ .Values.api.ports.http }}
               protocol: TCP
-            - name: grpc
-              containerPort: {{ .Values.api.ports.grpc }}
+            # CA の署名口（casigner）。ingestion だけが共有鍵で叩く。Ingress には出さない。
+            - name: ca-signer
+              containerPort: {{ .Values.api.ports.caSigner }}
               protocol: TCP
           env:
             # ---- Database ----
-            - name: DB_PASSWORD
+            - name: PGPASSWORD
               valueFrom:
                 secretKeyRef:
                   name: {{ include "kizashi.dbSecretName" . }}
                   key: {{ include "kizashi.dbSecretKey" . }}
             - name: DATABASE_URL
-              value: "postgres://{{ .Values.global.postgresql.user }}:$(DB_PASSWORD)@{{ .Values.global.postgresql.host }}:{{ .Values.global.postgresql.port }}/{{ .Values.global.postgresql.database }}?sslmode=require"
+              # ★**パスワードは DSN に埋めない。** 以前は Secret から
+              # DB_PASSWORD に入れ、それを `$(DB_PASSWORD)` で URL に
+              # 埋め直していた。pgconn は PGPASSWORD を環境から読み、
+              # DSN の設定で上書きする（pgx v5.12 の pgconn/config.go:436）
+              # ので、埋めずに環境変数のまま渡せば encode が要らない。
+              # 埋めると `@` はホスト名を壊し、`%XX` は黙って別の
+              # パスワードに復号される。固定は
+              # server/internal/dsn/pgpassword_test.go。
+              value: {{ include "kizashi.databaseURL" . | quote }}
+            # ---- migration ----
+            # ★**ここでは当てない。** api は複数台で動くので、起動時に当てると Pod が
+            # 同時に流す。当てるのは migrate の Job（migrate-job.yaml）。compose は
+            # api が 1 台なので true のまま（envcheck の TestK8sAndHelmFollowCompose が対で見る）。
+            - name: RUN_MIGRATIONS
+              value: "false"
+            # ingestion（edr_ingest）と detection（edr_detect）の DB パスワード。api は
+            # 起動のたびにこのファイルの値で ALTER ROLE する（provisionServiceRoles）。
+            - name: INGEST_DB_PASSWORD_FILE
+              value: /run/edr-signer/ingest-db-password
+            - name: DETECT_DB_PASSWORD_FILE
+              value: /run/edr-detect-db/detect-db-password
+            # 既定の ./backups は読み取り専用のルートに当たる（下の backups を指す）。
+            - name: BACKUP_DIR
+              value: /var/backups/db
+            # ---- CA ----
+            - name: CERT_DIR
+              value: /certs
+            - name: CA_SIGNER_TOKEN_FILE
+              value: /run/edr-signer/token
+            - name: CA_SIGNER_ADDR
+              value: {{ printf ":%v" .Values.api.ports.caSigner | quote }}
+            # ingestion と同じ値（api はここに無い名前のサーバ証明書を断る）。
+            - name: INGESTION_TLS_ENABLED
+              value: {{ .Values.ingestion.tls.enabled | quote }}
+            - name: INGESTION_TLS_HOSTS
+              value: {{ .Values.ingestion.tls.hosts | quote }}
             # ---- NATS ----
             - name: NATS_URL
               value: {{ include "kizashi.natsURL" . | quote }}
+            # commands.> に publish できるのは api だけ（deploy/nats/auth.conf）。
+            - name: NATS_USER
+              value: "api"
+            - name: NATS_PASSWORD_FILE
+              value: /run/secrets/nats/password
             # ---- JWT ----
             - name: JWT_SECRET
               valueFrom:
@@ -67,10 +137,12 @@ spec:
                   name: {{ include "kizashi.jwtSecretName" . }}
                   key: {{ include "kizashi.jwtSecretKey" . }}
             # ---- Ports ----
-            - name: HTTP_PORT
+            # cmd/api は getEnv("API_PORT", "8080") で待ち受ける。HTTP_PORT を
+            # 渡していた間は api.ports.http を変えても containerPort だけが
+            # 動き、プロセスは 8080 のまま待っていた（実測 2026-10-14）。
+            # GRPC_PORT は cmd/api に grpc.NewServer が 1 つも無いので外した。
+            - name: API_PORT
               value: {{ .Values.api.ports.http | quote }}
-            - name: GRPC_PORT
-              value: {{ .Values.api.ports.grpc | quote }}
             # ---- App config ----
             - name: APP_ENV
               value: "production"
@@ -88,8 +160,64 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: certs
+              mountPath: /certs
+              {{- if .Values.api.ca.existingSecret }}
+              readOnly: true
+              {{- end }}
+            - name: signer
+              mountPath: /run/edr-signer
+              readOnly: true
+            - name: detect-db
+              mountPath: /run/edr-detect-db
+              readOnly: true
+            - name: nats
+              mountPath: /run/secrets/nats
+              readOnly: true
+            # 配布物（イメージの /opt/edr/dist から起動時に展開する）と夜間の pg_dump。
+            # Pod ごとの置き場なので、署名済みの release.json や控えは残らない（台帳 P5-54）。
+            - name: downloads
+              mountPath: /downloads
+            - name: backups
+              mountPath: /var/backups/db
       volumes:
         - name: tmp
+          emptyDir: {}
+        - name: certs
+          {{- if .Values.api.ca.existingSecret }}
+          secret:
+            secretName: {{ .Values.api.ca.existingSecret }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+              - key: ca.key
+                path: ca.key
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: signer
+          secret:
+            secretName: {{ include "kizashi.secretName" . }}
+            items:
+              - key: ca-signer-token
+                path: token
+              - key: ingest-db-password
+                path: ingest-db-password
+        - name: detect-db
+          secret:
+            secretName: {{ include "kizashi.secretName" . }}
+            items:
+              - key: detect-db-password
+                path: detect-db-password
+        - name: nats
+          secret:
+            secretName: {{ include "kizashi.secretName" . }}
+            items:
+              - key: nats-api-password
+                path: password
+        - name: downloads
+          emptyDir: {}
+        - name: backups
           emptyDir: {}
       {{- with .Values.api.nodeSelector }}
       nodeSelector:

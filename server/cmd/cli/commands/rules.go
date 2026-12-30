@@ -158,6 +158,6 @@ func newRulesCmd() *cobra.Command {
 		},
 	}
 
-	cmd.AddCommand(listCmd, enableCmd, disableCmd, deleteCmd, exportCmd, importCmd)
+	cmd.AddCommand(listCmd, enableCmd, disableCmd, deleteCmd, exportCmd, importCmd, newRulesPublishCmd())
 	return cmd
 }

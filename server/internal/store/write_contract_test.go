@@ -93,7 +93,10 @@ func staticWrites(t *testing.T) (sites []writeSite, fragments int) {
 		if err != nil {
 			return nil
 		}
+		// 区切りは `/` に正規化します（台帳の鍵が `/`。Windows で
+		// `\` のままだと鍵が合わず、同じ項目を両方向で指摘します）。
 		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
 		src := string(b)
 		for _, loc := range writeLiteralRe.FindAllStringSubmatchIndex(src, -1) {
 			sql := strings.TrimSpace(src[loc[2]:loc[3]])

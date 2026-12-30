@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
   <rect width="512" height="512" rx="80" fill="#060d1a"/>
   <rect x="60" y="60" width="120" height="120" rx="20" fill="#e8002d"/>
-  <text x="120" y="145" font-family="Arial,sans-serif" font-size="80" font-weight="bold" fill="white" text-anchor="middle">V</text>
+  <text x="120" y="145" font-family="Arial,sans-serif" font-size="80" font-weight="bold" fill="white" text-anchor="middle">N</text>
   <rect x="220" y="60" width="232" height="15" rx="8" fill="#1e2d42"/>
   <rect x="220" y="95" width="180" height="15" rx="8" fill="#1e2d42"/>
   <rect x="220" y="130" width="200" height="15" rx="8" fill="#1e2d42"/>

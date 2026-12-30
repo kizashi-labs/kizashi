@@ -71,6 +71,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from mutate import Harness  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _anchors import raise_ceiling  # noqa: E402
+
 AE = 'server/internal/api/handlers/alert_enrichment_pipeline.go'
 CP = 'server/internal/cloud/poller.go'
 ES = 'server/internal/shipper/elasticsearch.go'
@@ -110,15 +113,15 @@ CASES = [
          '\t"cloud/poller.go:poll": "直したのに理由が残っています",\n\t// \n',
      '直した箇所の理由が一覧に残っても気づかなくなる（**次に同じ形が'
      '生えたときに黙って通ります**）'),
-    (AW, '\tconst returnExceptionCount = 41', '\tconst returnExceptionCount = 43',
-     '理由つきで外した件数を実測から引き離す'),
+    raise_ceiling(AW, 'returnExceptionCount', 999)
+    + ('理由つきで外した件数を実測から引き離す',),
 
     # ── 走査そのもの ─────────────────────────────────────────────────────
     (W, 'const reachableSlogErrorSites = 1', 'const reachableSlogErrorSites = 100',
      '件数を留めなくなる'),
-    (W, 'const reachableSlogWarnSites = 10', 'const reachableSlogWarnSites = 100',
+    (W, 'const reachableSlogWarnSites = 16', 'const reachableSlogWarnSites = 100',
      '`Warn` の件数を留めなくなる'),
-    (W, 'const silentErrorBranchSites = 19', 'const silentErrorBranchSites = 100',
+    (W, 'const silentErrorBranchSites = 18', 'const silentErrorBranchSites = 100',
      '**黙って捨てた error** の件数を留めなくなる'),
     (W, '\t\tcase *ast.CallExpr:\n\t\t\tsilent = false\n', '',
      '報告している分岐まで「黙っている」に数える（**`tick.Fail` を'
@@ -137,8 +140,8 @@ CASES = [
      '\t\tslog.Warn("クラウドイベントのNATS送信に失敗", "error", err)\n',
      '検知に届かなかったクラウドイベントが、`Warn` 止まりに戻る'),
     ('server/internal/reports/scheduler.go',
-     '\t\ttick.Fail(ctx, err, "scheduler: report generation failed", "id", r.ID)\n',
-     '\t\tslog.Warn("scheduler: report generation failed", "id", r.ID, "error", err)\n',
+     '\t\ttick.Fail(ctx, err, "scheduler: レポートを作れなかったので、この回は送りません", "id", r.ID)\n',
+     '\t\tslog.Warn("scheduler: レポートを作れなかったので、この回は送りません", "id", r.ID, "error", err)\n',
      'レポートを作れなかったことが、`Warn` 止まりに戻る'),
     (W, '\tif !ok || sel.Sel.Name != level {\n\t\treturn false\n\t}\n', '',
      '`slog` のどの段でも「ログ止まり」に数える（**`slog.Info` まで'

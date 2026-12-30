@@ -63,9 +63,36 @@ func readParentPID(handle windows.Handle) uint32 {
 	return uint32(ppid)
 }
 
+// RTL_USER_PROCESS_PARAMETERS の中の UNICODE_STRING の位置（64 ビット）。
+// 構造は公開されていない（winternl.h は大半を Reserved にしている）が、
+// 位置は Windows XP x64 以来変わっていない。
+const (
+	// CurrentDirectory.DosPath。CURDIR は UNICODE_STRING DosPath と HANDLE Handle で、
+	// DosPath が先頭に来る。
+	rtlParamsCurrentDirectoryOffset = 0x38
+	rtlParamsCommandLineOffset      = 0x70
+)
+
 // readCommandLine reads the process command line from its PEB via NtQueryInformationProcess.
 // Works for 64-bit processes on 64-bit Windows.
 func readCommandLine(handle windows.Handle) string {
+	return readProcessParametersString(handle, rtlParamsCommandLineOffset)
+}
+
+// readCurrentDirectory はプロセスの作業ディレクトリを PEB から読む（末尾は `\`）。
+// SigmaHQ の CurrentDirectory に当たる（台帳 P4-38）。読めなければ空を返す。
+//
+// コマンドラインと違い、作業ディレクトリは起動後に SetCurrentDirectory で
+// 変わる。**読んだ時点の値であって、起動時の値とは限らない。** 開くまでの
+// 数ミリ秒で変える LOLBIN はまず無いので、そのまま載せる。
+func readCurrentDirectory(handle windows.Handle) string {
+	return readProcessParametersString(handle, rtlParamsCurrentDirectoryOffset)
+}
+
+// readProcessParametersString は PEB の ProcessParameters から、off の位置にある
+// UNICODE_STRING を読む。handle には PROCESS_QUERY_INFORMATION と
+// PROCESS_VM_READ が要る。どの段で失敗しても空を返す。
+func readProcessParametersString(handle windows.Handle, off uintptr) string {
 	// PROCESS_BASIC_INFORMATION (64-bit): PebBaseAddress is at offset 8
 	var pbi [48]byte
 	var returnLen uint32
@@ -96,26 +123,25 @@ func readCommandLine(handle windows.Handle) string {
 		return ""
 	}
 
-	// Read CommandLine UNICODE_STRING from RTL_USER_PROCESS_PARAMETERS at offset 0x70
 	// UNICODE_STRING: Length(2) + MaxLength(2) + pad(4) + Buffer ptr(8) = 16 bytes
-	clBuf, ok := readProcessMemory(handle, ppAddr+0x70, 16)
+	usBuf, ok := readProcessMemory(handle, ppAddr+off, 16)
 	if !ok {
 		return ""
 	}
-	cmdLen := binary.LittleEndian.Uint16(clBuf[0:2])
-	cmdBuf := uintptr(binary.LittleEndian.Uint64(clBuf[8:16]))
-	if cmdLen == 0 || cmdBuf == 0 {
+	strLen := binary.LittleEndian.Uint16(usBuf[0:2])
+	strPtr := uintptr(binary.LittleEndian.Uint64(usBuf[8:16]))
+	if strLen == 0 || strPtr == 0 {
 		return ""
 	}
 
-	// Read the UTF-16 command line string
-	strBuf, ok := readProcessMemory(handle, cmdBuf, int(cmdLen))
+	// Read the UTF-16 string
+	strBuf, ok := readProcessMemory(handle, strPtr, int(strLen))
 	if !ok {
 		return ""
 	}
 
 	// Convert UTF-16LE to string
-	u16 := make([]uint16, cmdLen/2)
+	u16 := make([]uint16, strLen/2)
 	for i := range u16 {
 		u16[i] = binary.LittleEndian.Uint16(strBuf[i*2 : i*2+2])
 	}
@@ -397,8 +423,9 @@ func (c *WindowsProcessCollector) buildEvent(info winProcInfo, action string) co
 		evt.Hashes = computeHashes(fullPath)
 	}
 
-	// Read command line from PEB
+	// Read command line and working directory from PEB
 	evt.CommandLine = readCommandLine(handle)
+	evt.CurrentDirectory = readCurrentDirectory(handle)
 
 	var token windows.Token
 	if err := windows.OpenProcessToken(handle, windows.TOKEN_QUERY, &token); err == nil {

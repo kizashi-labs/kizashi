@@ -30,6 +30,24 @@ message ServerCommand {
   string command_id = 1;
   google.protobuf.Timestamp issued_at = 2;
 
+  // batches_received は、**このストリームで**サーバが受け取って処理し終えた
+  // EventBatch の累計数（B13）。agent は stream.Send の成功では通を手放さず、
+  // この数が届くまで手元に持ち、ストリームが切れたら退避へ戻す。
+  //
+  // 通の識別子ではなく累計数にしているのは、ストリームの中では順序が保たれる
+  // ため（HTTP/2 の 1 本のストリーム）。通の ID（EventBatch.sequence_id）は
+  // 送り直しの重なりを落とすのに使う。
+  //
+  // サーバが通を保存できなかった（DB に届かない）ときは、それ以降を数えずに
+  // ストリームを Unavailable で閉じる。累計数なので途中の 1 通だけを抜かせない。
+  //
+  // 送るのは、ストリームを開くときに agent が `x-edr-batch-ack: 1` の
+  // メタデータを付けたときだけ。サーバはそのとき同じキーを応答ヘッダに載せて
+  // 「返す」と知らせる。ヘッダが無ければ（古いサーバ）agent は従来どおり
+  // Send の成功で手放す。ack は command を持たない keepalive の形で運ぶので、
+  // 古い agent が受け取っても何も実行しない（そもそも古い agent には送らない）。
+  uint64 batches_received = 3;
+
   oneof command {
     ReloadConfigCommand     reload_config     = 10;
     IsolateCommand          isolate           = 11;
@@ -132,6 +150,38 @@ message EnrollRequest {
   string agent_version    = 5;
   repeated string ip_addresses = 6;
   string csr              = 7; // PEM-encoded Certificate Signing Request
+
+  // machine_id — the endpoint's stable machine fingerprint, hashed.
+  //
+  // **Why this exists:** a reinstall wipes the agent's config and certificate,
+  // so the endpoint can no longer present its old agent id and the server mints
+  // a new UUID. The same physical host then appears as several rows (measured
+  // 2026-11-23 on the verify EC2: three rows for one Windows box, each new row
+  // enrolled 18-35 seconds after the previous one stopped answering). The
+  // retired rows keep their alerts, which no reader shows any more.
+  //
+  // **This field links generations; it does NOT merge them.** The server records
+  // it and can report "earlier generations of this machine". Adopting the old
+  // agent id outright was considered and rejected: see the debt ledger P4-36.
+  //
+  // The value is the SHA-256 (lowercase hex) of the OS-provided machine id
+  // (Linux /etc/machine-id, Windows MachineGuid, macOS IOPlatformUUID), never
+  // the raw identifier. Empty when the agent could not read one, or when the
+  // agent predates this field — both are normal and must not fail enrollment.
+  string machine_id       = 8;
+
+  // ── 証明書の更新（enrollment_token が "renew:" のとき）だけ ──
+  // （8 は machine_id。#2099 が先に使ったので 9・10 にした。どちらもまだ配布前）
+  // 端末が**いまの鍵を持っていること**の証明。CA 署名口（api）が確かめるので、
+  // 取り込みサービスが乗っ取られても、他の端末の証明書は作れない
+  // （docs/design/証明書更新の所持証明.md）。古いエージェントは送らない。
+  //
+  // renewal_cert: いまのクライアント証明書（PEM）。
+  // renewal_proof: いまの秘密鍵による署名。対象は
+  //   "edr-renew-v1\n" + 端末 ID + "\n" + hex(SHA-256(更新トークン)) + "\n" + hex(SHA-256(新しい CSR の DER))
+  //   RSA は PKCS#1 v1.5 / SHA-256、ECDSA は ASN.1 / SHA-256、Ed25519 はそのまま。
+  string renewal_cert     = 9;
+  bytes  renewal_proof    = 10;
 }
 
 message EnrollResponse {
@@ -139,6 +189,10 @@ message EnrollResponse {
   string signed_cert      = 2; // PEM-encoded signed client certificate
   string ca_cert          = 3; // server CA cert for pinning
   AgentConfig initial_config = 4;
+  // agent_token is the per-agent secret the agent presents on its REST calls
+  // (X-Agent-Token header). The server keeps only its SHA-256; the agent stores
+  // it next to its config. Empty from servers that predate REST authentication.
+  string agent_token      = 5;
 }
 
 // ─── Heartbeat ────────────────────────────────────────────────

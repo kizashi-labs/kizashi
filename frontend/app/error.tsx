@@ -61,7 +61,7 @@ export default function Error({
             再試行
           </button>
           <Link
-            href="/admin/dashboard"
+            href="/dashboard"
             className="flex items-center gap-2 px-4 py-2.5 bg-red-600 hover:bg-red-500 text-white text-sm font-medium rounded-lg transition-colors"
           >
             <Home className="w-4 h-4" />

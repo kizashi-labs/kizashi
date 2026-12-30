@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -47,7 +49,21 @@ type LiveResponsePoller struct {
 }
 
 // StartLiveResponse begins a live response polling loop in the background.
-func StartLiveResponse(ctx context.Context, payload LiveResponseStartPayload) *LiveResponsePoller {
+//
+// serverURL は端末の設定（server.url）。payload の callback_url の origin
+// （scheme・host・port）がそれと一致しないときは、ポーリングを始めずに
+// エラーを返す（呼び手が記録する）。
+//
+// ★この検査が無いと、コマンドの経路（NATS の commands.<id>.live_response_start
+// → ingestion → gRPC）に 1 通差し込めた者が、callback_url を自分の HTTP サーバに
+// 向けるだけで、返した文字列を root／SYSTEM の sh -c・cmd.exe /C として全端末で
+// 実行させられた（2026-12-18 の見直し A1。NATS は無認証だった）。正規の
+// callback_url は api が LIVE_RESPONSE_CALLBACK_URL（未設定なら EDR_BASE_URL）から
+// 組むので、端末が登録したサーバと同じ origin になる。
+func StartLiveResponse(ctx context.Context, serverURL string, payload LiveResponseStartPayload) (*LiveResponsePoller, error) {
+	if err := CheckCallbackOrigin(serverURL, payload.CallbackURL); err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	p := &LiveResponsePoller{
 		payload: payload,
@@ -58,7 +74,61 @@ func StartLiveResponse(ctx context.Context, payload LiveResponseStartPayload) *L
 	}
 	go p.run(ctx)
 	slog.Info("ライブレスポンスセッション開始", "session", payload.SessionID)
-	return p
+	return p, nil
+}
+
+// CheckCallbackOrigin は callback_url の origin が serverURL と同じかを確かめる。
+//
+// 比べるのは scheme・host（大文字小文字を区別しない）・port（省略時は scheme の
+// 既定値）。パスは見ない（api は "<base>/api/v1" を渡す）。userinfo を含む URL、
+// http/https 以外の scheme、host の無い URL は拒否する。https の設定に対する
+// http の callback（格下げ）も origin が違うので拒否される。
+func CheckCallbackOrigin(serverURL, callbackURL string) error {
+	want, err := originOf(serverURL)
+	if err != nil {
+		return fmt.Errorf("server.url から origin を取れません（%q）: %w", serverURL, err)
+	}
+	got, err := originOf(callbackURL)
+	if err != nil {
+		return fmt.Errorf("callback_url を受け付けません（%q）: %w", callbackURL, err)
+	}
+	if got != want {
+		return fmt.Errorf("callback_url の origin %s が server.url の origin %s と一致しません", got, want)
+	}
+	return nil
+}
+
+func originOf(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", fmt.Errorf("空です")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", err
+	}
+	scheme := strings.ToLower(u.Scheme)
+	var defPort string
+	switch scheme {
+	case "https":
+		defPort = "443"
+	case "http":
+		defPort = "80"
+	default:
+		return "", fmt.Errorf("scheme %q は使えません（http/https のみ）", u.Scheme)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("userinfo を含む URL は使えません")
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return "", fmt.Errorf("host がありません")
+	}
+	port := u.Port()
+	if port == "" {
+		port = defPort
+	}
+	return scheme + "://" + net.JoinHostPort(host, port), nil
 }
 
 // Stop cancels the polling loop.
@@ -104,6 +174,14 @@ func (p *LiveResponsePoller) run(ctx context.Context) {
 	}
 }
 
+// authorize はセッションのトークンをヘッダに載せる（サーバの台帳 P1-30）。
+//
+// 以前は `?token=` で送っていて、URL は逆プロキシのアクセスログに残った。
+// Authorization ヘッダは Caddy が既定でログから伏せる。
+func (p *LiveResponsePoller) authorize(req *http.Request) {
+	req.Header.Set("Authorization", "Bearer "+p.payload.Token)
+}
+
 type pendingCommand struct {
 	ID    string `json:"id"`
 	Input string `json:"input"`
@@ -114,11 +192,12 @@ type pollResponse struct {
 }
 
 func (p *LiveResponsePoller) poll(ctx context.Context) ([]pendingCommand, error) {
-	url := fmt.Sprintf("%s/live-response/poll?token=%s", p.payload.CallbackURL, p.payload.Token)
+	url := p.payload.CallbackURL + "/live-response/poll"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
+	p.authorize(req)
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
@@ -206,13 +285,14 @@ func (p *LiveResponsePoller) report(ctx context.Context, cmdID, input, output st
 		"error":      hasError,
 	})
 
-	url := fmt.Sprintf("%s/live-response/output?token=%s", p.payload.CallbackURL, p.payload.Token)
+	url := p.payload.CallbackURL + "/live-response/output"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		slog.Warn("live response report: create request failed", "error", err)
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	p.authorize(req)
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {

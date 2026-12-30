@@ -25,6 +25,10 @@ type ProcessBlockRule struct {
 }
 
 // ProcessBlockRuleStore handles process_block_rules database operations.
+//
+// 規則はテナントのもの（migration 507）。どの操作もテナントを受け取って絞る。
+// 以前は scope='all' の規則が**全テナントの端末**に配られ、テナントの admin が
+// 他社の端末のプロセスを止める規則を書けた。
 type ProcessBlockRuleStore struct {
 	pool *pgxpool.Pool
 }
@@ -54,6 +58,7 @@ func scanProcessBlockRule(row pgx.Row) (*ProcessBlockRule, error) {
 
 // ProcessBlockRuleFilter holds optional filters for listing rules.
 type ProcessBlockRuleFilter struct {
+	TenantID string // 必須。空なら何も返さない
 	RuleType string
 	Scope    string
 	Enabled  *bool
@@ -70,9 +75,12 @@ func (s *ProcessBlockRuleStore) List(ctx context.Context, f ProcessBlockRuleFilt
 		f.Limit = 500
 	}
 
-	where := "WHERE 1=1"
-	args := []interface{}{}
-	idx := 1
+	if f.TenantID == "" {
+		return nil, 0, errTenantRequired
+	}
+	where := "WHERE tenant_id = $1::uuid"
+	args := []interface{}{f.TenantID}
+	idx := 2
 
 	if f.RuleType != "" {
 		where += fmt.Sprintf(" AND rule_type = $%d", idx)
@@ -124,10 +132,10 @@ func (s *ProcessBlockRuleStore) List(ctx context.Context, f ProcessBlockRuleFilt
 }
 
 // Get returns a single process block rule by ID.
-func (s *ProcessBlockRuleStore) Get(ctx context.Context, id string) (*ProcessBlockRule, error) {
+func (s *ProcessBlockRuleStore) Get(ctx context.Context, tenantID, id string) (*ProcessBlockRule, error) {
 	row := s.pool.QueryRow(ctx, fmt.Sprintf(
-		"SELECT %s FROM process_block_rules WHERE id = $1", processBlockSelectCols,
-	), id)
+		"SELECT %s FROM process_block_rules WHERE id = $1 AND tenant_id = $2::uuid", processBlockSelectCols,
+	), id, tenantID)
 	r, err := scanProcessBlockRule(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -140,6 +148,7 @@ func (s *ProcessBlockRuleStore) Get(ctx context.Context, id string) (*ProcessBlo
 
 // CreateProcessBlockRuleInput holds fields for creating a new rule.
 type CreateProcessBlockRuleInput struct {
+	TenantID    string // 必須
 	Name        string
 	ProcessName string
 	RuleType    string
@@ -152,6 +161,9 @@ type CreateProcessBlockRuleInput struct {
 
 // Create inserts a new process block rule and returns the created record.
 func (s *ProcessBlockRuleStore) Create(ctx context.Context, in CreateProcessBlockRuleInput) (*ProcessBlockRule, error) {
+	if in.TenantID == "" {
+		return nil, errTenantRequired
+	}
 	if in.RuleType == "" {
 		in.RuleType = "deny"
 	}
@@ -167,11 +179,11 @@ func (s *ProcessBlockRuleStore) Create(ctx context.Context, in CreateProcessBloc
 
 	row := s.pool.QueryRow(ctx, fmt.Sprintf(`
 		INSERT INTO process_block_rules
-			(name, process_name, rule_type, scope, scope_id, action, enabled, severity)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			(name, process_name, rule_type, scope, scope_id, action, enabled, severity, tenant_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::uuid)
 		RETURNING %s`, processBlockSelectCols),
 		in.Name, in.ProcessName, in.RuleType, in.Scope, in.ScopeID,
-		in.Action, in.Enabled, in.Severity,
+		in.Action, in.Enabled, in.Severity, in.TenantID,
 	)
 	r, err := scanProcessBlockRule(row)
 	if err != nil {
@@ -193,7 +205,7 @@ type UpdateProcessBlockRuleInput struct {
 }
 
 // Update modifies an existing process block rule and returns the updated record.
-func (s *ProcessBlockRuleStore) Update(ctx context.Context, id string, in UpdateProcessBlockRuleInput) (*ProcessBlockRule, error) {
+func (s *ProcessBlockRuleStore) Update(ctx context.Context, tenantID, id string, in UpdateProcessBlockRuleInput) (*ProcessBlockRule, error) {
 	row := s.pool.QueryRow(ctx, fmt.Sprintf(`
 		UPDATE process_block_rules SET
 			name         = $2,
@@ -204,10 +216,10 @@ func (s *ProcessBlockRuleStore) Update(ctx context.Context, id string, in Update
 			action       = $7,
 			enabled      = $8,
 			severity     = $9
-		WHERE id = $1
+		WHERE id = $1 AND tenant_id = $10::uuid
 		RETURNING %s`, processBlockSelectCols),
 		id, in.Name, in.ProcessName, in.RuleType, in.Scope, in.ScopeID,
-		in.Action, in.Enabled, in.Severity,
+		in.Action, in.Enabled, in.Severity, tenantID,
 	)
 	r, err := scanProcessBlockRule(row)
 	if err != nil {
@@ -220,8 +232,8 @@ func (s *ProcessBlockRuleStore) Update(ctx context.Context, id string, in Update
 }
 
 // Delete removes a process block rule by ID.
-func (s *ProcessBlockRuleStore) Delete(ctx context.Context, id string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM process_block_rules WHERE id = $1`, id)
+func (s *ProcessBlockRuleStore) Delete(ctx context.Context, tenantID, id string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM process_block_rules WHERE id = $1 AND tenant_id = $2::uuid`, id, tenantID)
 	if err != nil {
 		return fmt.Errorf("process_block_rules delete: %w", err)
 	}
@@ -232,11 +244,11 @@ func (s *ProcessBlockRuleStore) Delete(ctx context.Context, id string) error {
 }
 
 // Toggle flips the enabled state of a process block rule.
-func (s *ProcessBlockRuleStore) Toggle(ctx context.Context, id string) (*ProcessBlockRule, error) {
+func (s *ProcessBlockRuleStore) Toggle(ctx context.Context, tenantID, id string) (*ProcessBlockRule, error) {
 	row := s.pool.QueryRow(ctx, fmt.Sprintf(`
 		UPDATE process_block_rules SET enabled = NOT enabled
-		WHERE id = $1
-		RETURNING %s`, processBlockSelectCols), id)
+		WHERE id = $1 AND tenant_id = $2::uuid
+		RETURNING %s`, processBlockSelectCols), id, tenantID)
 	r, err := scanProcessBlockRule(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -254,10 +266,14 @@ func (s *ProcessBlockRuleStore) Toggle(ctx context.Context, id string) (*Process
 // Note: group-scoped rules (scope='group') require the caller to resolve which
 // group the agent belongs to and call ListForScope additionally. This method
 // covers the most common cases efficiently.
+//
+// 規則はその端末のテナントのものだけ。scope='all' は「そのテナントの全端末」で
+// あって、配備の全端末ではない。登録されていない agentID には何も返さない。
 func (s *ProcessBlockRuleStore) ListForAgent(ctx context.Context, agentID string) ([]*ProcessBlockRule, error) {
 	rows, err := s.pool.Query(ctx, fmt.Sprintf(`
 		SELECT %s FROM process_block_rules
 		WHERE enabled = true
+		  AND tenant_id = (SELECT tenant_id FROM agents WHERE id::text = $1)
 		  AND (
 		    scope = 'all'
 		    OR (scope = 'agent' AND scope_id = $1)

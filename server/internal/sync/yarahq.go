@@ -17,11 +17,15 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/edr-platform/server/internal/rulebundle"
+	"github.com/edr-platform/server/internal/safego"
 	"github.com/edr-platform/server/internal/store"
 )
 
@@ -50,7 +54,10 @@ var DefaultYARAPaths = []string{
 
 // Compiled regexes for YARA rule parsing.
 var (
-	reRuleName   = regexp.MustCompile(`(?m)^\s*rule\s+(\w+)(?:\s*:\s*[\w\s]+)?\s*\{`)
+	// 1: 修飾（private / global）、2: 名前。private rule もルールの始まりとして
+	// 数える（数えないと、前のルールの本文に連結されるか、先頭なら捨てられる）。
+	reRuleName   = regexp.MustCompile(`(?m)^\s*((?:(?:private|global)\s+)*)rule\s+(\w+)(?:\s*:\s*[\w\s]+)?\s*\{`)
+	reIdent      = regexp.MustCompile(`\w+`)
 	reRuleTags   = regexp.MustCompile(`(?m)^\s*rule\s+\w+\s*:\s*([\w\s]+)\s*\{`)
 	reMetaDesc   = regexp.MustCompile(`(?i)(?:description|desc)\s*=\s*"([^"]*)"`)
 	reMetaSev    = regexp.MustCompile(`(?i)severity\s*=\s*"([^"]*)"`)
@@ -171,22 +178,51 @@ func (s *YARAHQSyncer) Sync(ctx context.Context, autoEnable bool, paths []string
 
 	slog.Info("YARAルールファイルを発見しました", "count", len(targetFiles))
 
+	// 1. 全部取得する。2. まとめて切り出す（ファイルをまたぐ private rule を
+	// 引くため。parseYARAFiles）。3. 登録する。
 	sem := make(chan struct{}, fetchConcurrency)
 	var wg sync.WaitGroup
 
-	for _, path := range targetFiles {
+	fetched := make([]*yaraFile, len(targetFiles))
+	for i, path := range targetFiles {
 		if ctx.Err() != nil {
 			break
 		}
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(p string) {
+		i, p := i, path
+		safego.Go("sync.YARAHQSyncer.fetchFile", func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			s.processYARAFile(ctx, p, autoEnable)
-		}(path)
+			fetched[i] = s.fetchYARAFile(ctx, p)
+		})
 	}
 	wg.Wait()
+
+	files := make([]yaraFile, 0, len(fetched))
+	for _, f := range fetched {
+		if f != nil {
+			files = append(files, *f)
+		}
+	}
+	parsed := parseYARAFiles(files, autoEnable)
+
+	for i := range files {
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		path, rules := files[i].path, parsed[i]
+		safego.Go("sync.YARAHQSyncer.upsertFile", func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			s.upsertYARARules(ctx, path, rules)
+		})
+	}
+	wg.Wait()
+
+	s.disableWithdrawn(ctx, files, len(targetFiles))
 
 	st := s.Status()
 	slog.Info("Yara-Rules/community同期完了",
@@ -198,9 +234,36 @@ func (s *YARAHQSyncer) Sync(ctx context.Context, autoEnable bool, paths []string
 	return nil
 }
 
-// processYARAFile fetches a single .yar file, splits it into individual rules,
-// and upserts each rule into the DB.
-func (s *YARAHQSyncer) processYARAFile(ctx context.Context, path string, autoEnable bool) {
+// disableWithdrawn は、作者が注記にして取り下げたルールの、取り込み済みの行を
+// 無効にする（commentedOutRuleNames）。
+//
+// **取得できなかったファイルが 1 本でもあれば何もしない。** 生きたルールの
+// 一覧が欠けると、別のファイルで生きている同名のルールを「取り下げ」と読む。
+func (s *YARAHQSyncer) disableWithdrawn(ctx context.Context, files []yaraFile, want int) {
+	if len(files) != want || ctx.Err() != nil {
+		slog.Warn("取得できなかったファイルがあるので、取り下げられたルールの無効化を見送ります",
+			"fetched", len(files), "targets", want)
+		return
+	}
+	names := commentedOutRuleNames(files)
+	if len(names) == 0 || s.store == nil {
+		return
+	}
+	disabled, err := s.store.DisableWithdrawnImports(ctx, names)
+	if err != nil {
+		s.recordYARAError(fmt.Sprintf("取り下げられたルールを無効にできません: %v", err))
+		return
+	}
+	if len(disabled) > 0 {
+		// 黙って減らさない。画面の一覧でも無効として見える。
+		slog.Warn("作者が注記で取り下げたルールを無効にしました（取り込み済みの行が有効のまま残っていた）",
+			"count", len(disabled), "names", strings.Join(disabled, ","))
+	}
+}
+
+// fetchYARAFile fetches a single .yar file (nil when it could not be fetched;
+// the failure is recorded).
+func (s *YARAHQSyncer) fetchYARAFile(ctx context.Context, path string) *yaraFile {
 	rawURL := fmt.Sprintf(
 		"%s/%s/%s/%s/%s",
 		s.rawBase, yaraHQOwner, yaraHQRepo, yaraHQBranch, path,
@@ -209,10 +272,13 @@ func (s *YARAHQSyncer) processYARAFile(ctx context.Context, path string, autoEna
 	content, err := s.fetchRaw(ctx, rawURL)
 	if err != nil {
 		s.recordYARAError(fmt.Sprintf("%s: fetch failed: %v", path, err))
-		return
+		return nil
 	}
+	return &yaraFile{path: path, content: content}
+}
 
-	rules := parseYARARules(content, path, autoEnable)
+// upsertYARARules upserts the rules split out of one file into the DB.
+func (s *YARAHQSyncer) upsertYARARules(ctx context.Context, path string, rules []store.UpsertYARARuleInput) {
 	if len(rules) == 0 {
 		s.mu.Lock()
 		s.status.Skipped++
@@ -310,27 +376,83 @@ func (s *YARAHQSyncer) fetchRaw(ctx context.Context, url string) ([]byte, error)
 // parseYARARules splits a .yar file into individual rules and extracts metadata.
 // Each rule is returned as an UpsertYARARuleInput ready for DB upsert.
 func parseYARARules(content []byte, filePath string, autoEnable bool) []store.UpsertYARARuleInput {
+	return parseYARARulesShared(content, filePath, autoEnable, nil)
+}
+
+// yaraFile は同期で取得した .yar ファイル 1 本。
+type yaraFile struct {
+	path    string
+	content []byte
+}
+
+// parseYARAFiles は、取得したファイルをまとめて切り出す（結果は files と同じ並び）。
+//
+// **1 本ずつではなくまとめて読むのは、ファイルをまたぐ private rule のため。**
+// Yara-Rules/rules は複数のファイルで使う部品を malware/000_common_rules.yar に
+// まとめ（`private rule is__elf`）、本家はインデックスの include でそれを先に
+// 読ませる。1 本ずつ切り出すと参照する側の行に部品が無く、端末では「未定義の
+// ルール参照」で未評価になる（2026-12-07 の実測で Mirai_Okiru・TinyShell など 10 本）。
+func parseYARAFiles(files []yaraFile, autoEnable bool) [][]store.UpsertYARARuleInput {
+	shared := newSharedPrivates(files)
+	out := make([][]store.UpsertYARARuleInput, len(files))
+	for i, f := range files {
+		out[i] = parseYARARulesShared(f.content, f.path, autoEnable, shared)
+	}
+	return out
+}
+
+// parseYARARulesShared は parseYARARules に、他のファイルの private rule の索引
+// （nil なら使わない）を足したもの。
+func parseYARARulesShared(content []byte, filePath string, autoEnable bool, shared *sharedPrivates) []store.UpsertYARARuleInput {
 	text := string(content)
 
-	// Find all rule start positions
-	matches := reRuleName.FindAllStringSubmatchIndex(text, -1)
-	if len(matches) == 0 {
+	// ルールの見出しと本文の範囲（注記・文字列の中の見出しは数えない。ruleSpans）
+	spans := ruleSpans(text)
+	if len(spans) == 0 {
 		return nil
+	}
+
+	// まずファイルの中のルールを全部（private・global も）切り出す。
+	type parsedRule struct {
+		name     string
+		modifier string
+		body     string
+		m        []int
+	}
+	all := make([]parsedRule, 0, len(spans))
+	privates := privateRules{order: map[string]int{}, body: map[string]string{}}
+	for _, sp := range spans {
+		m := sp.m
+		// 本文は見出しからそのルールの閉じ括弧まで（ruleSpans）
+		r := parsedRule{
+			name:     text[m[4]:m[5]],
+			modifier: strings.ToLower(text[m[2]:m[3]]),
+			body:     text[m[0]:sp.end],
+			m:        m,
+		}
+		if strings.Contains(r.modifier, "private") && !strings.Contains(r.modifier, "global") {
+			privates.order[r.name] = len(all)
+			privates.body[r.name] = strings.TrimSpace(r.body)
+		}
+		all = append(all, r)
 	}
 
 	var results []store.UpsertYARARuleInput
 
-	for i, m := range matches {
-		name := text[m[2]:m[3]]
+	bodyOf := func(body string) string { return strings.TrimSpace(body) }
+	if inlinePrivateRules() {
+		bodyOf = func(body string) string { return withPrivateDeps(body, filePath, privates, shared) }
+	}
 
-		// Extract rule body: from this match start to next rule start (or end of file)
-		ruleStart := m[0]
-		ruleEnd := len(text)
-		if i+1 < len(matches) {
-			ruleEnd = matches[i+1][0]
+	for _, pr := range all {
+		// private rule は単独の行にしない（参照する側に載せる）。global rule は
+		// 一式に連結すると全ルールに効いてしまうので取り込まない。
+		if pr.modifier != "" {
+			continue
 		}
-		ruleBody := text[ruleStart:ruleEnd]
-
+		name := pr.name
+		m := pr.m
+		ruleBody := pr.body
 		// Extract meta block (between "meta:" and next section keyword)
 		desc := extractMeta(reMetaDesc, ruleBody)
 		if desc == "" {
@@ -346,16 +468,36 @@ func parseYARARules(content []byte, filePath string, autoEnable bool) []store.Up
 		}
 
 		// Extract YARA tags from rule declaration: rule Foo : tag1 tag2 {
-		tags := extractYARATags(text[m[0] : m[3]+1])
+		//
+		// 見出し全体（「{」まで）を渡す。以前は「rule 名前」と次の 1 文字だけを
+		// 渡していて、印は 1 つも DB に残らなかった（2026-12-07 に気づいた。
+		// 検証 EC2 の 11,850 本のうち見出しに印のある 8,128 本がすべて空）。
+		tags := importedTags(extractYARATags(text[m[0]:m[1]]))
+		// 印の無い情報用のルール（antidebug_antivm の anti_dbg・Check_VmTools …）は
+		// 場所で印を付ける。印は DB に残る（Upsert は印を消さない）ので、publish と
+		// 画面の「公開の状態」は印だけを見れば外せる（rulebundle.Select）。
+		if rulebundle.InformationalPath(filePath) && !hasTagFold(tags, rulebundle.InformationalTag) {
+			tags = append(tags, rulebundle.InformationalTag)
+		}
+		// 正規のファイルに広く当たると実測で分かったもの（場所と名前の組で決める）
+		if rulebundle.NoisyImport(filePath, name) && !hasTagFold(tags, rulebundle.NoisyTag) {
+			tags = append(tags, rulebundle.NoisyTag)
+		}
 
 		// autoEnable=true → 全ルールを有効化
 		// autoEnable=false → 推奨ルールのみ有効化（CVE・Webシェル・Critical）
+		// 配らない印のもの（情報用・誤検知が多い）は autoEnable でも有効にしない。
+		// 取り込みはする（画面で見られる）が、配布の側（rulebundle.Select）でも外す。
+		// 既に有効な行は Upsert が無効へ倒さないので、外すのは配布の側の仕事。
 		enabled := autoEnable || isRecommendedRule(filePath, name, sev)
+		if rulebundle.Undistributed(rulebundle.Rule{Name: name, Content: ruleBody, Tags: tags}) {
+			enabled = false
+		}
 
 		results = append(results, store.UpsertYARARuleInput{
 			Name:        name,
 			Description: desc,
-			Content:     strings.TrimSpace(ruleBody),
+			Content:     bodyOf(ruleBody),
 			Tags:        tags,
 			Enabled:     enabled,
 			Severity:    sev,
@@ -363,6 +505,309 @@ func parseYARARules(content []byte, filePath string, autoEnable bool) []store.Up
 		})
 	}
 	return results
+}
+
+// ruleSpans は、ファイルの中のルールの見出しと本文の範囲（注記・文字列・正規表現の
+// 外にある見出しだけ）を返す。
+//
+// **見出しの正規表現だけで切ると、注記で無効化されたルールの見出しでも切る。**
+// 公開ルールには `/* rule X { … } */` の形で無効化されたルールがある
+// （Yara-Rules/rules の 7 ディレクトリで 2026-12-08 に 29 か所）。以前はそこで切ったので、
+//
+//   - 直前のルールの本文が開いた `/*` で終わり（28 本）、
+//   - 無効化されたルールが、余った `*/` を抱えた行として取り込まれていた（29 本）。
+//
+// 端末は一式を 1 本の文字列に連結して読むので、開いた `/*` は一式の次の `*/` まで
+// **後ろの行を黙って注記にする**。依存順に並べた一式で SharedStrings がこれで消え、
+// 参照する LURK0・CCTV0 が未評価になった。
+//
+// 本文は見出しから**そのルールの閉じ括弧まで**にする（間の注記・import を次の
+// 見出しまで引きずらない）。行ごとに完結していれば、並べ替えても前後に効かない。
+type ruleSpan struct {
+	m   []int // reRuleName の一致（FindAllStringSubmatchIndex の 1 件）
+	end int   // 本文の終わり（閉じ括弧の次）
+}
+
+func ruleSpans(text string) []ruleSpan {
+	inert := inertMask(text)
+	var heads [][]int
+	for _, m := range reRuleName.FindAllStringSubmatchIndex(text, -1) {
+		// m[2] は修飾（無ければ rule）の位置。そこが注記・文字列の中なら見出しではない。
+		if inert[m[2]] {
+			continue
+		}
+		heads = append(heads, m)
+	}
+	out := make([]ruleSpan, 0, len(heads))
+	for i, m := range heads {
+		limit := len(text)
+		if i+1 < len(heads) {
+			limit = heads[i+1][0]
+		}
+		end := limit
+		for j := limit - 1; j >= m[1]; j-- {
+			if text[j] == '}' && !inert[j] {
+				end = j + 1
+				break
+			}
+		}
+		out = append(out, ruleSpan{m: m, end: end})
+	}
+	return out
+}
+
+// inertMask は、注記（// と /* */）・文字列（"…"）・正規表現（/…/）の中にある
+// バイトに true を立てる。閉じていない /* はファイルの終わりまで注記とみなす
+// （YARA もそう読む）。
+func inertMask(text string) []bool {
+	mask := make([]bool, len(text))
+	mark := func(from, to int) {
+		for k := from; k < to && k < len(mask); k++ {
+			mask[k] = true
+		}
+	}
+	n := len(text)
+	// 注記と空白を除いた直前の 2 字と、直前の字句が識別子ならその語
+	// （正規表現の始まりを決める。注記は飛ばす）。
+	var prev1, prev2 byte
+	prevWord := ""
+	sig := func(c byte) { prev2, prev1, prevWord = prev1, c, "" }
+	for i := 0; i < n; {
+		c := text[i]
+		switch {
+		case strings.HasPrefix(text[i:], "//"):
+			j := strings.IndexByte(text[i:], '\n')
+			if j < 0 {
+				j = n - i
+			}
+			mark(i, i+j)
+			i += j
+		case strings.HasPrefix(text[i:], "/*"):
+			j := strings.Index(text[i+2:], "*/")
+			end := n
+			if j >= 0 {
+				end = i + 2 + j + 2
+			}
+			mark(i, end)
+			i = end
+		case c == '"' || (c == '/' && (isAssign(prev1, prev2) || prevWord == "matches")):
+			// 文字列と正規表現。終わりはエスケープされていない同じ記号か、行の終わり。
+			// 正規表現が現れるのは文字列の定義の右辺（`$a = /…/`）と `matches` の
+			// 右辺だけなので、その直後の `/` だけを始まりとみなす（間の空白と注記は
+			// 数えない）。それ以外の `/` を正規表現として読むと、続く `//` 注記の中の
+			// `/*` を開いた注記と読み、後ろの見出しを全部隠す。
+			j := i + 1
+			for j < n && text[j] != c && text[j] != '\n' {
+				if text[j] == '\\' {
+					j++
+				}
+				j++
+			}
+			if j < n && text[j] == c {
+				j++
+			}
+			mark(i, j)
+			sig(c)
+			i = j
+		case c == '_' || (c|0x20 >= 'a' && c|0x20 <= 'z'):
+			// 識別子（キーワードを含む）。語として持つ（`matches` を見分ける）。
+			j := i + 1
+			for j < n && (text[j] == '_' || (text[j]|0x20 >= 'a' && text[j]|0x20 <= 'z') || (text[j] >= '0' && text[j] <= '9')) {
+				j++
+			}
+			sig(text[j-1])
+			prevWord = text[i:j]
+			i = j
+		default:
+			if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+				sig(c)
+			}
+			i++
+		}
+	}
+	return mask
+}
+
+// isAssign は、直前の 2 字が代入の `=`（`==` `!=` `<=` `>=` ではない）か。
+func isAssign(prev1, prev2 byte) bool {
+	return prev1 == '=' && prev2 != '=' && prev2 != '!' && prev2 != '<' && prev2 != '>'
+}
+
+// inlinePrivateRulesEnv は、参照する側の本文に private rule を載せるかのスイッチ。
+//
+// **既定は切。** 配られている端末の走査器（PR #2265 より前）は `private rule` を
+// 読んでも private の印を残さず、単独のルールとして一致を報告する。載せた部品が
+// 正規のファイルに一致すると、参照する側が一致しなくても部品の名前で鳴る
+// （Codex の指摘で再現: 部品が "benign"、本体が部品 and "malware" のとき、
+// "benign" だけのファイルで部品が報告される）。#2265 の走査器が端末に行き渡って
+// から 1 にする。切のあいだ、参照する側は本文だけで取り込む（端末では
+// 「未定義のルール参照」で未評価になる。以前の、先頭の private rule を捨てて
+// いた挙動と同じ）。
+const inlinePrivateRulesEnv = "EDR_YARA_INLINE_PRIVATE_RULES"
+
+func inlinePrivateRules() bool {
+	return os.Getenv(inlinePrivateRulesEnv) == "1"
+}
+
+// privateRules は 1 つのファイルの private rule（名前 → 本文・ファイル内の順）。
+type privateRules struct {
+	order map[string]int
+	body  map[string]string
+}
+
+// withPrivateDeps は、ルールが（推移的に）参照する private rule を、本文の前に
+// 定義が参照より先に来る順で載せる。
+//
+// **端末は一式を 1 本の文字列に連結して読み、先に定義されたルールしか参照
+// できない。** 一式は並べ替えるので、private rule を別の行にすると定義が
+// 参照より後ろに回りうる。参照する側の行に同梱すれば、行の中で定義が先に来る。
+// 同じ private rule を複数の行が参照すると一式の中に重複して載る（同じ本文
+// なので、端末は同じ本文の再定義として読み飛ばす）。
+//
+// 名前はまず同じファイルの private rule から探し、無ければ他のファイルの索引
+// （shared。nil なら探さない）から探す。他のファイルの部品がそのファイルの
+// 中の部品を参照していれば、それも（そのファイルの中で探して）載せる。
+// 載せる順は依存の後ろ順（参照先が先）で、依存の無いものはファイルの順。
+func withPrivateDeps(ruleBody, filePath string, p privateRules, shared *sharedPrivates) string {
+	body := strings.TrimSpace(ruleBody)
+	if len(p.body) == 0 && shared.empty() {
+		return body
+	}
+	type key struct{ path, name string }
+	privatesOf := func(path string) privateRules {
+		if path == filePath {
+			return p
+		}
+		return shared.files[path]
+	}
+	resolve := func(name, ctxPath string, ctx privateRules) (key, bool) {
+		if _, ok := ctx.body[name]; ok {
+			return key{ctxPath, name}, true
+		}
+		if path, ok := shared.resolve(name); ok {
+			return key{path, name}, true
+		}
+		return key{}, false
+	}
+	seen := map[key]bool{}
+	var order []key
+	var walk func(b, ctxPath string, ctx privateRules)
+	walk = func(b, ctxPath string, ctx privateRules) {
+		var refs []key
+		local := map[key]bool{}
+		for _, w := range conditionWords(b) {
+			k, ok := resolve(w, ctxPath, ctx)
+			if !ok || local[k] {
+				continue
+			}
+			local[k] = true
+			refs = append(refs, k)
+		}
+		// 依存の無いものはファイルの順に並ぶよう、ファイル・ファイルの中の順で辿る。
+		sort.Slice(refs, func(i, j int) bool {
+			if refs[i].path != refs[j].path {
+				return refs[i].path < refs[j].path
+			}
+			return privatesOf(refs[i].path).order[refs[i].name] < privatesOf(refs[j].path).order[refs[j].name]
+		})
+		// 「済み」は辿るときに付ける。集める段階で兄弟を全部済みにすると、
+		// 兄弟同士の依存（A が B を参照）を A の中で飛ばし、B が A より後ろに載る。
+		for _, k := range refs {
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			kp := privatesOf(k.path)
+			walk(kp.body[k.name], k.path, kp)
+			order = append(order, k)
+		}
+	}
+	walk(body, filePath, p)
+	if len(order) == 0 {
+		return body
+	}
+	parts := make([]string, 0, len(order)+1)
+	for _, k := range order {
+		parts = append(parts, privatesOf(k.path).body[k.name])
+	}
+	parts = append(parts, body)
+	return strings.Join(parts, "\n\n")
+}
+
+// conditionWords は本文の condition 節に現れる語を返す。
+func conditionWords(body string) []string {
+	i := strings.LastIndex(body, "condition:")
+	if i < 0 {
+		return nil
+	}
+	return reIdent.FindAllString(body[i+len("condition:"):], -1)
+}
+
+// sharedPrivates は、同期で取得した全ファイルの private rule の索引。
+type sharedPrivates struct {
+	files map[string]privateRules // パス → そのファイルの private rule
+	// 名前 → 定義しているパス（本文が 1 通りのときだけ）。本文の違う定義が
+	// 複数のファイルにある名前は入れない（どれが意図した部品か分からない）。
+	owner map[string]string
+}
+
+func newSharedPrivates(files []yaraFile) *sharedPrivates {
+	s := &sharedPrivates{files: map[string]privateRules{}, owner: map[string]string{}}
+	bodies := map[string]map[string]bool{}
+	paths := make([]string, 0, len(files))
+	for _, f := range files {
+		p := filePrivateRules(string(f.content))
+		if len(p.body) == 0 {
+			continue
+		}
+		s.files[f.path] = p
+		paths = append(paths, f.path)
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		for name, body := range s.files[path].body {
+			if bodies[name] == nil {
+				bodies[name] = map[string]bool{}
+				s.owner[name] = path // 同じ本文ならパスの若い方
+			}
+			bodies[name][body] = true
+		}
+	}
+	for name, bs := range bodies {
+		if len(bs) > 1 {
+			delete(s.owner, name)
+		}
+	}
+	return s
+}
+
+func (s *sharedPrivates) empty() bool { return s == nil || len(s.owner) == 0 }
+
+func (s *sharedPrivates) resolve(name string) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	path, ok := s.owner[name]
+	return path, ok
+}
+
+// filePrivateRules はファイルの private rule（global を除く）を切り出す。
+// parseYARARulesShared と同じ切り方。
+func filePrivateRules(text string) privateRules {
+	p := privateRules{order: map[string]int{}, body: map[string]string{}}
+	matches := reRuleName.FindAllStringSubmatchIndex(text, -1)
+	for i, m := range matches {
+		end := len(text)
+		if i+1 < len(matches) {
+			end = matches[i+1][0]
+		}
+		mod := strings.ToLower(text[m[2]:m[3]])
+		if strings.Contains(mod, "private") && !strings.Contains(mod, "global") {
+			p.order[text[m[4]:m[5]]] = i
+			p.body[text[m[4]:m[5]]] = strings.TrimSpace(text[m[0]:end])
+		}
+	}
+	return p
 }
 
 func extractMeta(re *regexp.Regexp, body string) string {
@@ -385,6 +830,79 @@ func extractYARATags(ruleHeader string) []string {
 		}
 	}
 	return tags
+}
+
+// operatorOnlyTags は運用者だけが付ける印。公開ルールの作者が見出しに書いても
+// 取り込まない。
+//
+//   - memory: 端末の常時のメモリ走査に載せてよい、という運用者の判断
+//     （agent/internal/rulebundle.MemoryTag。大小は問わない）。作者の `memory` は
+//     「メモリダンプ用」の意味で、純 Go の走査器で任意の実行可能メモリに当てて
+//     よいかは確かめられていない。公開ルールには 5 本あり（Cerberus・Ponmocup …）、
+//     2026-12-07 の検証 EC2 では 5 本とも有効だった。通すと次の同期と公開で
+//     黙って常時のメモリ走査に載る
+var operatorOnlyTags = map[string]bool{"memory": true}
+
+func hasTagFold(tags []string, want string) bool {
+	for _, t := range tags {
+		if strings.EqualFold(t, want) {
+			return true
+		}
+	}
+	return false
+}
+
+// commentedOutRuleNames は、取得したファイルの中で**注記の中にしか現れない**
+// ルールの名前を返す（作者が `/* rule X { … } */` の形で無効化したもの）。
+//
+// **取り込み直しても、こうしたルールの行は DB から消えない。** 同期は
+// 「切り出せたルールを upsert する」だけで、消えたルールには触らない。
+// 2026-12-08 の修正（ruleSpans）までは、注記の中の見出しでも切っていたので、
+// 無効化されたルールが行として取り込まれ、有効のまま残っていた。
+//
+// 実測（2026-12-09、公開中の一式 4b092f95）: そうした行が 5 本入っていた。
+// `maldoc_suspicious_strings`（作者の注記は「Commented because of High FP rate」。
+// CloseHandle・LoadLibrary などの API 名のどれか 1 つで一致する）と
+// `APT1_payloads`（cmd.exe・reg.exe・update.exe のどれか 1 つ）は、正規の
+// DLL の大半に一致していた。
+//
+// 同じ名前がどこかで生きたルールとして定義されていれば返さない（別のファイルの
+// 同名のルールを巻き込まない）。
+func commentedOutRuleNames(files []yaraFile) []string {
+	live := map[string]bool{}
+	commented := map[string]bool{}
+	for _, f := range files {
+		text := string(f.content)
+		inert := inertMask(text)
+		for _, m := range reRuleName.FindAllStringSubmatchIndex(text, -1) {
+			name := text[m[4]:m[5]]
+			if inert[m[2]] {
+				commented[name] = true
+			} else {
+				live[name] = true
+			}
+		}
+	}
+	out := make([]string, 0, len(commented))
+	for n := range commented {
+		if !live[n] {
+			out = append(out, n)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// importedTags は作者の印から、運用者だけが付ける印を除く。
+func importedTags(tags []string) []string {
+	out := make([]string, 0, len(tags))
+	for _, t := range tags {
+		if operatorOnlyTags[strings.ToLower(t)] {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
 }
 
 // InferCategory is the exported version of inferCategory for use outside this package.

@@ -94,3 +94,35 @@ func TestUserStatusCache_Invalidate_UnknownUser_NoPanic(t *testing.T) {
 	// キャッシュされていないユーザーの Invalidate はパニックしてはいけません。
 	c.Invalidate("never-cached")
 }
+
+// ─── AcceptsToken（パスワード変更より前のトークンを断る。台帳 P1-26）──────────
+
+func TestUserStatusCache_AcceptsToken_RejectsTokensIssuedBeforePasswordChange(t *testing.T) {
+	c := NewUserStatusCache(nil) // pool=nil: DB に行けば panic する＝キャッシュだけで答えている
+	changed := time.Now().Add(-10 * time.Minute)
+	c.mu.Store("u", &userStatusEntry{active: true, passwordChangedAt: changed, loadedAt: time.Now()})
+
+	if ok, _ := c.AcceptsToken(context.Background(), "u", changed.Add(-time.Hour)); ok {
+		t.Error("パスワードを変える 1 時間前に発行したトークンが通ります（乗っ取られたセッションが残る）")
+	}
+	if ok, reason := c.AcceptsToken(context.Background(), "u", changed.Add(time.Minute)); !ok {
+		t.Errorf("変えた後に発行したトークンが断られます: %s", reason)
+	}
+	// 変えた直後に本人へ返すトークン（同じ秒・時計のずれ 1 秒）は通す
+	if ok, reason := c.AcceptsToken(context.Background(), "u", changed.Truncate(time.Second).Add(-time.Second)); !ok {
+		t.Errorf("時計のずれの範囲で発行したトークンが断られます: %s", reason)
+	}
+}
+
+func TestUserStatusCache_AcceptsToken_NeverChangedAndInactive(t *testing.T) {
+	c := NewUserStatusCache(nil)
+	c.mu.Store("never", &userStatusEntry{active: true, loadedAt: time.Now()})
+	c.mu.Store("off", &userStatusEntry{active: false, loadedAt: time.Now()})
+
+	if ok, reason := c.AcceptsToken(context.Background(), "never", time.Now().Add(-23*time.Hour)); !ok {
+		t.Errorf("一度もパスワードを変えていない利用者の古いトークンが断られます: %s", reason)
+	}
+	if ok, _ := c.AcceptsToken(context.Background(), "off", time.Now()); ok {
+		t.Error("無効化した利用者のトークンが通ります")
+	}
+}

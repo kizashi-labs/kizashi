@@ -1,0 +1,77 @@
+# EDRBehavioralBaselineNotReady の単体検査。
+#
+# 健全なときはベースラインが入っているので、実機で「鳴らない」ことを見ても
+# 式が正しい証拠にならない。材料を合成して、鳴る側と鳴らない側の両方を固定する。
+rule_files:
+  - ../rules/edr-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ── 起動直後の作り直し中（＝正常。14 分ほど空） ──────────────────────
+  - interval: 1m
+    name: "起動から 1 時間たっていなければ鳴らない"
+    input_series:
+      - series: 'edr_behavioral_baseline_agents{job="edr-detection",instance="detection:8081"}'
+        values: '0+0x60'
+      - series: 'edr_behavioral_process_checks_without_baseline_total{job="edr-detection",instance="detection:8081"}'
+        values: '0+10x60'
+      - series: 'process_start_time_seconds{job="edr-detection",instance="detection:8081"}'
+        values: '0+0x60'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: EDRBehavioralBaselineNotReady
+        exp_alerts: []
+
+  # ── 起動から 2 時間たっても空で、イベントは届いている（＝本物） ─────
+  - interval: 1m
+    name: "1 時間を過ぎても空でイベントが届いていれば鳴る"
+    input_series:
+      - series: 'edr_behavioral_baseline_agents{job="edr-detection",instance="detection:8081"}'
+        values: '0+0x120'
+      - series: 'edr_behavioral_process_checks_without_baseline_total{job="edr-detection",instance="detection:8081"}'
+        values: '0+10x120'
+      - series: 'process_start_time_seconds{job="edr-detection",instance="detection:8081"}'
+        values: '-3600+0x120'
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: EDRBehavioralBaselineNotReady
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: detection
+              job: edr-detection
+              instance: detection:8081
+            exp_annotations:
+              summary: "行動ベースラインが空のまま、未知プロセスの検知が止まっています"
+              description: "detection（detection:8081）は起動から 1 時間以上たっても行動ベースラインを 1 台分も持っておらず、 届いたプロセス開始イベントを判定せずに通しています。ログの「行動ベースライン構築完了」が出ているか、 「ベースラインを構築できませんでした」「設定を読めないため」が出ていないかを見てください。\n"
+
+  # ── 端末が 1 台も無い新規の環境（判定の対象が無い） ──────────────────
+  - interval: 1m
+    name: "イベントが届いていなければ鳴らない"
+    input_series:
+      - series: 'edr_behavioral_baseline_agents{job="edr-detection",instance="detection:8081"}'
+        values: '0+0x120'
+      - series: 'edr_behavioral_process_checks_without_baseline_total{job="edr-detection",instance="detection:8081"}'
+        values: '0+0x120'
+      - series: 'process_start_time_seconds{job="edr-detection",instance="detection:8081"}'
+        values: '-3600+0x120'
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: EDRBehavioralBaselineNotReady
+        exp_alerts: []
+
+  # ── ベースラインがある（＝健全） ─────────────────────────────────────
+  - interval: 1m
+    name: "ベースラインがあれば鳴らない"
+    input_series:
+      - series: 'edr_behavioral_baseline_agents{job="edr-detection",instance="detection:8081"}'
+        values: '4+0x120'
+      - series: 'edr_behavioral_process_checks_without_baseline_total{job="edr-detection",instance="detection:8081"}'
+        values: '0+1x120'
+      - series: 'process_start_time_seconds{job="edr-detection",instance="detection:8081"}'
+        values: '-3600+0x120'
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: EDRBehavioralBaselineNotReady
+        exp_alerts: []

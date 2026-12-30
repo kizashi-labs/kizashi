@@ -4,6 +4,8 @@ import { useState, useMemo } from 'react'
 import Link from 'next/link'
 import { useQuery } from '@tanstack/react-query'
 import { apiFetch } from '@/lib/api'
+import { useContact } from '@/lib/useContact'
+import { SUPPORT_TICKETS_PATH } from '@/lib/supportTickets'
 import {
   HelpCircle,
   Search,
@@ -17,7 +19,6 @@ import {
   ChevronRight,
   ExternalLink,
   Mail,
-  Github,
   Info,
   BookOpen,
   Keyboard,
@@ -178,6 +179,7 @@ function FaqItem({ question, answer }: { question: string; answer: string }) {
 
 export default function HelpPage() {
   const [searchQuery, setSearchQuery] = useState('')
+  const { supportEmail } = useContact()
 
   const { data: healthData } = useQuery<HealthDetailed>({
     queryKey: ['health-detailed'],
@@ -387,25 +389,31 @@ export default function HelpPage() {
               サポート &amp; お問い合わせ
             </h3>
             <p className="text-xs text-[#7d92b0] leading-relaxed">
-              バグ報告・機能要望・技術的な質問はサポートチームまたは GitHub リポジトリへ。
+              {SUPPORT_TICKETS_PATH
+                ? 'バグ報告・機能要望・技術的な質問は、サポートチケットでお送りください。'
+                : supportEmail
+                  ? 'バグ報告・機能要望・技術的な質問は、下の宛先へお送りください。'
+                  : 'バグ報告・機能要望・技術的な質問は、この環境の管理者へご連絡ください。'}
             </p>
             <div className="space-y-2">
-              <a
-                href="mailto:support@kizashi-edr.example.com"
-                className="flex items-center gap-2 px-4 py-2 rounded-lg text-sm bg-[#070d19] border border-[#1e2d42] text-[#7d92b0] hover:border-[#e8002d]/40 hover:text-[#e2e8f4] transition-colors"
-              >
-                <Mail className="w-3.5 h-3.5 text-[#e8002d]" />
-                support@kizashi-edr.example.com
-              </a>
-              <a
-                href="https://github.com/your-org/kizashi-edr/issues"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="flex items-center gap-2 px-4 py-2 rounded-lg text-sm bg-[#070d19] border border-[#1e2d42] text-[#7d92b0] hover:border-[#7d92b0]/40 hover:text-[#e2e8f4] transition-colors"
-              >
-                <Github className="w-3.5 h-3.5" />
-                GitHub Issues
-              </a>
+              {SUPPORT_TICKETS_PATH && (
+                <Link
+                  href={SUPPORT_TICKETS_PATH}
+                  className="flex items-center gap-2 px-4 py-2 rounded-lg text-sm bg-[#070d19] border border-[#1e2d42] text-[#7d92b0] hover:border-[#e8002d]/40 hover:text-[#e2e8f4] transition-colors"
+                >
+                  <HelpCircle className="w-3.5 h-3.5 text-[#e8002d]" />
+                  サポートチケット
+                </Link>
+              )}
+              {supportEmail && (
+                <a
+                  href={`mailto:${supportEmail}`}
+                  className="flex items-center gap-2 px-4 py-2 rounded-lg text-sm bg-[#070d19] border border-[#1e2d42] text-[#7d92b0] hover:border-[#e8002d]/40 hover:text-[#e2e8f4] transition-colors"
+                >
+                  <Mail className="w-3.5 h-3.5 text-[#e8002d]" />
+                  {supportEmail}
+                </a>
+              )}
             </div>
           </div>
 

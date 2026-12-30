@@ -44,7 +44,7 @@ func TestNotificationHistoryStore_Stats_CountsRecentSends(t *testing.T) {
 	cleanup()
 	t.Cleanup(cleanup)
 
-	before, err := s.Stats(ctx, 7)
+	before, err := s.Stats(ctx, "00000000-0000-0000-0000-000000000001", 7)
 	if err != nil {
 		t.Fatalf("Stats (投入前): %v", err)
 	}
@@ -53,19 +53,19 @@ func TestNotificationHistoryStore_Stats_CountsRecentSends(t *testing.T) {
 
 	// 直近 7 日窓の中に sent 3 件 / failed 2 件。
 	if _, err := db.Pool().Exec(ctx, `
-		INSERT INTO notification_history (channel_name, channel_type, subject, body, status, sent_at)
-		SELECT $1, 'webhook', 'subj', 'body', 'sent', NOW() - INTERVAL '1 day'
+		INSERT INTO notification_history (channel_name, channel_type, subject, body, status, sent_at, tenant_id)
+		SELECT $1, 'webhook', 'subj', 'body', 'sent', NOW() - INTERVAL '1 day', '00000000-0000-0000-0000-000000000001'
 		FROM generate_series(1, 3)`, channel); err != nil {
 		t.Fatalf("seed sent: %v", err)
 	}
 	if _, err := db.Pool().Exec(ctx, `
-		INSERT INTO notification_history (channel_name, channel_type, subject, body, status, sent_at)
-		SELECT $1, 'webhook', 'subj', 'body', 'failed', NOW() - INTERVAL '2 days'
+		INSERT INTO notification_history (channel_name, channel_type, subject, body, status, sent_at, tenant_id)
+		SELECT $1, 'webhook', 'subj', 'body', 'failed', NOW() - INTERVAL '2 days', '00000000-0000-0000-0000-000000000001'
 		FROM generate_series(1, 2)`, channel); err != nil {
 		t.Fatalf("seed failed: %v", err)
 	}
 
-	after, err := s.Stats(ctx, 7)
+	after, err := s.Stats(ctx, "00000000-0000-0000-0000-000000000001", 7)
 	if err != nil {
 		t.Fatalf("Stats (投入後): %v", err)
 	}
@@ -102,7 +102,7 @@ func TestNotificationHistoryStore_Stats_ExcludesOutsideWindow(t *testing.T) {
 	cleanup()
 	t.Cleanup(cleanup)
 
-	before, err := s.Stats(ctx, 7)
+	before, err := s.Stats(ctx, "00000000-0000-0000-0000-000000000001", 7)
 	if err != nil {
 		t.Fatalf("Stats (投入前): %v", err)
 	}
@@ -110,12 +110,12 @@ func TestNotificationHistoryStore_Stats_ExcludesOutsideWindow(t *testing.T) {
 
 	// 30 日前 = 7 日窓の外。
 	if _, err := db.Pool().Exec(ctx, `
-		INSERT INTO notification_history (channel_name, channel_type, subject, body, status, sent_at)
-		VALUES ($1, 'webhook', 'subj', 'body', 'sent', NOW() - INTERVAL '30 days')`, channel); err != nil {
+		INSERT INTO notification_history (channel_name, channel_type, subject, body, status, sent_at, tenant_id)
+		VALUES ($1, 'webhook', 'subj', 'body', 'sent', NOW() - INTERVAL '30 days', '00000000-0000-0000-0000-000000000001')`, channel); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 
-	after, err := s.Stats(ctx, 7)
+	after, err := s.Stats(ctx, "00000000-0000-0000-0000-000000000001", 7)
 	if err != nil {
 		t.Fatalf("Stats (投入後): %v", err)
 	}
@@ -124,7 +124,7 @@ func TestNotificationHistoryStore_Stats_ExcludesOutsideWindow(t *testing.T) {
 	}
 
 	// 60 日窓なら拾う。
-	wide, err := s.Stats(ctx, 60)
+	wide, err := s.Stats(ctx, "00000000-0000-0000-0000-000000000001", 60)
 	if err != nil {
 		t.Fatalf("Stats(60d): %v", err)
 	}

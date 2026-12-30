@@ -1,0 +1,31 @@
+# 反映状態のずれ（作業ツリーの設定・api が読むルールパック・Prometheus が読むファイル・
+# サービスのイメージの世代）を測り、node-exporter の textfile に書く。
+# edr-drift-check.timer が 1 時間ごとに起こす。警報は edr-infra-alerts.yml の edr_drift。
+#
+# 持ち主・作業ツリー・出力先は install.sh が drop-in（edr-drift-check.service.d/repo.conf）に書く。
+[Unit]
+Description=EDR 反映状態のずれの検査（textfile に書く）
+Documentation=file:///usr/local/lib/edr/drift-textfile.sh
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+# 作業ツリーの git fetch（origin/main と比べる）と docker exec を使う。
+Environment=EDR_REPO=/opt/edr-platform
+Environment=EDR_DRIFT_OUT=/var/lib/edr-drift/edr_drift.prom
+# カーネル監査が有効か（audit の netlink を直に読む。auditctl は起動しない ——
+# 起動すると自分の EDR の「Security Tooling Enumeration」を毎時鳴らす。読むには
+# CAP_AUDIT_CONTROL が要る）。`+` でこの 1 行だけ root で、
+# `-` で失敗しても本体は走らせる（失敗は時刻が進まないので EDRAuditCheckStale が拾う）。
+# 2026-10-16 の systemd 更新で journald が監査を切り、/srv/downloads の見張りが
+# 32 日無記録だった（scripts/audit-textfile.sh の注記）。
+ExecStartPre=-+/bin/bash /usr/local/lib/edr/audit-textfile.sh /var/lib/edr-drift/edr_audit.prom edr_dist
+# 配布ディレクトリの警報（P1-19）を変更記録と監査に照合する。監査の記録を読むので root。
+# 説明のつかない警報があれば EDRDistAlertUnexplained が鳴る（scripts/dist-reconcile-textfile.sh）。
+ExecStartPre=-+/bin/bash /usr/local/lib/edr/dist-reconcile-textfile.sh /var/lib/edr-drift/edr_dist_reconcile.prom
+ExecStart=/bin/bash /usr/local/lib/edr/drift-textfile.sh ${EDR_DRIFT_OUT}
+UMask=0022
+NoNewPrivileges=yes
+PrivateTmp=yes
+TimeoutStartSec=10min

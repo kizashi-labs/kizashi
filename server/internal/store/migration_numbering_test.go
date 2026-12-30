@@ -32,9 +32,25 @@ import (
 // many of these are not idempotent (a bare ALTER TABLE ... ADD CONSTRAINT fails
 // on the second pass). Renaming them would break every existing deployment to
 // tidy up a naming convention. Not worth it; stopping the growth is.
+//
+// 562 joined later (2026-11-23): #2070 (562_edr_detect_role) and #2074
+// (562_threat_actor_attribution) were open at the same time, each passed the
+// cross-PR gate against a main that had neither, and both merged — main went
+// red on this test. Either may already be applied somewhere under its 562
+// name, so renaming it would re-run it there. They touch disjoint objects
+// (a DB role vs. threat_actors' columns and child tables), so the alphabetical
+// order between them is harmless.
+//
+// 598 joined the same way (2026-12-14): #2475 (598_edr_detect_reads_ai_optin)
+// and #2474 (598_incident_responders) were open together while the Actions
+// budget block kept the cross-PR gate from running, and both merged. Both are
+// already applied on the verify EC2 under their 598 names (08:29:03Z), so
+// renaming either would re-run it there. They touch disjoint objects (a column
+// GRANT on license_info vs. a new incident_responders table), so the
+// alphabetical order between them is harmless.
 var grandfatheredDuplicateMigrationNumbers = map[string]bool{
 	"029": true, "200": true, "315": true, "324": true, "325": true,
-	"329": true, "357": true,
+	"329": true, "357": true, "562": true, "598": true,
 }
 
 var migrationPrefixRe = regexp.MustCompile(`^(\d+)_`)

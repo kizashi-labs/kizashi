@@ -47,18 +47,6 @@ def workflow(job: str, timeout: int | None, timed_steps: int,
     return head + extra
 
 
-EBPF_RUN = """      - name: Commit binary to downloads/
-        run: |
-          # `git reset --hard` を挟む再試行でも消えるので、ループの中で作ります。
-          for i in 1 2 3 4 5; do
-            mkdir -p downloads
-            cp agent/x downloads/x
-            git commit -m x && break
-            git fetch origin main
-            git reset --hard origin/main
-          done
-"""
-
 LINT_RUN = """      - name: Validate
         run: |
           python3 - <<'PY'
@@ -103,7 +91,8 @@ jobs:
         run: python3 scripts/sync_guard_test.py
       - name: fetch
         run: |
-          curl --fail --silent --show-error --location \\
+          curl --fail --silent --show-error --location --http1.1 \\
+            --retry 5 --retry-delay 5 --retry-all-errors \\
             --header "Authorization: Bearer $GH_TOKEN" \\
             --header "Accept: application/vnd.github+json" \\
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$HEAD_SHA" \\
@@ -119,12 +108,9 @@ def build_clean(root: str) -> None:
           'name: L\non:\n  push:\njobs:\n  lint:\n'
           '    runs-on: ubuntu-latest\n    timeout-minutes: 10\n'
           '    steps:\n' + LINT_RUN)
-    write(root, '.github/workflows/agent-ebpf.yml',
-          workflow('build-ebpf', 20, G.STEP_TIMEOUT_FLOOR[
-              '.github/workflows/agent-ebpf.yml'], EBPF_RUN))
     write(root, G.GUARD_WORKFLOW, GUARD_YML)
     for rel, floor in G.STEP_TIMEOUT_FLOOR.items():
-        if rel.endswith('agent-ebpf.yml') or rel == G.GUARD_WORKFLOW:
+        if rel == G.GUARD_WORKFLOW:
             continue
         write(root, rel, workflow(os.path.basename(rel)[:-4], 30, floor))
     write(root, G.VERIFY, VERIFY_SH)
@@ -143,8 +129,7 @@ class GuardCase(unittest.TestCase):
     def problems(self) -> list[str]:
         tree = G.DirTree(self.root)
         out: list[str] = []
-        for fn in (G.job_timeouts, G.step_timeouts, G.ebpf_mkdir,
-                   G.guard_is_inert):
+        for fn in (G.job_timeouts, G.step_timeouts, G.guard_is_inert):
             out += fn(tree)
         out += G.markers(tree, G.WORKFLOW_LINT, G.WORKFLOW_LINT_MARKERS, '')
         out += G.markers(tree, G.VERIFY, G.VERIFY_MARKERS, '')
@@ -255,46 +240,8 @@ class TestTheRatchets(GuardCase):
 
     def test_all_sixteen_are_named(self):
         """**数ではなく名前で留めます。** 数だと入れ替わりが通ります。"""
-        self.assertEqual(len(G.RATCHETS), 10)
-        self.assertEqual(len(set(G.RATCHETS)), 10)
-
-
-class TestTheEbpfMkdir(GuardCase):
-    def _ebpf(self, run_body: str) -> None:
-        write(self.root, '.github/workflows/agent-ebpf.yml',
-              workflow('build-ebpf', 20, 1, run_body))
-
-    def test_a_removed_mkdir_fires(self):
-        self._ebpf(EBPF_RUN.replace('            mkdir -p downloads\n', ''))
-        self.assertFires('`mkdir -p downloads` が消えています')
-
-    def test_a_mkdir_outside_the_loop_fires(self):
-        """**ループの外に出すと、2 回目以降の cp が落ちます。**"""
-        body = EBPF_RUN.replace('            mkdir -p downloads\n', '')
-        body = body.replace('          for i in 1 2 3 4 5; do',
-                            '          mkdir -p downloads\n'
-                            '          for i in 1 2 3 4 5; do')
-        self._ebpf(body)
-        self.assertFires('再試行ループの外にあります')
-
-    def test_a_comment_naming_the_reset_does_not_fire(self):
-        """**注釈を数えると、直した場所ほど怒られます。**
-
-        ループの中に置いた理由を書いた注釈が `git reset --hard` に
-        触れているので、注釈行を飛ばさないと「reset のほうが先にある」と
-        読めます。作っている途中で実際にここで落ちました。
-        """
-        self.assertEqual(G.ebpf_mkdir(G.DirTree(self.root)), [])
-        with open(os.path.join(self.root, '.github/workflows/agent-ebpf.yml'),
-                  encoding='utf-8') as fh:
-            before_the_loop = fh.read().split('for i in')[0]
-        # 注釈が本当にループより前で reset に触れていること。**ここが
-        # 空だと、上の 1 行は何も確かめていません。**
-        self.assertIn('git reset --hard', before_the_loop)
-
-    def test_a_missing_step_fires(self):
-        self._ebpf('')
-        self.assertFires('の step がありません')
+        self.assertEqual(len(G.RATCHETS), 9)
+        self.assertEqual(len(set(G.RATCHETS)), 9)
 
 
 class TestTheGuardDoesNotRunPrCode(GuardCase):
@@ -430,7 +377,10 @@ class TestTheExitCode(GuardCase):
     def _main(self, root: str) -> int:
         argv, out = sys.argv, sys.stdout
         sys.argv = ['sync_guard.py', root]
-        sys.stdout = open(os.devnull, 'w')
+        # **encoding を省かない。** 省くと Windows では cp932 になり、
+        # 捨て先が devnull でも print が UnicodeEncodeError で落ちる
+        # —— 検査の中身は通っているのに ERROR になる (#1238)。
+        sys.stdout = open(os.devnull, 'w', encoding='utf-8')
         try:
             return G.main()
         finally:

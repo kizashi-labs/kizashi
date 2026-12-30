@@ -27,14 +27,20 @@ fi
 # -write-config is a no-op when the file already exists, so this is safe on
 # upgrade: the endpoint keeps its agent ID and therefore its dashboard identity
 # and history.
+#
+# mTLS is the default (debt P1-13): enroll.env must also carry ENROLLMENT_TOKEN
+# and EDR_CA_CERT_PATH (the platform CA, dropped by the MDM; EDR_CA_FINGERPRINT
+# optional). EDR_INGESTION_TLS=0 only for a server still running plaintext.
+# Passed as environment, not arguments: the token would show in `ps`.
 if [ -n "${SERVER_URL:-}" ]; then
-    "$AGENT_BIN" -write-config -config "$CONFIG_FILE" -server "$SERVER_URL" || true
+    EDR_ENROLLMENT_TOKEN="${ENROLLMENT_TOKEN:-}"     EDR_CA_CERT_PATH="${EDR_CA_CERT_PATH:-}"     EDR_CA_FINGERPRINT="${EDR_CA_FINGERPRINT:-}"     EDR_INGESTION_TLS="${EDR_INGESTION_TLS:-}"         "$AGENT_BIN" -write-config -config "$CONFIG_FILE" -server "$SERVER_URL" || true
 fi
 
 if [ ! -f "$CONFIG_FILE" ]; then
-    log "no SERVER_URL in ${ENROLL_ENV}; the agent is installed but NOT started."
-    log "write SERVER_URL=... to ${ENROLL_ENV}, then run:"
-    log "  sudo ${AGENT_BIN} -write-config -config ${CONFIG_FILE} -server <url>"
+    log "no agent.toml was written; the agent is installed but NOT started."
+    log "${ENROLL_ENV} needs SERVER_URL, ENROLLMENT_TOKEN and EDR_CA_CERT_PATH"
+    log "(or EDR_INGESTION_TLS=0 for a plaintext server). Then run:"
+    log "  sudo ${AGENT_BIN} -write-config -config ${CONFIG_FILE} -server <url>  (with those in the environment)"
     log "  sudo launchctl bootstrap system ${PLIST}"
     exit 0
 fi
@@ -43,6 +49,6 @@ chmod 0640 "$CONFIG_FILE" || true
 
 launchctl bootstrap system "$PLIST" 2>/dev/null \
     || launchctl load -w "$PLIST" 2>/dev/null \
-    || log "failed to load ${LABEL}; check /var/log/edr-agent-error.log"
+    || log "failed to load ${LABEL}; check /var/log/edr/agent-error.log"
 
 exit 0

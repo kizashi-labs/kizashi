@@ -1,0 +1,320 @@
+# Alertmanager — Prometheus のアラートを人に届けるところ
+#
+# これが無いあいだ、31本のアラートは評価されて、発火して、Prometheus の
+# 画面に赤く出て、**そこで終わっていました。** ルールを書くことと、
+# 誰かに届くことは別です。
+#
+# 宛先は環境変数で渡します。ここに直接書くと、リポジトリに宛先や
+# 秘密が入ります:
+#
+#   ALERT_EMAIL_TO            警報メールの宛先（既定の受け手 edr-email）
+#   SMTP_HOST / SMTP_PORT / SMTP_USERNAME / SMTP_PASSWORD / SMTP_FROM
+#                             メールの送り方（api と同じ値を使う）
+#   ALERT_SLACK_WEBHOOK_URL   Slack Incoming Webhook (任意。空なら Slack を外す)
+#   ALERT_WATCHDOG_URL        デッドマンスイッチの受け手 (任意。下の edr-watchdog)
+#   ALERT_PUSHOVER_USER_KEY   critical でオンコールを呼ぶ Pushover の宛先 (任意。下の edr-pushover)
+#   ALERT_PUSHOVER_TOKEN      同じく Pushover のアプリケーションのトークン
+#
+# PagerDuty の受け手は 2026-12-01 に外しました（台帳 P1-20）。試用の鍵で
+# 配線していて、期限（2026-11-26 ごろ）が切れたら外すと決めていたためです。
+# 戻すときは route の critical の枝（`continue: true` 付きでメールの枝の前）と
+# `pagerduty_configs` の受け手、compose の鍵の書き出しを一緒に戻すこと。
+#
+# **Alertmanager はこのファイルの中で環境変数を展開しません。** なので
+# 秘密は `*_file` サフィックス（api_url_file / url_file / auth_password_file）で
+# ファイルから読みます。
+#
+# ★**このファイルは雛形です（2026-12-04、台帳 P1-20）。** メールの `to`・
+# `from`・`smarthost` はファイルから読めないので、起動時に同じディレクトリの
+# `render.sh` が雛形の印へ値を差し込んだ写しを作り、Alertmanager はその写しを
+# 読みます。`# --- slack:begin` 〜 `end` と `# --- email:begin` 〜 `end` の
+# 区間は、宛先が未設定なら render.sh が丸ごと外します（起動ログで言う）。
+# **印と区間の行を書き換えるときは render.sh も見ること。**
+#
+# 2026-12-04 に Slack をやめ（無料期間の終了）、warning 以下はメールへ
+# 移しました。Slack の受け手は、製品として Slack を使う配備のために残してあります。
+#
+# ── 確かめたこと ──────────────────────────────────────────────────────
+# **本物の Alertmanager v0.27 にこの設定を読ませました。**
+# `scripts/check-alertmanager.sh` が3つを確かめます:
+#
+#   1. amtool check-config が受け付ける（フィールド名がスキーマに合う）
+#   2. 発火したアラートが receiver まで**届く** —— runbook_url ごと
+#   3. inhibit_rules が実際に**抑制する**（EDRApiDown が
+#      EDRHighAPIErrorRate を suppressed にする）
+#
+# docker は要りません。秘密もダミーで、宛先はスクリプトが立てる
+# ローカルの受け口に差し替わるので、外に出る通信は起きません。
+#
+# **構造検査（scripts/check_prometheus_rules.py）とは別のことを見ています。**
+# あちらは route が指す receiver の実在、inhibit_rules が指すアラート名の
+# 実在、秘密が直書きされていないことを YAML として見ます。
+# **どちらか片方では足りません** —— 構造が正しくても起動しないことは
+# あり、起動しても届かないことはあります。
+
+global:
+  resolve_timeout: 5m
+
+route:
+  # alertname と severity でまとめます。同じ原因で10台が同時に落ちたとき、
+  # 10通ではなく1通にするためです。
+  group_by: ['alertname', 'severity']
+  # 最初の通知までの待ち。関連するアラートが続けて発火するのを待って
+  # まとめます。
+  group_wait: 30s
+  # 同じグループに新しいアラートが増えたときの追加通知の間隔。
+  group_interval: 5m
+  # 解決していないアラートを再送する間隔。
+  repeat_interval: 4h
+  # 既定の受け手はメール。実際の振り分けは下の routes の末尾にある
+  # メールの枝が持ちます（理由はそこに書いた）。ここは Alertmanager が必ず
+  # 要求する受け皿です。メールが未設定で Slack だけの配備では、render.sh が
+  # この行を edr-slack に替えます（行末の注記が目印なので消さないこと）。
+  receiver: 'edr-email'  # 既定の受け手
+
+  routes:
+    # --- slack:begin（ALERT_SLACK_WEBHOOK_URL が空なら render.sh が外す）
+    # Slack を使う配備では、拍動（EDRWatchdog）以外をすべて Slack にも流します。
+    # `continue: true` なので、下の Pushover・メールの枝もそのまま通ります。
+    - matchers:
+        - alertname != "EDRWatchdog"
+      receiver: 'edr-slack'
+      continue: true
+      routes:
+        # critical は 1 時間ごとに再送（メールの枝と同じ理由）。
+        - matchers:
+            - severity = "critical"
+          repeat_interval: 1h
+    # --- slack:end
+
+    # critical はまず Pushover でオンコールを呼びます（2026-12-02、台帳 P1-20）。
+    #
+    # メールは人が見に行くもので、夜中に人を起こしません。**メールが落ちて
+    # いる間に critical が鳴ると、それを知らせる経路も同時に消えます。**
+    # Pushover はメールと独立した 2 本目の出口で、緊急（priority 2）で送るので、
+    # 端末のマナーモードを越えて、受け取った人が確認するまで鳴り続けます。
+    #
+    # `continue: true` でメールにも流します。オンコール以外が状況を
+    # 追えなくなるためです（PagerDuty の頃と同じ形）。
+    #
+    # ★**鍵（ALERT_PUSHOVER_*）が未設定なら、ここは毎回失敗します。**
+    # メールには流れるので通知そのものは失われませんが、オンコールは呼ばれず、
+    # alertmanager_notifications_failed_total{integration="pushover"} が
+    # 増えます。未設定は起動ログが言います（compose の alertmanager の
+    # entrypoint）。**黙って無効にはしません。**
+    #
+    # 2026-11-12〜11-26 は同じ位置に PagerDuty の試用の枝がありました。
+    - matchers:
+        - severity = "critical"
+      receiver: 'edr-pushover'
+      repeat_interval: 1h
+      continue: true
+
+    # --- email:begin（ALERT_EMAIL_TO が空なら render.sh が外す）
+    # critical はメールへも。1時間ごとに再送します。
+    #
+    # **repeat_interval を短くしているのは、critical が「落ちている」だから**
+    # です。4時間おきだと、夜中に落ちて朝まで1通しか来ません。
+    - matchers:
+        - severity = "critical"
+      receiver: 'edr-email'
+      repeat_interval: 1h
+    # --- email:end
+
+    # ★**デッドマンスイッチ。** メールにも Slack にも流しません
+    # (`continue` を付けないので、ここで止まります)。人に見せるものでは
+    # なく、**外部の受け手が「途絶えたこと」を測るための拍動**です。
+    #
+    # `repeat_interval` が受け手側の許容時間を決めます。5 分で送るので、
+    # 受け手は「15 分来なければ異常」程度に設定してください。
+    - matchers:
+        - alertname = "EDRWatchdog"
+      receiver: 'edr-watchdog'
+      group_wait: 0s
+      # ★**`group_interval` も下げないと 5 分になりません（実測）。**
+      #
+      # 親から `group_interval: 5m` を継承します。再送の判定はこの刻みで
+      # 行われるので、`repeat_interval` を同じ 5m にすると**次の刻みまで
+      # 待ち、実効は約 10 分**になります。
+      #
+      # 実測 (2026-09-11, 検証EC2、group_interval を継承したまま):
+      #
+      #     09:38  1 回目
+      #     09:48  2 回目   ← 10 分後
+      #
+      # 拍動の周期を読み違えると、**受け手の閾値が狭すぎて拍動自身が
+      # 誤報を出します。** 1 分に下げて測り直した結果:
+      #
+      #     09:55:29
+      #     10:01:29   +6分00秒
+      #     10:07:29   +6分00秒
+      #
+      # **実効 6 分**です（5 分経過後の最初の刻みになるため）。10 分から
+      # 6 分になり、かつ規則的になりました。**受け手の閾値は、この実測値を
+      # 見て決めてください** —— 設定値の `5m` ではありません。
+      group_interval: 1m
+      repeat_interval: 5m
+
+    # --- email:begin（ALERT_EMAIL_TO が空なら render.sh が外す）
+    # 残り（warning 以下）をすべてメールへ。
+    #
+    # ★**既定の受け手（route の receiver）に任せられません。** 上の Slack の枝は
+    # `continue: true` で全部に当たるので、子の route が 1 つでも当たった
+    # アラートは既定の受け手へ落ちません。この枝が無いと、Slack を使う配備では
+    # **warning がメールに 1 通も届きません**（2026-12-04、check-alertmanager.sh
+    # の email-and-slack で実測。critical だけが届いた）。
+    - matchers:
+        - alertname != "EDRWatchdog"
+      receiver: 'edr-email'
+    # --- email:end
+
+# 抑制。上位の障害が出ているあいだ、その結果でしかないアラートを黙らせます。
+#
+# API が落ちていれば、API のエラー率もレイテンシも当然おかしくなります。
+# 3通送っても、原因は1つです。
+inhibit_rules:
+  - source_matchers:
+      - alertname = "EDRApiDown"
+    target_matchers:
+      - alertname =~ "EDRHighAPIErrorRate|EDRAPIHighLatency|EDRApiHighRequestRate"
+    equal: ['environment']
+
+  # ディスク逼迫は critical 1 本 (EDRDiskSpaceLow, 80%) と warning 1 本
+  # (DiskSpaceLow, 70%) が同じファイルシステムを採点します。80% を超えると
+  # 両方が鳴るので、critical が出ている間 warning は抑えます。
+  #
+  # ★**閾値の順序が抑制の前提です。** warning が critical より高い閾値だと、
+  # 鳴る瞬間に必ず critical も鳴っており、warning は永久に抑制されて誰にも
+  # 届きません。2026-09-13 まで DiskSpaceLow が 85% (critical は 80%) で、
+  # まさにその状態でした。**warning を足すときは critical より低い閾値に。**
+  #
+  # PostgresDiskUsageHigh はこの一覧から外しました。同日に
+  # pg_database_size_bytes へ付け替えた結果、**ディスク逼迫とは別の事象**
+  # （DB 自身が容量を占めている）を指すようになったためです。実際、同日の
+  # 逼迫はビルドキャッシュ 43GB が原因で Postgres は無関係でした ——
+  # あれを抑制するのは、無関係な警告を消すことになります。
+  - source_matchers:
+      - alertname = "EDRDiskSpaceLow"
+    target_matchers:
+      - alertname = "DiskSpaceLow"
+    equal: ['environment']
+
+  - source_matchers:
+      - alertname = "PostgresDown"
+    target_matchers:
+      - alertname =~ "PostgresHighConnections|PostgresDiskUsageHigh"
+    equal: ['environment']
+
+  - source_matchers:
+      - alertname = "NATSDown"
+    target_matchers:
+      - alertname =~ "NATSSlowConsumers|EDRNATSQueueDepth|EDRDetectionConsumerLag.*"
+    equal: ['environment']
+
+  # critical が出ているアラートと同名の warning は送りません。
+  - source_matchers:
+      - severity = "critical"
+    target_matchers:
+      - severity = "warning"
+    equal: ['alertname', 'environment']
+
+receivers:
+  # --- email:begin（ALERT_EMAIL_TO が空なら render.sh が外す）
+  # ★**警報メール（2026-12-04 追加、台帳 P1-20）。** 既定の受け手。
+  #
+  # `__` で囲んだ印は render.sh が起動時に差し込みます（宛先をリポジトリに
+  # 書かないため）。パスワードだけはファイルで読みます。
+  #
+  # require_tls: 587 などでは STARTTLS を必須にします。465 は Alertmanager が
+  # 最初から TLS で繋ぎます。
+  - name: 'edr-email'
+    email_configs:
+      - to: '__ALERT_EMAIL_TO__'
+        from: '__ALERT_EMAIL_FROM__'
+        smarthost: '__SMTP_SMARTHOST__'
+        auth_username: '__SMTP_AUTH_USERNAME__'
+        auth_password_file: /etc/alertmanager/secrets/smtp_password
+        require_tls: true
+        send_resolved: true
+        headers:
+          Subject: '[EDR {{ .Status | toUpper }}{{ if eq .Status "firing" }}:{{ .Alerts.Firing | len }}{{ end }}] {{ .CommonLabels.alertname }} ({{ .CommonLabels.severity }})'
+        text: |
+          {{ range .Alerts -}}
+          {{ .Annotations.summary }}
+          {{ .Annotations.description }}
+          {{ if .Annotations.runbook_url }}手順: {{ .Annotations.runbook_url }}{{ end }}
+
+          {{ end }}
+  # --- email:end
+
+  # --- slack:begin（ALERT_SLACK_WEBHOOK_URL が空なら render.sh が外す）
+  - name: 'edr-slack'
+    slack_configs:
+      - api_url_file: /etc/alertmanager/secrets/slack_webhook_url
+        # **Alertmanager は設定ファイル内で環境変数を展開しません。**
+        # `${ALERT_SLACK_CHANNEL}` と書くと、その名前のチャンネルを
+        # 探しに行って失敗します。変えたいときはここを書き換えてください。
+        channel: '#alerts'
+        send_resolved: true
+        title: '[{{ .Status | toUpper }}{{ if eq .Status "firing" }}:{{ .Alerts.Firing | len }}{{ end }}] {{ .CommonLabels.alertname }}'
+        text: |
+          {{ range .Alerts -}}
+          *{{ .Annotations.summary }}*
+          {{ .Annotations.description }}
+          {{ if .Annotations.runbook_url }}手順: {{ .Annotations.runbook_url }}{{ end }}
+          {{ end }}
+  # --- slack:end
+
+  # ★**デッドマンスイッチの受け口（2026-09-11 追加）。**
+  #
+  # `EDRWatchdog` は常に発火し続けるルールで、ここを通って**外部**へ
+  # 送られます。**外部が「届かなくなったこと」に気づく**のが仕組みの全部です。
+  #
+  # なぜ要るか。2026-09-11 に発火が 20,402 件すべて捨てられていました
+  # (#1128 / #1132)。#1134 で `EDRAlertmanagerDown` と
+  # `EDRAlertDeliveryFailing` を足しましたが、**その 2 本も経路が死んでいれば
+  # 届きません。** 沈黙そのものを異常として扱えるのは、外側から見る形だけです。
+  #
+  # **`ALERT_WATCHDOG_URL` が未設定なら、armed ではありません。** そのときは
+  # webhook の送信が失敗し続けます:
+  #
+  #     alertmanager_notifications_failed_total{integration="webhook"}
+  #
+  # **黙って無効にしません。** 「置いてあるが繋がっていない」を無音にするのが、
+  # この repo が繰り返し踏んできた形です(rule_files の未マウント、
+  # alerting: のコメントアウト、compose に alertmanager が無い)。失敗が
+  # 数えられていることが「armed ではない」の正直な合図になります。
+  #
+  # デッドマンスイッチが不要なら、上の route から `EDRWatchdog` の枝を
+  # 外してください。**外したことは `check_prometheus_rules.py` が
+  # 「どこからも使われない receiver」として報告します。**
+  - name: 'edr-watchdog'
+    webhook_configs:
+      - url_file: /etc/alertmanager/secrets/watchdog_url
+        # 解決通知は送りません。**このアラートは解決しません**(常に発火)。
+        send_resolved: false
+
+  # ★**オンコールの呼び出し（2026-12-02 追加、台帳 P1-20）。**
+  #
+  # 鍵は 2 つとも起動時に環境変数からファイルへ書かれます。**空でも
+  # Alertmanager は起動し、送るたびに失敗します**（上の route の注記）。
+  - name: 'edr-pushover'
+    pushover_configs:
+      - user_key_file: /etc/alertmanager/secrets/pushover_user_key
+        token_file: /etc/alertmanager/secrets/pushover_token
+        send_resolved: true
+        # 発火は緊急（2）: マナーモードを越え、確認されるまで retry ごとに
+        # 鳴り直し、expire で諦めます。解決は通常（0）で静かに送ります。
+        # **expire（1h）と route の repeat_interval（1h）を揃えてあるので、**
+        # 確認しないまま続いている critical は 1 時間ごとに呼び直されます。
+        priority: '{{ if eq .Status "firing" }}2{{ else }}0{{ end }}'
+        retry: 2m
+        expire: 1h
+        title: '[{{ .Status | toUpper }}{{ if eq .Status "firing" }}:{{ .Alerts.Firing | len }}{{ end }}] {{ .CommonLabels.alertname }}'
+        message: |
+          {{ range .Alerts -}}
+          {{ .Annotations.summary }}
+          {{ end }}
+        # 本文は短く、詳細は手順書へ。Pushover の本文は 1,024 文字で切れます。
+        url: '{{ (index .Alerts 0).Annotations.runbook_url }}'
+        url_title: '手順'

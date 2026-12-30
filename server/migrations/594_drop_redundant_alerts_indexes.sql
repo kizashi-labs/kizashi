@@ -1,0 +1,66 @@
+-- 594: alerts の索引のうち、同じ列で始まるより広い索引に覆われている 2 本を落とす（38 MB）。
+--
+-- 310（完全重複）・555（どの経路からも使えない）の続き。ここで落とすのは
+-- **前方一致で覆われる**もの —— 同じ先頭鍵を持つ、より広い索引が残るので、
+-- その列で絞る文は乗り換え先を必ず持つ。
+--
+--   落とす索引                       大きさ  乗り換え先（残る）
+--   idx_alerts_severity (severity)   23 MB   idx_alerts_severity_status (severity, status)
+--                                            idx_alerts_severity_created (severity DESC, created_at DESC)
+--   alerts_tenant_idx (tenant_id)    15 MB   idx_alerts_tenant_created (tenant_id, created_at DESC)
+--
+-- ── 測ったこと（検証 EC2、読むだけ。2026-12-11・12-14） ───────────────
+--
+--   統計の起点: pg_stat_database.stats_reset は空、pg_stat_bgwriter は
+--   2026-09-01。数字は約 100 日分の累積として読める。
+--
+--   alerts は 79.8 万行・本体 1,265 MB・索引 25 本 707 MB。更新 99.6 万回の
+--   うち HOT は 2.1 万回（2%）で、**ほぼすべての更新が 25 本全部を書き換える。**
+--   使わない索引の維持費は更新の回数に比例する。
+--
+--   idx_alerts_severity   走査 421 回。最後の走査は 2026-09-06 で、12-11 → 12-14
+--                         も 421 のまま。severity で絞る文（severity >= 9 など）は
+--                         既に idx_alerts_severity_status を選んでいる（EXPLAIN）。
+--                         `severity = 10 LIMIT 100` の形を投げるとこれを選ぶが
+--                         （2.7 ms）、その形の文は 3 か月走っていない。
+--   alerts_tenant_idx     走査 6,080 回（12-11 から +104）。単一テナントなので
+--                         tenant_id = $1 は全行に当たる（idx_tup_read 20 億）。
+--                         `SELECT COUNT(*) FROM alerts WHERE tenant_id = $1`
+--                         （pg_stat_statements で 39 回・平均 277 ms）が今は
+--                         これの Index Only Scan（温まって 76 ms・4,487 バッファ）。
+--                         落とすと乗り換え先はより大きい索引になる（下記）。
+--
+-- ★**落とした後の計画は、読むだけでは見られなかった。** hypopg は入っておらず、
+--   「トランザクションの中で落として EXPLAIN して戻す」は書き込み（alerts の
+--   排他ロック）なのでしていない。件数の文は idx_alerts_tenant_created
+--   （84 MB）か idx_alerts_stats_cover（58 MB、tenant_id を INCLUDE）の
+--   Index Only Scan に移る見込み。後者を通る形を投げた実測は 192 ms・30 万バッファ
+--   （hit）だった。呼ばれるのは 2 日で 39 回なので、維持費（更新のたびの索引の
+--   書き換え）の方が重いと判断した。反映後に EXPLAIN ANALYZE で確かめること。
+--
+-- ── ロック ───────────────────────────────────────────────────────────
+--
+--   マイグレーションは 1 ファイル＝1 トランザクションで流れる
+--   （internal/store/migrate.go）ので、`DROP INDEX CONCURRENTLY` は使えない
+--   （トランザクションの中では断られる）。素の DROP INDEX は alerts に
+--   ACCESS EXCLUSIVE を取る。落とすこと自体はカタログの更新とファイルの削除
+--   だけで一瞬だが、**alerts を読んでいる長い文があると、その終わりを待ち、
+--   待っている間は後ろに並んだ alerts の読み書きも止まる。** 取り込みは NATS に
+--   積まれるだけなので欠落はしない（467・587・589 と同じ扱い）。api の起動時に
+--   流れるので、長い集計が走っていない時間帯に入れ替えること。
+--
+-- ── 戻すとき ─────────────────────────────────────────────────────────
+--
+--   CREATE INDEX idx_alerts_severity ON alerts (severity);
+--   CREATE INDEX alerts_tenant_idx  ON alerts (tenant_id);
+--
+-- ── 残した候補（次の一歩） ───────────────────────────────────────────
+--
+--   idx_alerts_severity_created  55 MB・走査 3 回。alerts に
+--                                `ORDER BY severity DESC, created_at DESC` の文は無い
+--   alerts_status_severity_idx   21 MB。同じ列の部分索引
+--                                idx_alerts_status_severity（status <> 'resolved'）と重なる
+--   どちらも使える形の文があり得るので、落とす前に該当の文の EXPLAIN を取ること。
+
+DROP INDEX IF EXISTS idx_alerts_severity;
+DROP INDEX IF EXISTS alerts_tenant_idx;

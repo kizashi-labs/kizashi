@@ -1,0 +1,13 @@
+# 1 時間ごと。止まっていた間の分は起きたときに 1 回だけ取り返す（Persistent=true）。
+# 警報は「ずれが 6 時間続いた」と「検査が 3 時間走っていない」で鳴る。
+[Unit]
+Description=EDR 反映状態のずれを 1 時間ごとに測る
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=1h
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

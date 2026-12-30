@@ -4,14 +4,25 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/edr-platform/server/internal/agentstatus"
 )
 
 // ─── buildAlertWhere tests ───────────────────────────────────────────────────
 
 func TestBuildAlertWhere_NoFilters(t *testing.T) {
+	// ★**フィルターが無くても WHERE 句は空にならない。** 退役端末を除く述語を
+	// 無条件に足しているため（2026-11-20）。退役端末に紐づく open が 11,463 件
+	// あり、一覧・件数・集計の全部に出ていたので、**絞らない選択肢が無い**。
+	//
+	// 「空でないこと」だけに緩めない —— それでは**述語が何であっても通る**。
+	// 「退役端末の述語が在る」と「ほかの条件が足されていない」を分けて測る。
 	clause, args := buildAlertWhere(AlertFilter{})
-	if clause != "" {
-		t.Fatalf("フィルターなしはWHERE句なしのはず、got %q", clause)
+	if !strings.Contains(clause, agentstatus.AlertNotOfGoneAgentSQL) {
+		t.Fatalf("退役端末を除く述語がありません、got %q", clause)
+	}
+	if rest := whereBeyondGoneExclusion(clause); rest != "" {
+		t.Fatalf("フィルターなしなのに条件が足されています: %q（全体 %q）", rest, clause)
 	}
 	if len(args) != 0 {
 		t.Fatalf("引数なしのはず、got %v", args)
@@ -42,9 +53,13 @@ func TestBuildAlertWhere_SeverityOnly(t *testing.T) {
 }
 
 func TestBuildAlertWhere_ZeroSeverityIgnored(t *testing.T) {
+	// severity=0 は条件を足さない。**退役端末の述語だけが残る**（上記参照）。
 	clause, args := buildAlertWhere(AlertFilter{Severity: 0})
-	if clause != "" {
-		t.Fatalf("severity=0はフィルター対象外のはずです、got %q", clause)
+	if rest := whereBeyondGoneExclusion(clause); rest != "" {
+		t.Fatalf("severity=0はフィルター対象外のはずです: %q（全体 %q）", rest, clause)
+	}
+	if !strings.Contains(clause, agentstatus.AlertNotOfGoneAgentSQL) {
+		t.Fatalf("退役端末を除く述語がありません、got %q", clause)
 	}
 	if len(args) != 0 {
 		t.Fatalf("引数なしのはずです、got %v", args)
@@ -139,4 +154,17 @@ func TestBuildAlertWhere_AllFilters(t *testing.T) {
 	if len(args) != 7 {
 		t.Fatalf("引数が7つのはずです、got %d: %v", len(args), args)
 	}
+}
+
+// whereBeyondGoneExclusion は、WHERE 句から「退役端末を除く述語」を取り除いた
+// 残りを返す。フィルターが足した条件だけを見るため。
+//
+// ★**述語そのものが `AND` を含む**（`ag.id = al.agent_id AND ag.status IN …`）。
+// `strings.Count(clause, " AND ")` で条件の個数を数えると**述語の中の AND を
+// 拾って 1 個と出る** —— 最初はそれで 3 件落とした（2026-11-20）。
+// 「条件が足されていないこと」を測るなら、**述語を外してから**数える。
+func whereBeyondGoneExclusion(clause string) string {
+	rest := strings.Replace(clause, agentstatus.AlertNotOfGoneAgentSQL, "", 1)
+	rest = strings.TrimPrefix(strings.TrimSpace(rest), "WHERE")
+	return strings.TrimSpace(rest)
 }

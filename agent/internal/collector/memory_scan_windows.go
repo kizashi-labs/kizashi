@@ -10,6 +10,7 @@ package collector
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"time"
 	"unsafe"
@@ -53,7 +54,28 @@ var (
 	modkernel32           = syswin.NewLazySystemDLL("kernel32.dll")
 	procVirtualQueryEx    = modkernel32.NewProc("VirtualQueryEx")
 	procReadProcessMemory = modkernel32.NewProc("ReadProcessMemory")
+	// K32GetMappedFileNameW is the kernel32 export of psapi's GetMappedFileNameW
+	// (Windows 7+), so no extra DLL is loaded.
+	procGetMappedFileNameW = modkernel32.NewProc("K32GetMappedFileNameW")
 )
+
+// mappedFileName returns the file behind the image/mapping at addr in the process
+// behind h, as a device path (\Device\HarddiskVolume1\Windows\...\clr.dll), and
+// its lower-cased base name. Empty when the OS will not say (needs
+// PROCESS_QUERY_INFORMATION and PROCESS_VM_READ, which the scan already opens).
+func mappedFileName(h syswin.Handle, addr uintptr) (path, base string) {
+	buf := make([]uint16, syswin.MAX_PATH*2)
+	n, _, _ := procGetMappedFileNameW.Call(uintptr(h), addr, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if n == 0 {
+		return "", ""
+	}
+	path = syswin.UTF16ToString(buf[:n])
+	base = path
+	if i := strings.LastIndexAny(path, `\/`); i >= 0 {
+		base = path[i+1:]
+	}
+	return path, strings.ToLower(base)
+}
 
 func virtualQueryEx(h syswin.Handle, addr uintptr, mbi *memoryBasicInformation) bool {
 	r, _, _ := procVirtualQueryEx.Call(
@@ -116,25 +138,23 @@ func ScanSuspiciousMemory() []MemoryFinding {
 // processes cannot be opened at all, so they cost only a failed OpenProcess.
 func scanSuspiciousMemoryStats(scan func([]byte) []string) ([]MemoryFinding, MemoryScanStats) {
 	var st MemoryScanStats
-	procs := enumProcesses()
+	procs := enumProcessesFn()
 	st.ProcessesEnumerated = len(procs)
 	var findings []MemoryFinding
+	roots := currentWinTrustedRoots()
 	for _, p := range procs {
-		if isMemoryScanAllowlisted(strings.ToLower(p.name)) {
+		// The image name alone does not exempt a process: anyone can name a
+		// file chrome.exe. The executable's full path decides (see
+		// skipWindowsMemoryScan); the path is only looked up for processes
+		// whose name is on the allowlist, so the rest cost nothing extra.
+		if isMemoryScanAllowlisted(strings.ToLower(p.name)) &&
+			skipWindowsMemoryScan(p.name, processImagePathFn(p.pid), roots) {
 			st.SkippedAllowlisted++
 			continue
 		}
 		procStart := time.Now()
 		f, cost, skip := scanProcessMemoryStats(p.pid, p.name, scan)
-		switch skip {
-		case skipDenied:
-			// **開こうとして断られました。** この中は見ていません。
-			// SeDebugPrivilege の無い端末では、ここがほぼ全部です。
-			st.SkippedUnreadable++
-			continue
-		case skipGone:
-			// 走査するまでに終了していました。**正常です。**
-			st.SkippedGone++
+		if st.countSkip(skip) {
 			continue
 		}
 		st.observeProcess(int(p.pid), p.name, cost.regions, time.Since(procStart))
@@ -145,6 +165,26 @@ func scanSuspiciousMemoryStats(scan func([]byte) []string) ([]MemoryFinding, Mem
 	st.RawFindings = len(findings)
 	return findings, st
 }
+
+// processImagePathFn returns a process's executable path
+// (QueryFullProcessImageName), or "" when it cannot be read. A variable so the
+// tests can stand a real runtime's path in for a child process.
+var processImagePathFn = func(pid uint32) string {
+	_, image := lookupProcess(pid)
+	return image
+}
+
+// currentWinTrustedRoots reads the admin-only install directories from the
+// agent's own environment. The agent runs as a service, whose environment
+// comes from the machine-wide registry keys only an administrator can change.
+func currentWinTrustedRoots() winTrustedRoots {
+	return newWinTrustedRoots(os.Getenv("ProgramFiles"), os.Getenv("ProgramFiles(x86)"),
+		os.Getenv("ProgramW6432"), os.Getenv("SystemRoot"), os.Getenv("SystemDrive"))
+}
+
+// enumProcessesFn lists the processes to scan. A variable so a test can scan
+// only its own child instead of every process on the machine.
+var enumProcessesFn = enumProcesses
 
 type winProc struct {
 	pid  uint32
@@ -215,7 +255,12 @@ func scanProcessMemoryStats(pid uint32, name string, scan func([]byte) []string)
 			// 無い端末ではシステムプロセスがほぼ全部ここに来ます ——
 			// その中は見ていません。走査中に終了したプロセスと同じ数に
 			// 入れると、その区別がつかなくなります。
-			return nil, cost, classifySkip(err)
+			skip := classifyOpenProcessErr(err)
+			if skip == skipDenied && isProtectedProcess(pid) {
+				// OS の保護プロセス。SYSTEM でも開けないのが設計どおり。
+				skip = skipProtected
+			}
+			return nil, cost, skip
 		}
 	}
 	defer syswin.CloseHandle(h)
@@ -258,6 +303,14 @@ func scanProcessMemoryStats(pid uint32, name string, scan func([]byte) []string)
 			Unbacked:    unbacked,
 			RWX:         rwx,
 			Reason:      classifyRegion(rwx, unbacked),
+		}
+		if !unbacked {
+			if path, base := mappedFileName(h, mbi.BaseAddress); base != "" {
+				f.Module, f.ModulePath = base, path
+				if mbi.AllocationBase != 0 && mbi.BaseAddress >= mbi.AllocationBase {
+					f.ModuleOffset = fmt.Sprintf("0x%x", mbi.BaseAddress-mbi.AllocationBase)
+				}
+			}
 		}
 
 		// Content-scan the region with the CURATED in-memory ruleset. This is

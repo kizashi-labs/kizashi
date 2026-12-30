@@ -511,3 +511,127 @@ func countFindings(t *testing.T, pool *pgxpool.Pool, accountUUID, status string)
 	}
 	return n
 }
+
+// TestCSPMClaimScan は画面からの手動スキャン（POST /cloud/scan）の占有。
+//
+// 手動実行も ClaimNextScan と同じ条件で占有しないと、定期実行が掴んでいる
+// アカウントを二重に起動でき、Persist が競合して所見が点滅する。
+// 自分の行だけを id で触るので、共有 DB の他の試験の行には影響しない。
+func TestCSPMClaimScan(t *testing.T) {
+	db := cspmTestDB(t)
+	s := store.NewCSPMStore(db.Pool())
+	ctx := context.Background()
+
+	const roleARN = "arn:aws:iam::123456789012:role/KizashiCSPMReadOnly"
+	target := cspmTestAccount(t, db.Pool(), s)
+	if err := s.SetCredentials(ctx, target, roleARN, "ext-manual", []string{"ap-northeast-1"}); err != nil {
+		t.Fatalf("SetCredentials: %v", err)
+	}
+	noCreds := cspmTestAccount(t, db.Pool(), s)
+
+	// 候補には引受情報の無いアカウントも出る（理由を分けて答えるため）。
+	cands, err := s.ScanCandidates(ctx, "aws", "")
+	if err != nil {
+		t.Fatalf("ScanCandidates: %v", err)
+	}
+	got := map[string]bool{}
+	for _, c := range cands {
+		if c.AccountUUID == target || c.AccountUUID == noCreds {
+			got[c.AccountUUID] = c.HasCredentials
+		}
+	}
+	if has, ok := got[target]; !ok || !has {
+		t.Errorf("引受情報のあるアカウントが候補に無い／未登録扱い: %v", got)
+	}
+	if has, ok := got[noCreds]; !ok || has {
+		t.Errorf("引受情報の無いアカウントが候補に無い／登録済み扱い: %v", got)
+	}
+
+	// 引受情報の無いアカウントは掴まない。
+	if a, err := s.ClaimScan(ctx, noCreds, "", 30*time.Minute); err != nil || a != nil {
+		t.Errorf("引受情報の無いアカウントを掴んだ: %v, %v", a, err)
+	}
+
+	// 1 回目は掴め、引受情報が返る。前回完了からの間隔は見ない。
+	if _, err := db.Pool().Exec(ctx,
+		`UPDATE cspm_accounts SET last_scanned_at = NOW() WHERE id = $1::uuid`, target); err != nil {
+		t.Fatalf("last_scanned_at: %v", err)
+	}
+	a, err := s.ClaimScan(ctx, target, "", 30*time.Minute)
+	if err != nil || a == nil {
+		t.Fatalf("ClaimScan(1 回目) = %v, %v", a, err)
+	}
+	if a.RoleARN != roleARN || a.ExternalID != "ext-manual" || len(a.Regions) != 1 {
+		t.Errorf("引受情報が取れていない: %+v", a)
+	}
+	if st, _, started := scanStatusRow(t, db.Pool(), target); st != "scanning" || !started {
+		t.Errorf("scan_status = %q started=%v, want scanning/true", st, started)
+	}
+
+	// ここが本題。検査中のアカウントは、手動でも定期でも 2 回目を掴めない。
+	if again, err := s.ClaimScan(ctx, target, "", 30*time.Minute); err != nil || again != nil {
+		t.Errorf("検査中のアカウントを手動でもう一度掴めた: %v, %v", again, err)
+	}
+	if next, err := s.ClaimNextScan(ctx, 0, 30*time.Minute); err != nil {
+		t.Fatalf("ClaimNextScan: %v", err)
+	} else if next != nil && next.AccountUUID == target {
+		t.Error("手動で掴んだアカウントを定期実行が掴めた")
+	} else if next != nil {
+		// 他の試験の行を掴んでしまった分は戻す。
+		_ = s.SetScanStatus(ctx, next.AccountUUID, "idle", nil)
+	}
+
+	// 放置された占有は解放される。
+	if _, err := db.Pool().Exec(ctx, `
+		UPDATE cspm_accounts SET last_scan_started_at = NOW() - INTERVAL '2 hours'
+		 WHERE id = $1::uuid`, target); err != nil {
+		t.Fatalf("古い占有の作成: %v", err)
+	}
+	if stale, err := s.ClaimScan(ctx, target, "", 30*time.Minute); err != nil || stale == nil {
+		t.Errorf("放置された占有が解放されない: %v, %v", stale, err)
+	}
+
+	// テナントで切れること。cspm_accounts には RLS が無いので、別テナントの
+	// 管理者が押した手動スキャンがこの行を候補に出したり掴んだりしてはいけない。
+	const ownerTenant = "00000000-0000-0000-0000-000000000001" // migration 027 の既定テナント
+	otherTenant := uuidpkg.NewString()
+	if _, err := db.Pool().Exec(ctx, `
+		UPDATE cspm_accounts SET tenant_id = $2::uuid, scan_status = 'idle' WHERE id = $1::uuid`,
+		target, ownerTenant); err != nil {
+		t.Fatalf("tenant_id の設定: %v", err)
+	}
+	inScope := func(tenant string) bool {
+		t.Helper()
+		cs, err := s.ScanCandidates(ctx, "aws", tenant)
+		if err != nil {
+			t.Fatalf("ScanCandidates(%s): %v", tenant, err)
+		}
+		for _, c := range cs {
+			if c.AccountUUID == target {
+				return true
+			}
+		}
+		return false
+	}
+	if inScope(otherTenant) {
+		t.Error("別テナントの範囲にこのアカウントが出た")
+	}
+	if !inScope(ownerTenant) || !inScope("") {
+		t.Error("持ち主のテナント／全テナントの範囲にこのアカウントが出ない")
+	}
+	if a, err := s.ClaimScan(ctx, target, otherTenant, 30*time.Minute); err != nil || a != nil {
+		t.Errorf("別テナントの範囲で掴めた: %v, %v", a, err)
+	}
+	if a, err := s.ClaimScan(ctx, target, ownerTenant, 30*time.Minute); err != nil || a == nil {
+		t.Errorf("持ち主のテナントの範囲で掴めない: %v, %v", a, err)
+	}
+
+	// 無効化したアカウントは候補にも出ず、掴めない。
+	if _, err := db.Pool().Exec(ctx, `
+		UPDATE cspm_accounts SET enabled = false, scan_status = 'idle' WHERE id = $1::uuid`, target); err != nil {
+		t.Fatalf("無効化: %v", err)
+	}
+	if a, err := s.ClaimScan(ctx, target, "", 30*time.Minute); err != nil || a != nil {
+		t.Errorf("無効化したアカウントを掴んだ: %v, %v", a, err)
+	}
+}

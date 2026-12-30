@@ -26,9 +26,16 @@
 # （coverage.yml は ci.yml の server-test に畳んで廃止した。カバレッジの
 # 計測と下限判定は server の項に入っている。）
 #
-# なお scripts/ は ci.yml の「全ジョブを走らせる」条件に入れていない。
-# CI はこのディレクトリのものを実行しないので、触るたびに全部回すのは
-# 消費の無駄になるため。追従はこのコメントと相互参照で担保する。
+# なお scripts/ は ci.yml の `changes` が見る領域に入れていない。これは
+# 「**scripts/ を触っても他の領域（server / agent / frontend …）を走らせ
+# ない**」という意味で、消費を抑えるためである。
+#
+# **以前ここには「CI はこのディレクトリのものを実行しない」と書いてあった。
+# 誤りだった。** ci.yml の scripts-test（表示名 Mutation Harness）は `if`
+# 条件を持たず、`python3 scripts/*.py` を 20 本以上**毎 PR 実行している**。
+# この誤った根拠のせいで、このファイルは scripts-test を丸ごと写さないまま
+# 「1:1 の写し」と称していた（実測 2026-10-07: 起動されるもの 33 種のうち
+# 16 種が未カバー）。いまは下の「scripts-test の写し」で埋めている。
 #
 # ── 設計上の約束 ────────────────────────────────────────────────
 # 前提が足りない検査は **黙って飛ばさない**。必ず SKIP として理由つきで
@@ -160,7 +167,7 @@ detect_areas() {
   fi
   local out=""
   grep -qE '^agent/'                    <<<"$files" && out="$out agent"
-  grep -qE '^server/'                   <<<"$files" && out="$out server"
+  grep -qE '^server/|^rulepacks/'       <<<"$files" && out="$out server"  # rulepacks は server の試験が読む（ci.yml と同じ）
   grep -qE '^frontend/'                 <<<"$files" && out="$out frontend"
   grep -qE '^sdk/'                      <<<"$files" && out="$out sdk"
   grep -qE '^rules/|^server/migrations/' <<<"$files" && out="$out rules"
@@ -255,6 +262,11 @@ if problems:
 print("ワークフローファイルはすべて読み込み可能です")
 WFLINT
 
+  # ci-verdict が本当に全ジョブを needs に持っているか。**ここが 1 本
+  # 漏れると、そのジョブの失敗は「スキップは通ったではない」の判定を
+  # すり抜けます。** workflow-lint.yml にあるのに、ここには無かった。
+  run "ci-verdict の網羅" . python3 scripts/ci_verdict_covers_jobs.py
+
   # 表と実物の突き合わせ。上の節は**合計**しか見ないので、値が 1 つ
   # 書き換わっても通ります。**本流はこの表を写します** —— 古い行を
   # 写すと、その差だけ黙って落ちます。
@@ -292,6 +304,84 @@ if have python3; then
   run "ratchet-recalibrator" . python3 scripts/recalibrate_ratchets_test.py
 else
   skip "ratchet-recalibrator" "python3 が PATH にありません"
+fi
+
+# ── ci-local.sh の引き受け範囲 ───────────────────────────────────
+# ci.yml の scripts-test に同じステップを置いた（2026-10-07）。**あちらに
+# 足したらここにも置く**のが上の「追従の義務」なので、写しとして入れる。
+#
+# 判定の中身は「ci-local.sh の RUNS / SKIPS が ci.yml のステップを全部
+# 引き受けているか」。食い違うと ci-local.sh は走り出す前に止まるので、
+# **Actions が止まっている間の唯一のゲートが使えなくなる。** 実測で 5 件
+# 溜まっていたことがある（ci-verdict 2 本・arm64 eBPF 生成・scripts-test 2 本）。
+if have python3; then
+  run "ci-local の引き受け範囲" . python3 scripts/ci_local_covers_ci.py
+else
+  skip "ci-local の引き受け範囲" "python3 が PATH にありません"
+fi
+
+# ── ci.yml の scripts-test（表示名 Mutation Harness）の写し ───────
+# **このジョブは `if` 条件を持たない。毎 PR 走る。** だからここも領域に
+# 関係なく毎回走らせる（workflow-lint / sync-guard と同じ扱い）。
+#
+# 以前ここは丸ごと空いていた。理由として上に「CI はこのディレクトリの
+# ものを実行しない」と書いてあったが、**それが誤りだった**。
+#
+# 実測 (2026-10-07): 宣言された 5 ファイルが起動するもの 33 種のうち
+# 16 種がここに無く、その 15 種がこのジョブと license-notice の分だった。
+if ! have python3; then
+  skip "scripts-test" "python3 が PATH にありません"
+else
+  section "scripts-test（CI の Mutation Harness）"
+  run "変異ハーネス自身"          . python3 scripts/mutate_test.py
+  run "変異仕様が木を指す"        . python3 scripts/run_mutations.py --check
+  run "スキップ計上"              . python3 scripts/skip_report_test.py
+  run "server テストの shard 分け"  . python3 scripts/server_test_shard_test.py
+  run "go test の所要時間の集計"  . python3 scripts/go_test_timing_test.py
+  run "公開版の上限表"            . python3 scripts/ratchet_mirror_test.py
+  run ".env.example の網羅"       . python3 scripts/check_env_example.py
+  run "文書リンクの到達性"        . python3 scripts/check_doc_links.py
+  run "action の SHA 固定"        . python3 scripts/check_action_pins.py
+  run "移行番号レーダー自身"      . python3 scripts/migration_collision_radar_test.py
+  run "NOTICE 生成器自身"         . python3 scripts/gen_notice_test.py
+  run "EC2 変更記録自身"          . python3 scripts/edr_change_test.py
+  run "検証マーカー"              . python3 scripts/verify_marker_test.py
+  run "Prometheus ルール読み込み" . python3 scripts/check_prometheus_rules.py
+  run "Prometheus ルール判定自身" . python3 scripts/check_prometheus_rules_test.py
+
+  # Alertmanager のバイナリが要る 2 本。**無いまま走らせると途中で
+  # 「残りは走らせられません」と言って 1 で終わる**ので、前提で分ける。
+  if have alertmanager || [ -x ./alertmanager ]; then
+    run "Alertmanager 判定自身" . python3 scripts/check_alertmanager_test.py
+    run "Alertmanager 設定"     . bash scripts/check-alertmanager.sh
+  else
+    skip "Alertmanager 判定自身" "Alertmanager のバイナリが無い（scripts/check-alertmanager.sh を1度走らせると入る）"
+    skip "Alertmanager 設定"     "amtool と Alertmanager のバイナリが要る"
+  fi
+
+  # promtool のルール試験。deploy/prometheus/tests/ の全部を CI と同じ
+  # スクリプトで回す（試験の名前はここに書かない）。手元に promtool が
+  # 無ければスクリプトが docker のイメージで回す。
+  if have promtool || { have docker && docker info >/dev/null 2>&1; }; then
+    run "アラート規則の発火" . bash scripts/check-prometheus-rule-tests.sh
+  else
+    skip "アラート規則の発火" "promtool が無く、docker もデーモンに繋がらない（CI は prom/prometheus のイメージで回す）"
+  fi
+
+  run "変異が残っていない" . bash -c '[ ! -f .mutate-journal.json ] || { echo "変異が残ったまま:"; cat .mutate-journal.json; false; }'
+fi
+
+# ── ci.yml の license-notice の写し ──────────────────────────────
+# CI は先に go mod download / npm install を回している。前提が無いと
+# 「判定できない依存がある」で落ちるが、**それは NOTICE の問題ではない**。
+if ! have python3; then
+  skip "NOTICE の一致" "python3 が PATH にありません"
+elif ! have go; then
+  skip "NOTICE の一致" "go が PATH にありません"
+elif [ ! -d frontend/node_modules ]; then
+  skip "NOTICE の一致" "frontend/node_modules が無い（npm install が要る）"
+else
+  run "NOTICE の一致" . bash -c '(cd server && go mod download) && (cd agent && go mod download) && python3 scripts/gen_notice.py --check'
 fi
 
 # ── server ───────────────────────────────────────────────────────
@@ -385,7 +475,14 @@ if wants server; then
 
       gorun "go test (race, coverage)" server \
         env "TEST_DATABASE_URL=$TEST_DB_URL" ${NATS_ENV[@]+"${NATS_ENV[@]}"} \
-        go test -race -timeout 120s -coverprofile=coverage.out -covermode=atomic ./...
+        # **-timeout は package ごとに効きます。600s は ci.yml に合わせた値で、
+        # 遅いのを隠すための引き上げではありません。** ci.yml は 2026-08-13 に
+        # 120s では internal/store と internal/api/handlers が走り終わらない
+        # ことを実測して 600s にしています（120.855s / 120.122s、どちらも
+        # テストの途中で panic）。ここが 120s のまま取り残されていたので、
+        # **手元だけが打ち切られて赤くなっていました**（実測 2026-09-20:
+        # internal/store が 120.110s で打ち切り、600s なら 144s で通る）。
+        go test -race -timeout 600s -coverprofile=coverage.out -covermode=atomic ./...
 
       # ci.yml の「Synthetic injection E2E」。integration タグで上のユニット実行
       # から外してある別ステップで、作った event を本物の AlertPipeline に流して
@@ -528,8 +625,8 @@ $(git status --porcelain -- "server/migrations/*.sql" | awk "/^\\?\\?|^A/ {print
       backup_file="$(ls "$workdir"/edr_backup_*.dump.gz | head -1)"
       DATABASE_URL="$tmp_url" bash deploy/backup/restore.sh --force "$backup_file"
 
-      # restore.sh は pg_restore の非ゼロ終了を warn に落とすので、
-      # 実際の主張はここ。データが戻っていなければ落ちる。
+      # restore.sh は pg_restore のエラーと事後の検査の欠けを非 0 で返す
+      # （2026-12-19 まで warn に落としていた）。データの主張は引き続きここ。
       psql "$tmp_url" -t -A -c "SELECT val FROM backup_test WHERE id=1;" | grep -qx hello
       echo "リストア後のデータを確認しました。"'
   fi
@@ -660,7 +757,8 @@ if wants frontend; then
   else
     [ -d frontend/node_modules ] || run "npm install" frontend npm install --prefer-offline
     run "lint"            frontend npm run lint
-    run "型チェック"      frontend npx tsc --noEmit
+    # typegen を先に: ページの型を検める .next/types/validator.ts は next が作る（CI と同じ）
+    run "型チェック"      frontend sh -c 'npx next typegen && npx tsc --noEmit'
     run "mock guard"      frontend node scripts/check-mock-guards.mjs
     run "vitest (coverage)" frontend npm run test:coverage
     if [ "$MODE" = "full" ]; then
@@ -712,6 +810,34 @@ fi
 # 取り直しているので、版が一致するとは限らない点も明示しておく。
 if wants security; then
   section "security (secret / dependency scanning)"
+
+  # ── 配布バイナリそのもの ────────────────────────────────────
+  # shipped-binaries.yml の写し。**宣言ではなく出荷物**を測ります ——
+  # gen_notice.py が読むのは go.mod で、downloads/ に置かれているファイルの
+  # 中身ではありません。2026-09-01 は GPLv3 を含む古い prevention.exe が
+  # 巻き戻されて配られ続け、go.mod 側は緑のままでした。
+  #
+  # CI は週次 cron でしか走りません（`[skip ci]` 付きのコミットでは push
+  # トリガーが起動しないため）。**手元で回せるのはここだけです。**
+  if ! have python3; then
+    skip "配布バイナリの鮮度とライセンス" "python3 が PATH にありません"
+  elif ! have go; then
+    skip "配布バイナリの鮮度とライセンス" \
+      "go がありません（`go version -m` で build info を読みます）"
+  # 2026-12-15 から downloads/ に配布物は無い。配る手順（build-forced.sh）で焼いて測る。
+  elif ! have clang || ! have bpftool || [ ! -r /sys/kernel/btf/vmlinux ]; then
+    skip "配布バイナリの鮮度とライセンス" \
+      "強制版を焼く道具がありません（clang / bpftool / /sys/kernel/btf/vmlinux）。CI の Shipped Binaries が測ります"
+  else
+    forced_out="$(mktemp -d)"
+    run "強制版を焼く（build-forced.sh）" . \
+      bash scripts/release/build-forced.sh . "$forced_out"
+    run "配布バイナリの鮮度とライセンス" . \
+      python3 scripts/check_shipped_binaries.py --downloads "$forced_out"
+  fi
+  if have python3; then
+    run "配布バイナリ検査 自身" . python3 scripts/check_shipped_binaries_test.py
+  fi
 
   # ── gitleaks ────────────────────────────────────────────────
   # security.yml と同じ引数。--exit-code 1 なので、これは**本物のゲート**。
@@ -816,8 +942,10 @@ cat <<'NOTE'
   そもそもこのスクリプトの対象外（ローカルでは原理的に再現しない）:
     - Open PR collision radar の「他人の PR」の部分（GitHub API が要る）
       自分の枝が追加した番号と main の突き合わせは server の項で実行する。
-      落ちるのは「マージすると main が赤くなる」経路だけで、それは自分で
-      直せる側。他人の開いている PR 同士の衝突は main への push で出る。
+      開いている PR 全部との突き合わせは、gh があれば手元でも回せる:
+        python3 scripts/migration_collision_radar.py
+      （CI の radar と同じ判定。0=衝突なし 1=衝突あり 2=判定できない）
+      ここで自動で回さないのは、他人の PR の番号で自分の検証が赤くなるから。
     - macOS ESF のネイティブビルド（macOS ホストと EndpointSecurity SDK が要る）
       Linux では verify-prevention-build.yml を手動起動するしかない。
     - Playwright E2E（ci.yml ではなく integration.yml の夜間実行）

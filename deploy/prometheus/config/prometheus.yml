@@ -1,0 +1,153 @@
+global:
+  scrape_interval:     15s
+  evaluation_interval: 15s
+  external_labels:
+    environment: 'production'
+    service:     'edr-platform'
+
+# アラートルールファイル
+#
+# 中身は EDRApiDown / PostgresDown / NATSDown / EDRDetectionDown /
+# EDRIngestionPlaintext — いちばん基本的な「落ちている」「平文で動いている」
+# の検知です。以前これは `deploy/prometheus_alerts.yml` にあり、
+# `/etc/prometheus/alerts.yml` として**単一ファイルで**マウントされていました。
+#
+# ★**単一ファイルの bind mount は、中身が変わってもコンテナに届きません。**
+# Docker はファイルを inode で結びつけるので、`git checkout` がファイルを
+# 置き換える（＝新しい inode になる）と、**コンテナは古い実体を掴んだまま**に
+# なります。実測 (2026-11-09、検証EC2):
+#
+#	ホスト   inode 834237  mtime 2026-10-22  438 行（EDRIngestionPlaintext あり）
+#	コンテナ inode 828474  mtime 2026-09-15  414 行
+#	edr-prometheus  起動 2026-09-15T11:42Z  再起動 0 回
+#
+# 55 日ぶんの変更が届いておらず、**#1562 が 2026-10-20 に足した
+# EDRIngestionPlaintext（severity: critical、「取り込み口が平文で動いています」）は
+# 20 日間、一度も読み込まれていませんでした。** Prometheus は読み込んだ分を
+# health=ok と申告するので、画面からは健全に見えます。
+#
+# だから **rules/ ディレクトリへ移しました。** 同じディレクトリの 2 本は
+# ディレクトリごとマウントされていて、ずれていません（ディレクトリマウントは
+# 中のファイルが置き換わっても追随する）。単一ファイルマウントを増やさない
+# ことは scripts/check_prometheus_rules.py が見ています。
+#
+# マウントと参照がずれていないことも同じ検査が見ています。
+rule_files:
+  - /etc/prometheus/rules/edr-recording-rules.yml
+  - /etc/prometheus/rules/edr-alerts.yml
+  - /etc/prometheus/rules/edr-infra-alerts.yml
+
+# Alertmanager への接続
+#
+# ここがコメントのままだったあいだ、上の3ファイル30本は評価され、発火し、
+# Prometheus の画面に赤く出て、**そこで終わっていました。** ルールが在ること
+# と、誰かに届くことは別です。ファイルが在ることと読まれることが別だったのと
+# 同じ形が、1段上でもう一度ありました。
+#
+# alertmanager は docker-compose.monitoring.yml の monitoring ネットワークに
+# います。参照と実体がずれていないことは scripts/check_prometheus_rules.py が
+# 見ています。
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['alertmanager:9093']
+
+scrape_configs:
+  # ─── EDR API サービス ───────────────────────
+  - job_name: 'edr-api'
+    static_configs:
+      - targets: ['api:8080']
+    metrics_path: /metrics
+    scrape_interval: 15s
+
+  # ─── EDR 検知エンジン ─────────────────────
+  - job_name: 'edr-detection'
+    static_configs:
+      - targets: ['detection:8081']
+    metrics_path: /metrics
+    scrape_interval: 15s
+
+  # ─── EDR 収集サービス ─────────────────────
+  - job_name: 'edr-ingestion'
+    static_configs:
+      # **9091 は gRPC の口です。** そこに /metrics は無く、このターゲットは
+      # 恒久的に down でした（実測のエラーは
+      # `net/http: HTTP/1.x transport connection ...`）。ingestion は
+      # cmd/ingestion/main.go で METRICS_PORT（既定 8082）に別サーバを立てて
+      # います —— **メトリクスは出ていて、取りに行く先が違っただけ**です。
+      # 検証EC2 で 8082 を叩くと edr_* が 45 系列返りました。
+      - targets: ['ingestion:8082']
+    metrics_path: /metrics
+    scrape_interval: 15s
+
+  # ─── NATS メッセージング ──────────────────
+  #
+  # **`nats:8222/metrics` ではありません。** NATS サーバの監視ポートが返すのは
+  # /varz /connz /jsz などの JSON で、Prometheus 形式ではありません。実測すると
+  # /varz は 200、/metrics は **404** です。ここが `nats:8222` を向いていた間、
+  # この job のターゲットは恒久的に down で、EDRNATSQueueDepth が使う
+  # jetstream_* は一度も存在しませんでした —— **server-detect のコンシューマ
+  # ラグを見張る規則が、まさにその故障を見られない状態**でした。
+  #
+  # 変換は prometheus-nats-exporter が行います。job 名は 'nats' のままに
+  # してあります（規則の `{job="nats"}` が指しているのはこのラベルです）。
+  - job_name: 'nats'
+    static_configs:
+      - targets: ['nats-exporter:7777']
+    metrics_path: /metrics
+    scrape_interval: 30s
+
+  # ─── PostgreSQL / TimescaleDB ─────────────
+  #
+  # PostgresDown が見る `up{job="postgres"}` と、PostgresHighConnections が見る
+  # `pg_*` の出所です。**この job が無いあいだ、「データベースが落ちた」という
+  # 最も基本的な警報が発火できませんでした。**
+  - job_name: 'postgres'
+    static_configs:
+      - targets: ['postgres-exporter:9187']
+    metrics_path: /metrics
+    scrape_interval: 30s
+
+  # ─── ホスト資源（node_exporter）────────────
+  #
+  # EDRDiskSpaceLow / DiskSpaceLow / HighCPUUsage / HighMemoryUsage /
+  # PostgresDiskUsageHigh が使う node_* の出所です。**この job が無いあいだ、
+  # 5本とも読み込まれ、構文も通り、ゲートも緑で、永久に沈黙していました。**
+  # node-exporter は deploy/docker-compose.monitoring.yml に定義こそされて
+  # いましたが、この scrape_configs に無いので誰も読んでいません ——
+  # 「配備した」と「取り込んでいる」は別です。
+  #
+  # 検証EC2 は過去にディスク枯渇で SSH ごと落ちています。それを捕まえるはずの
+  # 規則が、この数行の不在で無効でした。
+  - job_name: 'node'
+    static_configs:
+      - targets: ['node-exporter:9100']
+    metrics_path: /metrics
+    scrape_interval: 30s
+
+  # ─── Alertmanager ────────────────────────
+  #
+  # ★**通知の経路そのものを測ります（2026-09-11 追加）。**
+  #
+  # 上の `alerting:` は alertmanager を**送り先**として知っていますが、
+  # **監視対象としては知りませんでした。** `up{job="alertmanager"}` が
+  # 存在しないので、落ちても TSDB に記録すら残りません。
+  #
+  # 実害が出ています。稼働 compose に alertmanager の定義が無く、
+  # **発火した通知が 20,402 件すべて捨てられていました**（2026-09-11 実測、
+  # #1128 / #1132）。Prometheus の `/api/v1/alertmanagers` は
+  # `activeAlertmanagers` として登録を返すので、**外形は正常に見えます。**
+  #
+  # 通知が届かないことを通知で知らせることはできません。だからせめて
+  # **記録に残し、画面に出します。**
+  - job_name: 'alertmanager'
+    static_configs:
+      - targets: ['alertmanager:9093']
+    metrics_path: /metrics
+    scrape_interval: 30s
+
+  # ─── Prometheus 自身 ─────────────────────
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+    scrape_interval: 30s

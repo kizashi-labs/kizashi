@@ -60,6 +60,7 @@ P = 'server/internal/api/handlers/table_probe_test.go'
 CH = 'server/internal/api/handlers/campaigns_handler.go'
 RH = 'server/internal/api/handlers/rbac_handler.go'
 FH = 'server/internal/api/handlers/fim_page_handler.go'
+BH = 'server/internal/api/handlers/backup_handler.go'
 
 CASES = [
     # ── 成功を騙る形に戻す ───────────────────────────────────────────────
@@ -112,9 +113,24 @@ CASES = [
     (P, '\t\tscanned++\n', '\t\tscanned++\n\t\tif !strings.Contains(string(src), "information_schema") {\n\t\t\treturn nil\n\t\t}\n',
      '早い脱出を古い一覧で戻す（**`pg_tables` しか出てこないファイルが'
      '丸ごと外れます**）'),
+
+    # ── バックアップの設定は「変えられる顔」に戻さない ───────────────────
+    #
+    # 画面の「スケジュールを保存」は押しても何もしていなかった。保存先は
+    # サーバにも無く、間隔は BACKUP_INTERVAL_HOURS で決まる。読み取り専用に
+    # したので、**editable_via_ui が真に戻ると画面は再び「変えられる」顔を
+    # する**。バックアップは災害復旧の最後の砦で、「12 時間毎に変えた」と
+    # 信じて運用され実際は 24 時間のまま、という差が一番まずい。
+    (BH, '\t\t"editable_via_ui": false,\n', '\t\t"editable_via_ui": true,\n',
+     '設定を「画面から変えられる」と答える（**保存の受け口は無い**）'),
+    (BH, '\t\tif h, err := strconv.Atoi(raw); err == nil && h > 0 {\n',
+         '\t\tif h, err := strconv.Atoi(raw); err == nil {\n',
+     '0 と負数を素通しする（**画面は「0 時間毎」と出し、スケジューラは'
+     '24 時間で回る**）'),
 ]
 
-RUN = ('TestNoWriteEndpointClaimsSuccessWithoutWriting|TestTheMutatingNameListIsNotNarrowed|'
+RUN = ('TestNoWriteEndpointClaimsSuccessWithoutWriting|'
+       'TestIntervalFromEnvIsTheOneReading|TestScheduleReportsWhatIsActuallyInEffect|TestTheMutatingNameListIsNotNarrowed|'
        'TestTheAbsenceGuardDetectorRecognisesTheRealThing|TestAnswersSuccessTellsSuccessFromFailure|'
        'TestTheAbsenceGuardFloorNoticesAnEmptyWalk|TestNoHandlerAsksInformationSchemaOnItsOwn|'
        'TestTheTableProbeDetectorRecognisesTheRealThing|TestNoInformationSchemaReasonHasGoneStale|'

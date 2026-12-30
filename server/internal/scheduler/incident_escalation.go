@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/edr-platform/server/internal/alertstatus"
 )
 
 // IncidentEscalator automatically escalates incidents based on age and severity.
@@ -65,7 +67,7 @@ func (e *IncidentEscalator) escalateCritical(ctx context.Context) (int64, error)
 		 SET description = COALESCE(description,'') || $1,
 		     updated_at  = NOW()
 		 WHERE severity >= 9
-		   AND status NOT IN ('resolved','closed')
+		   AND status NOT IN (`+alertstatus.IncidentClosedSQL+`)
 		   AND created_at < NOW() - INTERVAL '1 hour'
 		   AND (description IS NULL OR description NOT LIKE '%[自動エスカレーション]%')`,
 		fmt.Sprintf("\n\n[自動エスカレーション] %s: クリティカルインシデントが1時間以内に解決されていません。",
@@ -85,7 +87,7 @@ func (e *IncidentEscalator) escalateHigh(ctx context.Context) (int64, error) {
 		 SET description = COALESCE(description,'') || $1,
 		     updated_at  = NOW()
 		 WHERE severity BETWEEN 7 AND 8
-		   AND status NOT IN ('resolved','closed')
+		   AND status NOT IN (`+alertstatus.IncidentClosedSQL+`)
 		   AND created_at < NOW() - INTERVAL '4 hours'
 		   AND (description IS NULL OR description NOT LIKE '%[自動エスカレーション-高]%')`,
 		fmt.Sprintf("\n\n[自動エスカレーション-高] %s: 高重大度インシデントが4時間以内に解決されていません。",

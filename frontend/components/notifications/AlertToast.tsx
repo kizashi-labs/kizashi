@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useRef, useCallback } from 'react'
 import Link from 'next/link'
+import { openTicketedEventSource } from '@/lib/api'
 import { X, ShieldAlert, ShieldX, AlertTriangle, Info } from 'lucide-react'
 
 interface AlertPayload {
@@ -107,9 +108,8 @@ export function AlertToastContainer() {
   }, [])
 
   useEffect(() => {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('edr_token') : null
-    const url = token ? `/ws/alerts?token=${encodeURIComponent(token)}` : '/ws/alerts'
-    const es = new EventSource(url)
+    // ログインのトークンを URL に載せず、使い捨てのチケットで繋ぐ（台帳 P1-28）
+    const stop = openTicketedEventSource('/ws/alerts', (es) => {
     esRef.current = es
 
     // Stop auto-reconnecting on persistent errors (e.g. 404)
@@ -150,8 +150,9 @@ export function AlertToastContainer() {
       }
     }
 
+    })
     return () => {
-      es.close()
+      stop()
       esRef.current = null
     }
   }, [])
@@ -159,7 +160,7 @@ export function AlertToastContainer() {
   if (toasts.length === 0) return null
 
   return (
-    <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 items-end pointer-events-none">
+    <div className="fixed bottom-4 right-4 z-50 print:hidden flex flex-col gap-2 items-end pointer-events-none">
       {toasts.map(t => (
         <div key={t.id} className="pointer-events-auto">
           <ToastItem toast={t} onClose={closeToast} />

@@ -30,15 +30,65 @@ on:
 jobs:
   lint:
     name: Workflow files are loadable
-    runs-on: ubuntu-latest
+    # 予算ブロック中はセルフホストへ退避する（deploy/ci-runner/README.md）。
+    # このジョブは Go をビルドしない軽いものなので、CI_RUNNER_LIGHT（軽量ランナー）を
+    # 先に見る。重いジョブの後ろで何十分も待たないため（2026-10-22、キュー 29 本）。
+    runs-on: ${{ vars.CI_RUNNER_LIGHT || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      # ★**下の走査は、0 本を走査しても「すべて読み込み可能です」と言って緑に
+      # なる。** 実測 (2026-10-27 08:00Z, job 122072162661): 壊れた軽量ランナーの
+      # 上で `Validate .github/workflows/*.yml` が success を返し、**その 1 秒後の
+      # 次のステップが `本流へ渡す作業一覧.md がありません` で落ちた**。
+      # glob が 0 件なら problems も 0 件になるため。
+      #
+      # とくに、この走査が持っている `sparse-checkout` の禁止（下記）は、
+      # **まさに sparse-checkout が壊した木の上では一度も効かない**。
+      # 守りが、守る相手の障害で黙る形になっていた。
+      #
+      # 床を checkout の直後に置く。`security.yml` / `merge-gate.yml` と同じ判定で、
+      # 同じ理由で **YAML に直書き**（判定を `scripts/` に置くと、守りたい障害の
+      # ときに判定自身がディスクから消えている）。
+      #
+      # ★ #1632 は同じ走査の python の中にも床を入れている。**両方あってよい** ——
+      # こちらは走査の前にジョブを止め、あちらは走査の中で欠けたファイルを
+      # 名指しする。重なっても害は無く、片方だけが先に入っても穴が開かない。
+      - name: 作業ツリーが在ること（0 本を走査して緑を返さない）
+        run: |
+          set -uo pipefail
+          if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            echo "::error::git に聞けないので、作業ツリーが在るかを判定できません。**「異常なし」とは読めません**"
+            exit 1
+          fi
+          tracked=$(git ls-files | wc -l)
+          if [ "$tracked" -eq 0 ]; then
+            echo "::error::git ls-files が 0 本です。index が読めておらず、作業ツリーの判定になりません"
+            exit 1
+          fi
+          missing=0
+          names=""
+          while IFS= read -r -d '' p; do
+            if [ ! -e "$p" ]; then
+              missing=$((missing + 1))
+              if [ "$missing" -le 10 ]; then names="$names
+            - $p"; fi
+            fi
+          done < <(git ls-files -z)
+          skipped=$(git ls-files -v | awk '$1 == "S"' | wc -l)
+          if [ "$missing" -gt 0 ]; then
+            echo "::error::git は $tracked 本を挙げますが、うち $missing 本がディスクにありません（skip-worktree=$skipped 本）。**作業ツリーが欠けています。この先の走査は 0 本を見て緑を返すので、「異常なし」ではなく「測っていない」です**"
+            echo "欠けているもの（先頭 10 本）:$names"
+            echo "復旧の手順: deploy/ci-runner/README.md の「checkout が成功するのに作業ツリーが空」"
+            exit 1
+          fi
+          echo "作業ツリーは展開されています（追跡 $tracked 本すべてがディスクに在る / skip-worktree $skipped 本）"
+
       - name: Validate .github/workflows/*.yml
         run: |
           python3 - <<'PY'
-          import glob, re, sys, yaml
+          import glob, re, subprocess, sys, yaml
 
           # `… | grep -q` を探します。コメント行は除きます —— この落とし穴を
           # 説明している注釈まで拾うと、直した場所ほど怒られることになります。
@@ -51,9 +101,88 @@ jobs:
                   if PIPE_GREP_Q.search(line):
                       yield line
 
+          # `git fetch … <ref>:refs/remotes/…` が**強制でない**行を探します。
+          #
+          # ★ 作業ツリーを再利用するランナー（セルフホスト）では
+          # `refs/remotes/origin/main` が前のジョブのまま残ります。main が
+          # 進んで浅い履歴が繋がらないと、この fetch は non-fast-forward で
+          # **終了コード 1** を返します。`+` を付けていれば上書きされます。
+          #
+          # `-q` / `--quiet` も同時に見ます。`-q` は
+          # `! [rejected] … (non-fast-forward)` の行まで消すので、症状が
+          # 「数秒・出力ゼロ・exit 1」になり、**同じステップの他の失敗と
+          # 区別がつかなくなります**（実測 2026-10-20、merge-gate の radar が
+          # これで 1.3 秒・無出力で落ち、原因の特定に時間を使いました）。
+          FETCH_TRACKING = re.compile(r"\bgit\s+fetch\b[^|&;]*?(\S+):refs/remotes/\S+")
+          QUIET = re.compile(r"\bgit\s+fetch\b[^|&;]*?(?:\s-[A-Za-z]*q\b|\s--quiet\b)")
+
+          def unforced_tracking_fetch(script):
+              for line in script.splitlines():
+                  if line.lstrip().startswith("#"):
+                      continue
+                  m = FETCH_TRACKING.search(line)
+                  if not m:
+                      continue
+                  src = m.group(1)
+                  if not src.startswith("+"):
+                      yield line, "強制 (`+`) でない refspec"
+                  elif QUIET.search(line):
+                      yield line, "`-q` が付いている"
+
+          # ── 床: 走査が空振りしたまま緑を返さない ────────────────────
+          #
+          # この下の走査は glob を回すだけだった。**作業ツリーが空でも
+          # problems が空のまま「すべて読み込み可能です」と出して緑になる。**
+          #
+          # 実測 (2026-10-27, job 122032348303): checkout が 12 秒かけて成功した
+          # 直後、このステップが緑を返し、**その 1 秒後の別のステップが
+          # `./docs/ci/本流へ渡す作業一覧.md がありません` で落ちた**。
+          # 木が欠けていたのに、ここは「読み込み可能です」と言っていた。
+          #
+          # **git に、在るはずの一覧を聞く。** index は sparse-checkout でも
+          # 全パスを持つので、「index に在るのにディスクに無い」が検出できる。
+          # 件数の下限を手で書くと、ファイルが増減するたびに嘘になる。
+          #
+          # ★`glob` は OS の区切り文字を返すが、`git ls-files` は**常に `/`**。
+          # Windows で手元実行すると集合が交わらず、**正常な木で全件欠けている
+          # と報告する**（実測: 「git は 25 本を挙げますが、ディスクには 25 本
+          # しかありません」——数が同じなのに欠けている、という破綻した文面に
+          # なる）。CI は Linux なので本番では出ないが、直すなら 1 行。
+          found = sorted(p.replace("\\", "/") for p in
+                         glob.glob(".github/workflows/*.yml") +
+                         glob.glob(".github/workflows/*.yaml"))
+          try:
+              listed = subprocess.run(
+                  ["git", "ls-files", "--", ".github/workflows/*.yml",
+                   ".github/workflows/*.yaml"],
+                  capture_output=True, text=True, check=True).stdout.split()
+          except (OSError, subprocess.CalledProcessError) as e:
+              # **git に聞けなかったことを「在る」と読まない。**
+              print("git ls-files を実行できませんでした（%s）。"
+                    "**在るはずの一覧が分からないので、この走査は判定になりません**"
+                    % e.__class__.__name__)
+              sys.exit(1)
+
+          if not listed:
+              print("git がワークフローファイルを 1 つも挙げません。"
+                    "**index が壊れているか、リポジトリではありません。**"
+                    "走査しても意味がないので止めます")
+              sys.exit(1)
+
+          missing = sorted(set(listed) - set(found))
+          if missing:
+              print("git は %d 本を挙げますが、ディスクには %d 本しかありません。"
+                    "**作業ツリーが欠けています。これは「問題なし」ではなく"
+                    "「測っていない」です**（checkout が成功していても起こる）:\n"
+                    % (len(listed), len(found)))
+              for p in missing[:20]:
+                  print("  - " + p)
+              if len(missing) > 20:
+                  print("  … ほか %d 本" % (len(missing) - 20))
+              sys.exit(1)
+
           problems = []
-          for path in sorted(glob.glob(".github/workflows/*.yml") +
-                             glob.glob(".github/workflows/*.yaml")):
+          for path in found:
               try:
                   doc = yaml.safe_load(open(path, encoding="utf-8"))
               except Exception as e:
@@ -67,6 +196,65 @@ jobs:
               if not isinstance(jobs, dict) or not jobs:
                   problems.append("%s: jobs がありません" % path)
                   continue
+              # ★**main への push で走るワークフローが、無条件に打ち切ってはいけない。**
+              #
+              # `concurrency.group` は普通 workflow+ref なので、main では ref が
+              # 常に同じ。`cancel-in-progress: true` だと**次のマージが前のマージの
+              # 判定を殺す**。PR なら後から来た実行が同じ内容を測り直すが、
+              # main のコミットはそれぞれが最後の判定機会で、打ち切られたら
+              # 二度と測られない。
+              #
+              # 実測 (2026-09-09〜14, ci.yml/main): 60 回中 16 回 (27%) が cancelled。
+              # #1125 はそれで赤が隠れ、main が半日赤いままになった。
+              #
+              # 許容する書き方は main を除く式にすること:
+              #   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+              on = doc.get("on", doc.get(True))
+              push = on.get("push") if isinstance(on, dict) else None
+              branches = push.get("branches") if isinstance(push, dict) else None
+              runs_on_main = isinstance(branches, list) and "main" in branches
+              conc = doc.get("concurrency")
+              if runs_on_main and isinstance(conc, dict):
+                  cip = conc.get("cancel-in-progress")
+                  # true そのもの（式でない）だけを落とす。式なら中身は
+                  # GitHub が評価するので、ここでは main の除外を綴りで見る。
+                  if cip is True:
+                      problems.append(
+                          "%s: main への push で走るのに cancel-in-progress が無条件 true です。"
+                          "**次のマージが前のマージの CI 判定を殺します**（実測 27%%）。"
+                          "`${{ github.ref != 'refs/heads/main' }}` にしてください" % path)
+                  elif isinstance(cip, str) and "refs/heads/main" not in cip:
+                      problems.append(
+                          "%s: main への push で走るのに cancel-in-progress の式が "
+                          "main を除いていません: %s" % (path, cip))
+
+                  # ★**cancel-in-progress だけでは足りない。**
+                  #
+                  # `cancel-in-progress: false` が守るのは**実行中**の run だけで、
+                  # **待機中 (pending) の run は同じグループに新しい run が来ると
+                  # 打ち切られる**（GitHub の仕様）。ジョブがまだ作られていない
+                  # run がこれに当たる。
+                  #
+                  # 実測 (2026-09-15): #1158 で cancel-in-progress を式にした後も
+                  # 97ba3ce9 の CI が「ジョブ 0 件のまま 10 分 → 次の push の
+                  # 1 秒後に打ち切り」で消えた。同時刻の他 3 ワークフローは
+                  # ランナーを得て success なので予算ブロックではない。
+                  #
+                  # group に sha を含めれば main の push は 1 コミットずつ
+                  # 別グループになり、待機列で競合しない。
+                  # **意図して待たせているワークフローは対象外。**
+                  # `cancel-in-progress: false` を選んでいるものは「後から来た
+                  # 方が待つ」が設計（fp-soak / package / agent-ebpf など）。
+                  # sha を入れると並走してしまい、その意図を壊す。
+                  # 見るのは「打ち切る」側だけにする。
+                  grp = conc.get("group")
+                  if cip is not False and isinstance(grp, str) and "github.sha" not in grp:
+                      problems.append(
+                          "%s: main への push で走るのに concurrency.group が "
+                          "コミットごとに分かれていません。**待機中の run が次の "
+                          "push で打ち切られます**（cancel-in-progress では防げない）。"
+                          "group に github.sha を入れてください: %s" % (path, grp))
+
 
               for job_name, job in jobs.items():
                   if not isinstance(job, dict):
@@ -131,6 +319,73 @@ jobs:
                                   "パイプラインが無くなり、大きさに依存しません"
                                   % (path, job_name, i, step.get("name", "名前なし"),
                                      line.strip()))
+                      if isinstance(script, str):
+                          for line, why in unforced_tracking_fetch(script):
+                              problems.append(
+                                  "%s / %s / step[%d] (%s): remote-tracking ref へ"
+                                  " fetch していますが %s → %s\n"
+                                  "      作業ツリーを再利用するランナーでは"
+                                  " `refs/remotes/origin/main` が前のジョブのまま"
+                                  "残ります。main が進むと浅い履歴が繋がらず、"
+                                  "**non-fast-forward で終了コード 1**になります。"
+                                  "`origin +main:refs/remotes/origin/main` のように"
+                                  "`+` を付け、`-q` は外してください（`-q` は"
+                                  " `! [rejected]` の行まで消すので、症状が"
+                                  "「出力ゼロの exit 1」になり原因が読めません）"
+                                  % (path, job_name, i, step.get("name", "名前なし"),
+                                     why, line.strip()))
+
+                      # ★**セルフホストでは sparse-checkout を使わない。**
+                      #
+                      # セルフホストのランナーは作業ディレクトリを実行をまたいで
+                      # 使い回します。木を狭める指定は**次にその木を使う別の
+                      # ワークフローに残り**、そちらが欠けたファイルを掴みます。
+                      # 壊れるのは指定した本人ではなく他人で、しかも
+                      # `actions/checkout` は success を報告するので、**無音で
+                      # 「測っていない緑」か、原因の読めない赤**になります。
+                      #
+                      # 実測 (2026-10-27、原因まで確定): `ci.yml` の 1 ジョブに
+                      # 付けた `sparse-checkout: scripts`（非 cone）のあと、同じ
+                      # 軽量ランナー edr-ci-light の作業ツリーが壊れました。
+                      # `Workflow Lint` と `Gitleaks` が**全ブランチで**落ち続け、
+                      # main への push でも再現。Gitleaks は `.gitleaks.toml` が
+                      # 読めず**走査せずに**赤くなりました ——「秘密なし」とも
+                      # 読めない赤です。原因の切り分けに 3 セッションを使い、
+                      # 4 つ目で床を置いて初めて測れました（job 122072163130）:
+                      #
+                      #     追跡 4650 本 / 欠け 4436 本 / skip-worktree 4436 本
+                      #
+                      # **欠けた本数と skip-worktree が一致**し、残った 214 本は
+                      # `scripts` パターンが選ぶ本数と一致。つまり**あのパターンが
+                      # 選んだ木が index に凍結された**。しかも
+                      # `actions/checkout` 自身が、走るたびにその木を作り直します
+                      # —— `git sparse-checkout disable` はビットを落としますが、
+                      # 続く `--unset-all extensions.worktreeConfig` で
+                      # `.git/config` に残った `core.sparseCheckout=true` と
+                      # パターンファイルが生き返るため（実測。詳細は
+                      # `deploy/ci-runner/README.md` の「原因」節）。
+                      # だから success を返したまま同じ木が残り続けます。
+                      # **`actions/checkout` が `git config core.sparseCheckout
+                      # true` を `--worktree` 無しで実行する**ことがこの順番の
+                      # 成立条件で、job 122027975522 のログで確認しています。
+                      #
+                      # 得るものは秒の単位です（この repo は 4,650 ファイル、
+                      # checkout は 9〜27 秒）。**狭める利得より、他人の木を
+                      # 壊す害のほうが大きい。** 判定スクリプトだけが欲しい
+                      # ジョブは、checkout せず contents API で `$RUNNER_TEMP`
+                      # に取る形があります（ci.yml の ci-verdict）。
+                      with_ = step.get("with")
+                      if isinstance(with_, dict) and "sparse-checkout" in with_:
+                          problems.append(
+                              "%s / %s / step[%d] (%s): sparse-checkout を使っています。"
+                              "**セルフホストのランナーは作業ツリーを使い回すので、"
+                              "狭めた木が次の別ワークフローに残ります。**壊れるのは"
+                              "指定した本人ではなく他人で、checkout は success を"
+                              "報告します（実測 2026-10-27: 軽量ランナーの木が空に"
+                              "なり、Gitleaks が走査せずに赤くなった）。"
+                              "判定スクリプトだけが欲しいなら checkout せず"
+                              "contents API で $RUNNER_TEMP に取ってください"
+                              % (path, job_name, i, step.get("name", "名前なし")))
 
           if problems:
               print("ワークフローファイルに問題があります:\n")
@@ -153,3 +408,23 @@ jobs:
       # あちらの説明（ジョブが1つも作られない）のほうが先に要ります。
       - name: 本流へ渡す表が実物と合っていること
         run: python3 scripts/handover_timeouts.py --check
+      - name: ci-verdict が全ジョブを見ていること
+        run: python3 scripts/ci_verdict_covers_jobs.py
+
+      # リンタの固定版が全部の置き場所で一致していること。ずれると自前ランナーと
+      # GitHub ランナーで指摘が変わり、片方で緑・もう片方で赤になる。
+      # 実測 (2026-11-06、#1693): Go 1.27 に上げたとき staticcheck v0.7.0 は
+      # 解析そのものができず、3 か所を手で揃えた。次に上げる人が 1 か所を
+      # 忘れても誰も気づかない。
+      - name: リンタの固定版が一致していること
+        run: python3 scripts/linter_pins_agree.py
+
+      # 自前ランナーに載りうるジョブが使う道具が、ランナー image に在ること。
+      # **変数を 1 つ設定するだけで行き先が変わる**ので、ワークフローも
+      # Dockerfile も変えずにジョブが道具の無い機械へ移る。
+      # 実測 (2026-11-24〜29): `CI_RUNNER_LIGHT` が作られた瞬間に Heartbeat の
+      # `notify-path` が自前ランナーへ移り、`aws: command not found` で 5 日間
+      # 毎時赤だった。**ジョブの `run:` に `aws` の字は無い**（ssm-run.sh の
+      # 中で呼ぶ）ので、字面を見る検査では捕まらない。
+      - name: 自前ランナーの道具が揃っていること
+        run: python3 scripts/selfhosted_jobs_have_their_tools.py

@@ -5,6 +5,12 @@ BACKUP_DEST    ?= local
 RETENTION_DAYS ?= 30
 BACKUP_DIR     ?= /var/backups/edr
 
+# Docker 経由の操作は本体と同じ .env を読む（POSTGRES_PASSWORD と退避先）。
+# 本体の compose の隣（リポジトリの根）にある .env を既定にする。
+ENV_FILE       ?= ../../.env
+# -p を固定する（.env の COMPOSE_PROJECT_NAME が本体と同じプロジェクトへ混ぜないように）
+COMPOSE         = docker compose -p edr-backup $(if $(wildcard $(ENV_FILE)),--env-file $(ENV_FILE)) -f docker-compose.backup.yml
+
 # スクリプトに実行権限を付与するターゲット
 SCRIPTS := backup.sh restore.sh cleanup.sh
 
@@ -63,8 +69,7 @@ cleanup: chmod-scripts
 # Docker 経由でバックアップ実行
 # ---------------------------------------------------------------------------
 docker-backup:
-	docker compose \
-		-f docker-compose.backup.yml \
+	$(COMPOSE) \
 		--profile backup \
 		run --rm backup
 
@@ -78,17 +83,15 @@ docker-restore:
 		echo "使用法: make docker-restore FILE=<ファイル名>"; \
 		exit 1; \
 	fi
-	docker compose \
-		-f docker-compose.backup.yml \
+	$(COMPOSE) \
 		--profile restore \
-		run --rm restore /restore.sh $(FORCE) /backups/$(FILE)
+		run --rm restore $(FORCE) /backups/$(FILE)
 
 # ---------------------------------------------------------------------------
 # Docker 経由でクリーンアップ実行
 # ---------------------------------------------------------------------------
 docker-cleanup:
-	docker compose \
-		-f docker-compose.backup.yml \
+	$(COMPOSE) \
 		--profile cleanup \
 		run --rm cleanup
 
@@ -96,19 +99,17 @@ docker-cleanup:
 # バックアップスケジューラ起動 (ofelia)
 # ---------------------------------------------------------------------------
 docker-scheduler:
-	docker compose \
-		-f docker-compose.backup.yml \
+	$(COMPOSE) \
 		--profile backup-scheduler \
 		up -d backup-scheduler
 	@echo "バックアップスケジューラを起動しました。"
-	@echo "ログ確認: docker compose -f docker-compose.backup.yml logs -f backup-scheduler"
+	@echo "ログ確認: $(COMPOSE) logs -f backup-scheduler"
 
 # ---------------------------------------------------------------------------
 # バックアップスケジューラ停止
 # ---------------------------------------------------------------------------
 docker-scheduler-stop:
-	docker compose \
-		-f docker-compose.backup.yml \
+	$(COMPOSE) \
 		--profile backup-scheduler \
 		down
 	@echo "バックアップスケジューラを停止しました。"

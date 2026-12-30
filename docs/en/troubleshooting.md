@@ -57,24 +57,34 @@ curl -v http://<server>:8080/healthz
 nc -zv <server> 9091
 ```
 
-**2. Is the service running?**
+**2. Is the service running?** Both installers run the **watchdog** as the
+service and the agent as its child; they differ in names and paths.
 
 ```bash
+# Script from the console's agent download page (/api/v1/installer/script)
 # Linux
-sudo systemctl status edr-agent
-sudo journalctl -u edr-agent -n 100 --no-pager
+sudo systemctl status edr-watchdog
+sudo journalctl -u edr-watchdog -n 100 --no-pager
+sudo tail -n 100 /var/log/edr-agent/agent.log /var/log/edr-agent/watchdog.log
+# macOS (label com.edrplatform.agent)
+sudo launchctl list com.edrplatform.agent
+tail -n 100 /var/log/edr-agent/agent.log /var/log/edr-agent/watchdog.log
 
-# macOS
-sudo launchctl list | grep edr-agent
-tail -n 100 /var/log/edr-agent/agent.log
+# deploy/install/install.sh
+# Linux
+sudo systemctl status edr-watchdog
+sudo journalctl -u edr-watchdog -n 100 --no-pager
+sudo tail -n 100 /var/log/edr/agent.log /var/log/edr/watchdog.log
+# macOS (label com.kizashi.edr)
+sudo launchctl list com.kizashi.edr
+tail -n 100 /var/log/edr/agent.log /var/log/edr/watchdog.log
 
 # Windows
 Get-Service -Name EDRAgent
 ```
 
-Note the service the OS starts is the **watchdog**; it starts `edr-agent`. If
-the agent keeps dying, the watchdog log (`/var/log/edr/watchdog.log`) is the one
-that says why, and after a failed update it will have rolled the binary back.
+If the agent keeps dying, the watchdog log (`watchdog.log`, next to `agent.log`)
+is the one that says why, and after a failed update it will have rolled the binary back.
 
 **3. Common errors**
 

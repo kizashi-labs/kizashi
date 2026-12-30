@@ -269,8 +269,16 @@ function Remove-Config {
     $configFiles = @(
         $ConfigFile,
         (Join-Path $InstallDir 'enrollment.token'),
+        # 初回登録 (agent/internal/enrollment) が置く鍵と証明書。残すと秘密鍵が
+        # 端末に残るうえ、入れ直しで ID が変わったのに「登録済み」と読まれる。
+        (Join-Path $InstallDir 'agent.key'),
+        (Join-Path $InstallDir 'agent.crt'),
+        (Join-Path $InstallDir 'ca.crt'),
         (Join-Path $InstallDir 'edr-watchdog.pid'),
-        (Join-Path $InstallDir 'edr-agent.pid')
+        (Join-Path $InstallDir 'edr-agent.pid'),
+        # 多重起動を防ぐ排他ロック (agent/internal/agentlock)。dataDir =
+        # 設定ファイルのディレクトリに置かれる。
+        (Join-Path $InstallDir 'edr-agent.lock')
     )
 
     foreach ($f in $configFiles) {

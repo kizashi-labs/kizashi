@@ -4,11 +4,22 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/edr-platform/server/internal/store"
+)
+
+const (
+	// deviationWindow は「最近の逸脱」として数える時間幅。
+	// 行動ベースラインは今のふるまいを見るための画面なので、更新が止まった
+	// 端末は逸脱ゼロに落ちて「更新停止」として扱われます (store 側で判定)。
+	deviationWindow = 24 * time.Hour
+
+	// deviationDisplayLimit は画面に並べる逸脱の件数。件数の集計 (total) とは
+	// 別物です。
+	deviationDisplayLimit = 20
 )
 
 // ProcessEntry は typical_processes の1エントリ。
@@ -19,11 +30,16 @@ type ProcessEntry struct {
 }
 
 // NetworkDest は typical_destinations の1エントリ。
+//
+// ★**量（MB）ではなく接続数です。** 端末は通信量を送っていません
+// （events の network の bytes_sent / bytes_recv は全件 0。検証 EC2、
+// 2026-12-08）。以前の `volume_mb` は書き手の無い `network_connections`
+// から作っていたので、常に空でした（台帳 P3-7）。
 type NetworkDest struct {
-	Host     string  `json:"host"`
-	Port     int     `json:"port"`
-	Protocol string  `json:"protocol"`
-	VolumeMB float64 `json:"volume_mb"`
+	Host        string `json:"host"`
+	Port        int    `json:"port"`
+	Protocol    string `json:"protocol"`
+	Connections int64  `json:"connections"`
 }
 
 // Deviation は recent_deviations の1エントリ。
@@ -46,21 +62,20 @@ func (e *Engine) BuildEnrichedBaseline(
 		lookbackDays = 30
 	}
 
-	since := time.Now().AddDate(0, 0, -lookbackDays)
+	now := time.Now()
+	since := now.AddDate(0, 0, -lookbackDays)
 
-	// ─── データポイント数 ──────────────────────────────────────────
-	var dataPoints int64
-	if err := e.pool.QueryRow(ctx, `
-			SELECT COUNT(*)
-			FROM events
-			WHERE agent_id = $1::uuid
-			  AND time >= $2
-		`, agentID, since).Scan(&dataPoints); err != nil {
-		return nil, fmt.Errorf("数えられませんでした: %w", err)
+	// ─── データポイント数と、イベントのあった日数 ───────────────────
+	// events_hourly ＋ 端数・尻尾だけ events（hourly_split.go。台帳 P4-40）。
+	dataPoints, activeDays, err := e.enrichedActivity(ctx, agentID, now, since, lookbackDays)
+	if err != nil {
+		// 日数が分からないまま量だけで信頼度を出すと、1 日ぶんのベースラインが
+		// 「確立済み」として保存され、以後その土台で逸脱を判定します。
+		return nil, err
 	}
 
 	// ─── アクティビティヒートマップ (7日 × 24時間) ─────────────────
-	activeHours, err := buildHeatmap(ctx, e, agentID)
+	activeHours, err := buildHeatmap(ctx, e, agentID, now)
 	if err != nil {
 		// すぐ下の2本と同じ理由です。空のヒートマップは「その端末は
 		// いつも静か」と読まれ、いつもと違う時間帯の活動を見つけるための
@@ -93,7 +108,7 @@ func (e *Engine) BuildEnrichedBaseline(
 	}
 
 	// ─── 最近の逸脱 ───────────────────────────────────────────────
-	recentDevs, err := buildRecentDeviations(ctx, e, agentID)
+	recentDevs, deviationTotal, err := buildRecentDeviations(ctx, e, agentID)
 	if err != nil {
 		// 空のベースラインは「その端末には特徴が無い」と読まれ、
 		// 以後の逸脱判定の土台になります。取れなかったことを伝えます。
@@ -101,17 +116,21 @@ func (e *Engine) BuildEnrichedBaseline(
 	}
 
 	// ─── 信頼スコアとステータス ───────────────────────────────────
-	// targetPoints = lookbackDays × 24h × 100events/h (目標値)
-	targetPoints := int64(lookbackDays) * 24 * 100
-	confidenceScore := int(math.Min(100, float64(dataPoints)/float64(targetPoints)*100))
+	// イベント数だけでは決めません。学習期間のうち何日ぶんを見たかも一緒に
+	// 見ます（BaselineConfidence のコメント参照）。
+	confidenceScore := BaselineConfidence(dataPoints, activeDays, lookbackDays)
 
-	anomalyCount := len(recentDevs)
+	// 画面に並べるのは新しい方から deviationDisplayLimit 件だけですが、件数は
+	// 窓の中の実数を使います。len(recentDevs) を件数にすると LIMIT が天井に
+	// なり、100 件の端末も 4 万件の端末も同じ「20」と表示されます
+	// (検証EC2 2026-09-07 実測: 3 台が揃って 20)。
+	anomalyCount := deviationTotal
 
 	var status string
 	switch {
 	case confidenceScore < 20:
 		status = "insufficient_data"
-	case confidenceScore < 70:
+	case confidenceScore < enrichedEstablishedMin:
 		status = "learning"
 	case anomalyCount > 3:
 		status = "anomalous"
@@ -133,9 +152,9 @@ func (e *Engine) BuildEnrichedBaseline(
 	return &store.EndpointBaseline{
 		ID:                  agentID,
 		BaselineStatus:      status,
-		LearningStarted:     time.Now().AddDate(0, 0, -lookbackDays).Format(time.RFC3339),
+		LearningStarted:     since.Format(time.RFC3339),
 		DataPointsCollected: dataPoints,
-		LastUpdated:         time.Now().Format(time.RFC3339),
+		LastUpdated:         now.Format(time.RFC3339),
 		AnomalyCount:        anomalyCount,
 		ConfidenceScore:     confidenceScore,
 		ActiveHours:         json.RawMessage(hoursJSON),
@@ -148,19 +167,15 @@ func (e *Engine) BuildEnrichedBaseline(
 }
 
 // buildHeatmap は直近7日間のイベントを (曜日 × 時間) でカウントし 0-100 に正規化した配列を返す。
-func buildHeatmap(ctx context.Context, e *Engine, agentID string) ([7][24]int, error) {
+func buildHeatmap(ctx context.Context, e *Engine, agentID string, now time.Time) ([7][24]int, error) {
 	var matrix [7][24]int
 
-	sevenDaysAgo := time.Now().AddDate(0, 0, -7)
-	rows, err := e.pool.Query(ctx, `
-		SELECT EXTRACT(DOW FROM time)::int  AS dow,
-		       EXTRACT(HOUR FROM time)::int AS hr,
-		       COUNT(*)                     AS cnt
-		FROM events
-		WHERE agent_id = $1::uuid
-		  AND time >= $2
-		GROUP BY dow, hr
-	`, agentID, sevenDaysAgo)
+	// 件数と同じく events_hourly ＋ 端数・尻尾だけ events（hourly_split.go）。
+	split, err := e.planHourly(ctx, now, now.AddDate(0, 0, -7))
+	if err != nil {
+		return matrix, err
+	}
+	rows, err := e.pool.Query(ctx, heatmapSQL(split), hourlyArgs(agentID, split)...)
 	if err != nil {
 		return matrix, err
 	}
@@ -196,74 +211,31 @@ func buildHeatmap(ctx context.Context, e *Engine, agentID string) ([7][24]int, e
 	return matrix, nil
 }
 
-// buildTypicalProcesses は上位50プロセスを頻度付きで返す。
+// buildTypicalProcesses は上位プロセスを頻度付きで返す。
+//
+// 数えるところは topProcesses に寄せてあります。**以前はここが独自に
+// 数えていて、検知側にあるカーネルスレッド除外が抜けていました** ——
+// 同じ端末なのに、画面には kworker が並び、検知は別の 50 個を見ている
+// 状態でした。
 func buildTypicalProcesses(ctx context.Context, e *Engine, agentID string, since time.Time) ([]ProcessEntry, error) {
-	rows, err := e.pool.Query(ctx, `
-		SELECT raw_data->>'process_name' AS pname,
-		       COUNT(*)                  AS cnt
-		FROM events
-		WHERE agent_id = $1::uuid
-		  AND event_type = 'process'
-		  AND time >= $2
-		  AND raw_data->>'process_name' IS NOT NULL
-		GROUP BY pname
-		ORDER BY cnt DESC
-		LIMIT 50
-	`, agentID, since)
+	counts, err := topProcesses(ctx, e.pool, agentID, since)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var total int64
-	type row struct {
-		name string
-		cnt  int64
-	}
-	var rawRows []row
-	for rows.Next() {
-		var r row
-		if err := rows.Scan(&r.name, &r.cnt); err != nil {
-			continue
-		}
-		rawRows = append(rawRows, r)
-		total += r.cnt
-	}
-	// 部分結果を完全な一覧として返さない（scan_truncation_guard_test.go 参照）
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	if total == 0 {
-		return []ProcessEntry{}, nil
-	}
-
-	entries := make([]ProcessEntry, 0, len(rawRows))
-	for _, r := range rawRows {
-		freq := float64(r.cnt) / float64(total) * 100
-		entries = append(entries, ProcessEntry{
-			Name:      r.name,
-			Frequency: math.Round(freq*10) / 10,
-			IsRare:    freq < 5,
-		})
-	}
-	return entries, nil
+	return processFrequencies(counts), nil
 }
 
-// buildTypicalDests は上位30ネットワーク宛先を返す。
+// buildTypicalDests は接続数の多い上位30ネットワーク宛先を返す。
+//
+// 材料は events の network（端末が送る接続 1 件 = 1 行）。宛先が分からない
+// 接続（`::`・空・0.0.0.0・ポート 0。Linux の 1 台では 53%）は外す ——
+// 入れると `:::0` が「一番よく使う宛先」になる。
 func buildTypicalDests(ctx context.Context, e *Engine, agentID string, since time.Time) ([]NetworkDest, error) {
-	rows, err := e.pool.Query(ctx, `
-		SELECT COALESCE(NULLIF(hostname,''), dst_ip::text) AS host,
-		       dst_port,
-		       COALESCE(NULLIF(protocol,''), 'TCP')        AS proto,
-		       SUM(bytes_sent + bytes_recv)::float8 / 1048576.0 AS volume_mb
-		FROM network_connections
-		WHERE agent_id = $1::uuid
-		  AND time >= $2
-		GROUP BY host, dst_port, proto
-		ORDER BY volume_mb DESC
-		LIMIT 30
-	`, agentID, since)
+	split, err := e.planDests(ctx, time.Now(), since)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := e.pool.Query(ctx, typicalDestsSQL(split), hourlyArgs(agentID, split)...)
 	if err != nil {
 		return nil, err
 	}
@@ -272,11 +244,11 @@ func buildTypicalDests(ctx context.Context, e *Engine, agentID string, since tim
 	var entries []NetworkDest
 	for rows.Next() {
 		var d NetworkDest
-		var vol float64
-		if err := rows.Scan(&d.Host, &d.Port, &d.Protocol, &vol); err != nil {
+		var port string
+		if err := rows.Scan(&d.Host, &port, &d.Protocol, &d.Connections); err != nil {
 			continue
 		}
-		d.VolumeMB = math.Round(vol*100) / 100
+		d.Port, _ = strconv.Atoi(port)
 		entries = append(entries, d)
 	}
 	// 部分結果を完全な一覧として返さない（scan_truncation_guard_test.go 参照）
@@ -286,22 +258,29 @@ func buildTypicalDests(ctx context.Context, e *Engine, agentID string, since tim
 	return entries, nil
 }
 
-// buildTypicalDirs は上位20ディレクトリを返す。
+// buildTypicalDirs は、ファイル操作の多かったディレクトリの上位 20 件を返す。
+//
+// ★**2026-12-10 まで、これは「上位 20」ではなかった。** `SELECT DISTINCT dir …
+// ORDER BY dir LIMIT 20` で、**名前順の先頭 20 件**を返していた（回数を数えて
+// いなかった）。検証 EC2 の実データ（30 日）では、Windows の 2 台は 20 件とも
+// `C:\ProgramData\Amazon\…` の名前順の並びで、20 件が覆うファイル操作は全体の
+// 17〜20%。回数順にすると 83〜89% を覆う。Ubuntu の 1 台は `/` `/bin/` `/etc/…` が
+// 並び 1.2%（回数順で 21%）。その端末がよく触る場所とは関係が無かった。
+// 利用者の判断（2026-12-10）で、回数の多い上位 20 件を返すように変えた
+// （台帳 P4-40 の追記）。読むのは画面（endpoints/behavioral-baseline）だけで、
+// 検知の判定には使われていない。
+//
+// 同数のときは名前順。空のディレクトリ（パスにディレクトリ部分が無い）は
+// 枠を取らないよう SQL で外す（以前は Go で外していたので、20 件に満たない
+// ことがあった）。
 func buildTypicalDirs(ctx context.Context, e *Engine, agentID string, since time.Time) ([]string, error) {
-	rows, err := e.pool.Query(ctx, `
-		SELECT DISTINCT
-		    regexp_replace(
-		        raw_data->>'path',
-		        '[^/\\]*$', ''
-		    ) AS dir
-		FROM events
-		WHERE agent_id = $1::uuid
-		  AND event_type = 'file'
-		  AND time >= $2
-		  AND raw_data->>'path' IS NOT NULL
-		ORDER BY dir
-		LIMIT 20
-	`, agentID, since)
+	// 30 日ぶんの file イベントを毎回読まないよう、事前集計（migration 593）で
+	// 窓を 3 つに割る（typical_dirs.go）。
+	split, err := e.planDirs(ctx, time.Now(), since)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := e.pool.Query(ctx, typicalDirsSQL(split), hourlyArgs(agentID, split)...)
 	if err != nil {
 		return nil, err
 	}
@@ -325,16 +304,39 @@ func buildTypicalDirs(ctx context.Context, e *Engine, agentID string, since time
 }
 
 // buildRecentDeviations は anomaly_scores テーブルから最近の逸脱を返す。
-func buildRecentDeviations(ctx context.Context, e *Engine, agentID string) ([]Deviation, error) {
+// 返り値の2つ目は窓の中の総数で、表示用のリストは deviationDisplayLimit 件で
+// 打ち切ります。
+//
+// 窓と抑制で二重に絞ります:
+//   - 時間窓が無いと、2 か月前に止まった端末が今日も赤いまま残ります
+//     (検証EC2 実測: 最終スコアが 7/12 の端末が 9/8 の画面で「異常検知」)。
+//   - suppressed の行は頻度異常検知器がアラートとして落とした分です。
+//     同じものをここで拾うと、アラート一覧より画面のほうが騒がしくなります。
+func buildRecentDeviations(ctx context.Context, e *Engine, agentID string) ([]Deviation, int, error) {
+	since := time.Now().Add(-deviationWindow)
+
+	var total int
+	if err := e.pool.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM anomaly_scores
+		WHERE agent_id = $1::uuid
+		  AND detected_at >= $2
+		  AND NOT suppressed
+	`, agentID, since).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
 	rows, err := e.pool.Query(ctx, `
 		SELECT id::text, process_name, z_score, detected_at
 		FROM anomaly_scores
 		WHERE agent_id = $1::uuid
+		  AND detected_at >= $2
+		  AND NOT suppressed
 		ORDER BY detected_at DESC
-		LIMIT 20
-	`, agentID)
+		LIMIT $3
+	`, agentID, since, deviationDisplayLimit)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 
@@ -356,9 +358,9 @@ func buildRecentDeviations(ctx context.Context, e *Engine, agentID string) ([]De
 	}
 	// 部分結果を完全な一覧として返さない（scan_truncation_guard_test.go 参照）
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return devs, nil
+	return devs, total, nil
 }
 
 func zScoreToSeverity(z float64) string {

@@ -1,0 +1,91 @@
+# 契約台数の警報（EDRSeatOverageBilled / EDRSeatCountGrowingFast）の単体試験。
+#
+# **式を書いただけでは、閾値の組み方を間違えても気づけない。** 実際に
+# promtool に評価させる。
+#
+#   bash scripts/check-prometheus-rule-tests.sh     ← CI が呼ぶのはこれ
+#
+# ★**置き場所と綴りを間違えると、1 行も走らないまま緑になる。** 最初は
+# `deploy/prometheus/rules/tests/seat_alerts_test.yml` に置いていた。CI が呼ぶ
+# スクリプトが見るのは `deploy/prometheus/tests/*.test.yml` だけなので、
+# **どこからも実行されない試験**だった（レビュー指摘、#1952）。
+# スクリプト自身が、同じ誤り（`*_test.yml` と綴った 4 本が glob から漏れ、
+# うち 3 本が一度も走っていなかった）を注記している —— **その注記を読む前に
+# 同じことを 2 つ重ねた**（場所と綴り）。
+#
+# ★**input_series の間隔を本番より粗くしないこと。** 最初 10 分間隔で書いたら、
+# 既定の lookback が 5 分なので系列が半分の時間 stale になり、`for: 30m` が
+# 積み上がらず「鳴らない」と出た。**式は正しかった**（promql_expr_test で
+# 確かめた）。本番は gauge なので scrape ごとに値が返り stale にならない。
+#
+# ★ job="edr-api" で絞っていることも試験している（detection / ingestion も
+# 同じ指標名で 0 を出すため。edr_active_agents で実際に起きている）。
+rule_files:
+  - ../rules/edr-alerts.yml
+evaluation_interval: 1m
+tests:
+- interval: 1m
+  input_series:
+  - series: edr_seat_overage{job="edr-api"}
+    values: 3+0x180
+  alert_rule_test:
+  - eval_time: 90m
+    alertname: EDRSeatOverageBilled
+    exp_alerts:
+    - exp_labels: &id001
+        severity: warning
+        team: platform
+        job: edr-api
+      exp_annotations:
+        summary: 契約台数を 3 台超過しています（翌月精算）
+        description: '契約数を 3 台超えています。**登録は止まっていません** —— 利用規約 §7.2 により、超過分は翌月の請求に乗ります。 意図した増設なら放置して構いません。意図していないなら、 休眠端末（席に数えない）と生きている端末を /admin/license で見てください。
+
+          '
+        runbook_url: https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrseatoveragebilled
+- interval: 1m
+  input_series:
+  - series: edr_seat_overage{job="edr-api"}
+    values: 0+0x180
+  alert_rule_test:
+  - eval_time: 90m
+    alertname: EDRSeatOverageBilled
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: edr_seat_overage{job="edr-detection"}
+    values: 7+0x180
+  alert_rule_test:
+  - eval_time: 90m
+    alertname: EDRSeatOverageBilled
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: edr_licensed_seats_used{job="edr-api"}
+    values: 10+0x360 14+0x240
+  alert_rule_test:
+  - eval_time: 10h
+    alertname: EDRSeatCountGrowingFast
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: edr_licensed_seats_used{job="edr-api"}
+    values: 10+0x360 15+0x240
+  alert_rule_test:
+  - eval_time: 10h
+    alertname: EDRSeatCountGrowingFast
+    exp_alerts:
+    - exp_labels: *id001
+      exp_annotations:
+        summary: 端末数が 6 時間で 5 台増えています
+        description: '席に数えている端末が 6 時間で 5 台（5 台以上かつ 20% 超） 増えました。**上限は拒否しないので、意図しない登録も止まりません** （利用規約 §7.2 の翌月精算）。席の増分は請求に出るので、 意図した増設かを確かめてください。登録トークンの漏洩もこの形で出ます。
+
+          '
+        runbook_url: https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrseatcountgrowingfast
+- interval: 1m
+  input_series:
+  - series: edr_licensed_seats_used{job="edr-api"}
+    values: 200+0x360 206+0x240
+  alert_rule_test:
+  - eval_time: 10h
+    alertname: EDRSeatCountGrowingFast
+    exp_alerts: []

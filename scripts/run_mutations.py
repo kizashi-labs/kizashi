@@ -49,6 +49,19 @@ import subprocess
 import sys
 import tempfile
 
+# **手元（Windows の cp932）でも読める形で出す。** 既定のままだと日本語の
+# 書き出しで UnicodeEncodeError になり、**検査の中身ではなく環境のせいで落ちる**
+# （通ったのに非ゼロで終わるので「手元で回したら赤だった」と読めてしまう）。
+#
+# ★**共通モジュールに出せない。** CI は `python3 -I` で流すので、兄弟モジュールの
+#   import が通らない（`-I` は `-P` を含む。実測 2026-11-16: ModuleNotFoundError）。
+#   この 6 行の重複はそのための形である。まとめないこと。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):
+        pass
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 SPECS = os.path.join(HERE, 'mutations')
@@ -115,7 +128,18 @@ def cleanup_on_exit(path: str) -> None:
         signal.signal(signum, signal.SIG_DFL)
         os.kill(os.getpid(), signum)
 
-    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    # SIGHUP は Windows に無い。属性ごと存在しないので、try の中に入れても
+    # 遅い——`signal.SIGHUP` を**評価した時点**で AttributeError になり、
+    # ValueError/OSError を捕まえる except は通らない。
+    #
+    # これで `--isolated` は Windows で必ず落ちていた。使い捨ての worktree を
+    # 作ったあと、後始末を仕掛ける段で例外になるので、**worktree だけが残る**。
+    # しかも落ちる場所が「変異を1件も走らせる前」なので、この安全な走らせ方は
+    # Windows では一度も使えていない。
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        s = getattr(signal, name, None)
+        if s is None:
+            continue
         try:
             signal.signal(s, on_signal)
         except (ValueError, OSError):
@@ -282,7 +306,11 @@ def check(want: list[str]) -> int:
         print(f'  {"ok  " if not misses else "NG  "}{name} '
               f'({len(cases)} 件中 {len(misses)} 件が当たりません{note})')
         for m in misses:
-            print(f'        {m}')
+            # 仕様名を各行にも出す。同じゲートファイルを複数の仕様が錨に
+            # していると、理由文だけではどの仕様を直せばよいか区別できない
+            # （実際に 4 仕様が同じ定数を錨にしていて、1 本だけ直して緑と
+            # 読み違えた事例がある）。
+            print(f'        [{name}.py] {m}')
         stale += len(misses)
     if stale:
         print(f'\n{stale} 件の pattern が当たりません。対象が動いています。'
@@ -292,8 +320,51 @@ def check(want: list[str]) -> int:
     return 0
 
 
+# 受け取る旗。**これ以外は拒否する。**
+KNOWN_FLAGS = ('--check', '--isolated', '--help', '-h')
+
+USAGE = """使い方: python3 scripts/run_mutations.py [旗] [仕様書名 ...]
+
+  旗なし          **全仕様の変異を本当に走らせる**（作業ツリーを書き換えます）
+  --check         仕様書が今の木を指しているかだけ見る。木は触らない
+  --isolated      使い捨ての worktree で走らせる（元の作業ツリーに触らない）
+  --help / -h     これ
+
+仕様書名を省くと全部が対象になります。`--check` を付けない呼び出しは、
+**Go のテストを変異の数だけ回し、そのあいだ作業ツリーの中身を書き換えます。**
+手元で様子だけ見たいときは `--check`、実際に回すなら `--isolated` を。
+
+★`python3 -I` では動きません（`mutate` を import するため。`-I` は `-P` を
+含むので兄弟モジュールが見えません）。`python3 scripts/run_mutations.py` と
+呼んでください。
+"""
+
+
 def main(argv: list[str]) -> int:
     args = argv[1:]
+
+    # ★**知らない旗で全変異を走らせない（2026-11-16）。**
+    #
+    # 以前は `want` を「`-` で始まらない引数」で作っていたので、**旗を
+    # 打ち間違えると黙って全仕様が対象になり、本実行が始まった。**
+    # `--help` でもそうなる。実測: `scripts/*.py` を `--help` 付きで
+    # 総当たりした別の作業で `run_mutations.py --help` が全変異を走らせ、
+    # 中断した変異が作業ツリーに残り、そのあと `--check` が赤を返した
+    # （原因を「main が壊れている」と読み違えかけた）。
+    #
+    # この道具は**作業ツリーを書き換える**。打ち間違いの既定が「全部実行」
+    # であってはならない。
+    if '--help' in args or '-h' in args:
+        print(USAGE, end='')
+        return 0
+    bad = [a for a in args if a.startswith('-') and a not in KNOWN_FLAGS]
+    if bad:
+        print(f'知らない旗です: {", ".join(bad)}')
+        print('**何も走らせていません。**（この道具は作業ツリーを書き換えます）')
+        print()
+        print(USAGE, end='')
+        return 2
+
     only_check = '--check' in args
     isolated = '--isolated' in args
     want = [a for a in args if not a.startswith('-')] or specs()
@@ -324,13 +395,27 @@ def main(argv: list[str]) -> int:
         if worktree:
             drop_worktree(worktree)
 
+    # **「確かめられなかった」を「問題あり」と混ぜません。**
+    #
+    # 仕様書が途中で終わると、以前はどちらも `NG` と出ました。実際
+    # (2026-09-05、Windows/CP932) 説明文の1文字で出力が落ち、14 件中 3 件
+    # しか走っていないのに `NG` としか出ず、**「1 件生き残った」と読み
+    # かけました**。終了コード 2 は確かめられなかったことを意味します。
     print(f'\n{"=" * 70}')
+    label = {0: 'ok  ', 2: '??  '}
     for name, code in results:
-        print(f'  {"ok  " if code == 0 else "NG  "}{name}')
-    failed = [n for n, c in results if c != 0]
+        print(f'  {label.get(code, "NG  ")}{name}'
+              + ('   （確かめられませんでした）' if code == 2 else ''))
+    failed = [n for n, c in results if c not in (0, 2)]
+    unverified = [n for n, c in results if c == 2]
+    if unverified:
+        print(f'\n{len(unverified)} 本を確かめられませんでした: {", ".join(unverified)}')
+        print('  **生き残りゼロではありません。** 走り切っていない仕様書があります')
     if failed:
         print(f'\n{len(failed)} 本が失敗しました: {", ".join(failed)}')
-        return 1
+    if failed or unverified:
+        # 確かめられなかっただけなら 2、問題があったなら 1。
+        return 1 if failed else 2
     print(f'\n{len(results)} 本すべて通りました')
     return 0
 

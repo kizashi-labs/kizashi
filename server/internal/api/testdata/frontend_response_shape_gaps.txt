@@ -1,0 +1,205 @@
+# 画面が読む項目を、サーバが一度も出していない。
+#
+# TestEveryConsoleFieldIsActuallyReturned が作る。1 行が
+# (パス, ハンドラ, サーバが出さない項目, 画面のファイル)。
+#
+# 未ルート台帳 (frontend_route_gaps.txt) は **404 になる呼び出し**しか
+# 見ない。**200 を返すが形が噛み合っていない**呼び出しは 1 件も映らない。
+#
+# 発端 (2026-10-14, #1500): /endpoints/tags/all は GET のルートが在り 200 を
+# 返していたが、サーバは {tag, color, agent_count}、画面は
+# {id, name, color, endpoint_count} を読んでいた。**color 以外すべて名前が
+# 違い、id は返っていなかった。** 本番ではタグ名も台数も undefined で、
+# USE_MOCK のときだけ綺麗に見えていた。
+#
+# 実測 (2026-10-15): 突き合わせた 214 件のうち 115 件がずれていた。
+# **1 画面で 4 つの食い違いは例外ではなく典型だった。**
+#
+# ## この台帳は減る方向にしか動かない
+#
+# 新しくずれたら落ちる。直したら「行を消せ」で落ちる。
+# **作業一覧であって恩赦ではない。**
+#
+# ## TEST_DATABASE_URL が無いと丸ごと skip する
+#
+# ルータを組み立てるのに DB が要るので、`newTestServer` の時点で skip され、
+# `go test` は **ok を返す**。台帳を直しても、1 行消しても ok になる ——
+# 「変異が生き残った」のではなく**一度も走っていない**。`-v` で `--- SKIP`
+# を見るまで気づけない。
+#
+# **migration は要らない。空の DB があればよい**（クエリは投げない）:
+#
+#   docker run -d --name gaps-pg -e POSTGRES_PASSWORD=pg -e POSTGRES_DB=t #     -p 5442:5432 postgres:16
+#   TEST_DATABASE_URL="postgres://postgres:pg@localhost:5442/t?sslmode=disable" #     go test ./internal/api/ -run TestEveryConsoleFieldIsActuallyReturned -v
+#
+# **必ず -v。** `-run` が何にも当たらなくても、SKIP でも、Go は ok を返す。
+#
+# ## 走査範囲がこのゲートの正体
+#
+# フロントの読み取り 1541 件のうち、見ているのは型つき・パスがリテラルの
+# 382 件だけ（約 4 分の 1）。内訳:
+#   型が同じファイルの interface   262   見る
+#   無名の型（その場で読める）      118   見る
+#   型引数なし・別ファイルの型      488   見ない（契約が書かれていない）
+#   パスがリテラルでない           553   見ない（${id} をルートの :id に
+#                                        寄せれば届くが、寄せ方を誤ると
+#                                        別のハンドラと突き合わせて誤検知）
+#
+# さらに、ハンドラが `c.JSON(..., 変数)` で handlers の外の型をそのまま
+# 返す 42 件は**対象外**（型を解決していないので、応答の形が読めない）。
+# 見えないものを違反と呼ぶと、直っているものが違反として並ぶ。
+# 対象外の件数は検査がログに出す —— 範囲が狭まったことが見えるように。
+#
+# ## 読み方の注意
+#
+# 「サーバが出さない項目」は**ハンドラを宣言しているファイル全体**に
+# 一度も現れない名前。関数の中だけ見ると、応答の型を別の構造体に切り出した
+# 普通の書き方を違反として並べてしまう。広く取るぶん見逃しは増えるが、
+# **出た指摘は本物**。
+#
+# ## 81 → 84（2026-10-19）キャストで型をつけた読み取りも拾う
+#
+# 走査は `apiFetch<T>(` という**型引数**だけを探していた。型を
+# キャストで書いた呼び出しは**1 件も数えていなかった**:
+#
+#   apiFetch('/api/v1/playbooks') as Promise<Playbook[]>
+#   apiFetch(`/api/v1/admin/hunting/search?${p}`) as QueryResult
+#   apiFetch(`/api/v1/yara-rules?${p}`) as { data: any[], total: number }
+#   apiFetch('/api/v1/cloud-assets').then(...) as Promise<CloudAsset[]>
+#
+# ★`admin/playbooks` の食い違いが台帳に 1 行も無かったのはこれが理由。
+# **増えたのは中身ではなく、見える範囲。** 出た 3 行:
+#
+#   /api/v1/playbooks     auto_assign, incident_type, required,
+#                         severity_threshold, steps   （step モデルは
+#                         サーバに無い。ビルダー側は #1553 で直した）
+#   /api/v1/cloud-assets  last_seen, risk_factors
+#   /api/v1/search        link, took_ms
+#
+# 型の終わりは**行末**で決める。`;` を終端にすると
+# `{ data: T[]; total: number }` を途中で切る（実測で切った）。
+# `.then(...)` を挟む書き方も拾えるよう、パスの後は行末まで緩く読む。
+#
+# 床は `minCastCalls`（gate 側）。**0 件で緑にしない** —— この形は
+# 型引数の走査に映らないので、壊れても「少し減る」だけで気づけない。
+#
+# ## 92 → 84（2026-10-15）意図して 501 を返す宛先を別枠にした
+#
+# 残り 92 行のうち **8 行**は、サーバが「未実装です」と表明して 501 を
+# 返している宛先だった。画面が読む項目を返さないのが**正しい**状態で、
+# 直す先がサーバに無い。しかも項目数が多いので、**埋めるべき穴として
+# 一番大きく見えていた**（DRP は 18 項目で台帳の最大）:
+#
+#   DRPHandler.ListMonitors                     18 項目  admin/drp
+#   SecurityAssessmentHandler.ListAssessments   16 項目  admin/security-assessment
+#   AlertRoutingHandler.ListRules               11 項目  admin/alert-routing
+#   ComplianceRemediationHandler.ListRules       9 項目  admin/compliance-remediation
+#   ComplianceRemediationHandler.ListExecutions  7 項目  admin/compliance-remediation
+#   ITDRHandler.{ListRules,ListIncidents,GetTopRiskyUsers}  各 1 項目  admin/itdr
+#
+# 判定は 2 条件の**両方**（`unimplementedResponders`）:
+#   - 本体に `http.StatusNotImplemented` か `…Unimplemented(c, …)` がある
+#   - 本体に `http.StatusOK` が**無い**
+#
+# 2 つ目が肝。条件つきで 501 も返すが普通に 200 も返す口を外すと、
+# **本物の食い違いがその陰に隠れる。** 実測で全 1610 ハンドラのうち
+# 501 を含むのが 58 本、うち 200 を含まないのが 57 本。
+#
+# ★**恩赦の行を台帳に残さない。** 実装が入れば 501 が消え、何もしなくても
+# 比較に戻る。逆向きも検査がある（`TestAnUnimplementedEndpointIsNotCounted
+# AsAShapeGap`）: DRP が 200 を返すようにすると**落ちる**。実際に変異で
+# 確かめた —— 台帳に 18 項目の行が戻り、名指しの検査も落ちた。
+#
+# ## 123 → 95（2026-10-15）ハンドラが import している型も見る
+#
+# 走査は `handlers/` だけを読んでいた。ハンドラが別パッケージの型を
+# 返すと（`gin.H{"data": versions}` の versions が
+# `autoupdate.AgentVersion`）、**その型の json タグが見えず、サーバが
+# 実際に返している項目を「欠落」として並べていた。**
+# ハンドラのファイルが import している `internal/` のパッケージ（実測
+# 69 個）の json タグも、そのファイルのキーに足すようにした。
+#
+# 効いた例: agent-profiles は 15 項目が「欠落」だったが、**残ったのは 3 件**。
+# その 3 件は本物 —— 画面は collection_interval / heartbeat_interval を
+# 読むが、`agentconfig.Profile` が持つのは `*_sec` 付きの名前で、
+# agent_count はどこにも無い。
+# ★ この例の `agent-profiles` は **2026-11-30 に機能ごと畳んだ**（台帳 P5-43）。
+#   注記は走査の効き目の記録として残す。**表の行はこのとき外した** ——
+#   測れない呼び出しが表に残ると、この検査は逆向き（表にあるのに
+#   測れない）で赤になる。
+#
+# ★`internal/` を無差別に見ると、**どこかに同じ名前の json タグが
+# あれば「返している」ことになる**。それは走査ではなく願望。
+# import に限れば「このハンドラが触れる型」という根拠がある。
+# それでも過大評価ではある（import していても返しているとは限らない）——
+# **見逃しは増えるが、出た指摘は本物**という既存の向きと同じ。
+#
+# ## 115 → 122（2026-10-15、同じ日のうちに）
+#
+# 項目を拾う正規表現が行頭に錨を下ろしていたため、
+# `{ id: string; name: string }` のように**1 行に並んだ項目を 1 つしか**
+# 拾えていなかった。**増えたのは中身ではなく、見える範囲。**
+#
+# ★この修正の途中で複数行行形式を壊した。件数は 115 → 38 に「減り」、
+# 数字だけ見れば改善に見えた。気づけたのは**実コードで確かめた本物
+# （ai-triage/results の timestamp）が消えた**から。
+# **全体集計では、走査の破損と改善が同じ顔をする。**
+# だから TestAKnownShapeGapStaysDetected が 1 件を名指しで固定している。
+#
+# ## 122 → 123（2026-10-15）agent-update を {data:[...]} に揃えた
+#
+# ★**この 4 行は偽陽性だった。** 走査が handlers/ しか見ていなかったので、
+# autoupdate パッケージの型 (PendingUpdate / AgentVersion / RolloutStat)
+# が持つ json タグが見えなかった。**サーバは実際に返していた。**
+# 上の「123 → 95」で import を辿るようにして、4 行とも消えた。
+#
+#   agent-update/pending        current_version, target_version,
+#                               triggered_at, hostname  ← 全部返している
+#   agent-update/versions       arch, created_at, is_latest,
+#                               release_notes            ← 全部返している
+#   agent-update/rollout-stats  count, percent           ← 全部返している
+#
+# 直す前は camelCase（agentId / currentVersion / scheduledAt …）で、
+# **そちらは本物の食い違い**だった。snake_case に揃えたので実物は
+# 直っているが、走査には同じ「欠落」として見える。
+#
+# ## なぜ対象外にしなかったか（実測して却下した）
+#
+# `c.JSON(..., stats)` を対象外にするのと同じ理屈で
+# `c.JSON(..., gin.H{"data": stats})` も対象外にしようとした。
+# 該当するハンドラは 137 箇所あり、**突き合わせが 214 → 133 件（38%減）**
+# になって自己検査 minCompared=150 が止めた。
+# 下限を下げれば通るが、それは**ゲートを弱めて辻褄を合わせる**こと。
+#
+# ★本筋は走査が handlers/ の外の型を解決すること。**別の変更にした**
+# （上の「123 → 95」）。4 行は消え、対象外も 43 → 42 件になった。
+/api/v1/admin/ai-triage/results	AITriageHandler.ListResults	timestamp	frontend/app/admin/ai-triage/page.tsx
+/api/v1/admin/ai-triage/rules	AITriageHandler.ListRules	active,logic	frontend/app/admin/ai-triage/page.tsx
+/api/v1/admin/dlp/violations	DLPHandler.ListViolations	agent_hostname,rule_name	frontend/app/admin/dlp/page.tsx
+/api/v1/admin/enrichment/sources	ContextEnrichmentHandler.ListSources	last_checked	frontend/app/admin/enrichment/page.tsx
+/api/v1/admin/feature-flags	FeatureFlagHandler.List	protected,total	frontend/app/admin/feature-flags/page.tsx
+/api/v1/admin/honeynet/nodes	HoneynetHandler.ListNodes	banner,port	frontend/app/admin/honeynet/page.tsx
+/api/v1/admin/honeypots	HoneypotHandler.List	agent_hostname,last_accessed	frontend/app/admin/honeypots/page.tsx
+/api/v1/admin/honeypots/stats	HoneypotHandler.GetStats	accesses_today,unique_source_ips	frontend/app/admin/honeypots/page.tsx
+/api/v1/admin/log-sources	LogIngestionHandler.ListSources	active,enrichment_status,errors_today,ingested_today	frontend/app/admin/log-sources/page.tsx
+/api/v1/admin/log-sources	LogIngestionHandler.ListSources	enrichment_status	frontend/app/admin/log-sources/page.tsx
+/api/v1/admin/notification-templates	NotificationTemplateHandler.List	event_type,type	frontend/app/admin/notification-templates/page.tsx
+/api/v1/admin/oncall	OnCallHandler.ListIntegrations	last_event	frontend/app/admin/oncall/page.tsx
+/api/v1/admin/ransomware/events	RansomwareHandler.ListEvents	timeline,timestamp	frontend/app/admin/ransomware-protection/page.tsx
+/api/v1/admin/remediation/pending-rollbacks	RemediationHandler.ListPendingRollbacks	scheduled_at	frontend/app/admin/auto-remediation/page.tsx
+/api/v1/admin/threat-intel/feeds	ThreatIntelHandler.ListFeeds	fetch_interval,last_sync	frontend/app/admin/threat-intelligence/page.tsx
+/api/v1/admin/threat-intel/iocs	ThreatIntelHandler.ListIOCs	expires	frontend/app/admin/threat-intelligence/page.tsx
+/api/v1/admin/watchlist	WatchlistHandler.List	hit_trend	frontend/app/admin/watchlist/page.tsx
+/api/v1/admin/ztna/devices	ZTNAHandler.GetDevicePosture	last_checked,os,version	frontend/app/admin/ztna/page.tsx
+/api/v1/alerts/geo-stats	AlertHandler.GeoStats	country,flag,threats	frontend/app/dashboard/page.tsx
+/api/v1/compliance	ComplianceHandler.Summary	last_assessment,next_due	frontend/app/executive/page.tsx
+/api/v1/compliance/summary	ComplianceHandler.Summary	total_playbooks	frontend/app/admin/executive-dashboard/page.tsx
+/api/v1/health/detailed	DetailedHealthHandler.DetailedHealth	api_version,build,environment	frontend/app/help/page.tsx
+/api/v1/privacy/subjects	GDPRHandler.ListSubjects	deletion_requested	frontend/app/admin/privacy/page.tsx
+/api/v1/rules/sync/status	RuleHandler.SyncStatus	last_sync,rules_synced,syncing	frontend/app/rules/page.tsx
+/api/v1/sandbox/submissions	SandboxHandler.ListSubmissions	agent_hostname,duration_seconds,estimated_seconds,priority	frontend/app/sandbox/page.tsx
+/api/v1/siem/targets	SIEMHandler.List	last_test,last_test_ok	frontend/app/settings/siem/page.tsx
+/api/v1/soc-metrics	SOCMetricsHandler.FrontendMetrics	analyst,analyst_workload,mttd_minutes,mttr_minutes	frontend/app/soc-metrics/page.tsx
+/api/v1/soc/tickets	SOCTicketHandler.List	comment_count	frontend/app/soc/tickets/page.tsx
+/api/v1/threat-hunting/saved	HuntHandler.ListSavedHunts	endTime,startTime,timeRange	frontend/app/threat-hunting/page.tsx
+/api/v1/users	UsersHandler.List	users	frontend/app/admin/mfa-management/page.tsx

@@ -28,6 +28,9 @@ type MaintenanceWindow struct {
 }
 
 // MaintenanceWindowStore handles maintenance window persistence.
+//
+// 保守時間枠はテナントのもの（migration 507）。どの操作もテナントを受け取って
+// 絞る。以前は /maintenance-windows が全テナントの枠を返し、書き換え・削除できた。
 type MaintenanceWindowStore struct {
 	pool *pgxpool.Pool
 }
@@ -38,7 +41,7 @@ func NewMaintenanceWindowStore(pool *pgxpool.Pool) *MaintenanceWindowStore {
 }
 
 // List returns all maintenance windows ordered by start_time DESC.
-func (s *MaintenanceWindowStore) List(ctx context.Context) ([]*MaintenanceWindow, error) {
+func (s *MaintenanceWindowStore) List(ctx context.Context, tenantID string) ([]*MaintenanceWindow, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, name, COALESCE(description,''),
 		       start_time, end_time,
@@ -48,7 +51,8 @@ func (s *MaintenanceWindowStore) List(ctx context.Context) ([]*MaintenanceWindow
 		       enabled, created_by::text,
 		       created_at, updated_at
 		FROM maintenance_windows
-		ORDER BY start_time DESC`)
+		WHERE tenant_id = $1::uuid
+		ORDER BY start_time DESC`, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -89,7 +93,10 @@ func (s *MaintenanceWindowStore) List(ctx context.Context) ([]*MaintenanceWindow
 }
 
 // Create inserts a new maintenance window and returns the created record.
-func (s *MaintenanceWindowStore) Create(ctx context.Context, w *MaintenanceWindow) (*MaintenanceWindow, error) {
+func (s *MaintenanceWindowStore) Create(ctx context.Context, tenantID string, w *MaintenanceWindow) (*MaintenanceWindow, error) {
+	if tenantID == "" {
+		return nil, errTenantRequired
+	}
 	if w.AffectedAgents == nil {
 		w.AffectedAgents = []string{}
 	}
@@ -105,8 +112,8 @@ func (s *MaintenanceWindowStore) Create(ctx context.Context, w *MaintenanceWindo
 		   recurring, recurrence_pattern,
 		   suppress_alerts, suppress_notifications,
 		   affected_agents, affected_groups,
-		   enabled, created_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::uuid)
+		   enabled, created_by, tenant_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::uuid, $13::uuid)
 		RETURNING id, name, COALESCE(description,''),
 		          start_time, end_time,
 		          recurring, COALESCE(recurrence_pattern,''),
@@ -118,7 +125,7 @@ func (s *MaintenanceWindowStore) Create(ctx context.Context, w *MaintenanceWindo
 		w.Recurring, w.RecurrencePattern,
 		w.SuppressAlerts, w.SuppressNotifications,
 		w.AffectedAgents, w.AffectedGroups,
-		w.Enabled, nilIfEmpty(w.CreatedBy),
+		w.Enabled, nilIfEmpty(w.CreatedBy), tenantID,
 	).Scan(
 		&created.ID, &created.Name, &created.Description,
 		&created.StartTime, &created.EndTime,
@@ -142,7 +149,7 @@ func (s *MaintenanceWindowStore) Create(ctx context.Context, w *MaintenanceWindo
 }
 
 // Get retrieves a single maintenance window by ID.
-func (s *MaintenanceWindowStore) Get(ctx context.Context, id string) (*MaintenanceWindow, error) {
+func (s *MaintenanceWindowStore) Get(ctx context.Context, tenantID, id string) (*MaintenanceWindow, error) {
 	w := &MaintenanceWindow{}
 	var createdBy *string
 	err := s.pool.QueryRow(ctx, `
@@ -154,7 +161,7 @@ func (s *MaintenanceWindowStore) Get(ctx context.Context, id string) (*Maintenan
 		       enabled, created_by::text,
 		       created_at, updated_at
 		FROM maintenance_windows
-		WHERE id = $1`, id,
+		WHERE id = $1 AND tenant_id = $2::uuid`, id, tenantID,
 	).Scan(
 		&w.ID, &w.Name, &w.Description,
 		&w.StartTime, &w.EndTime,
@@ -178,7 +185,7 @@ func (s *MaintenanceWindowStore) Get(ctx context.Context, id string) (*Maintenan
 }
 
 // Update modifies an existing maintenance window by ID.
-func (s *MaintenanceWindowStore) Update(ctx context.Context, id string, w *MaintenanceWindow) (*MaintenanceWindow, error) {
+func (s *MaintenanceWindowStore) Update(ctx context.Context, tenantID, id string, w *MaintenanceWindow) (*MaintenanceWindow, error) {
 	if w.AffectedAgents == nil {
 		w.AffectedAgents = []string{}
 	}
@@ -196,7 +203,7 @@ func (s *MaintenanceWindowStore) Update(ctx context.Context, id string, w *Maint
 		    suppress_alerts = $8, suppress_notifications = $9,
 		    affected_agents = $10, affected_groups = $11,
 		    enabled = $12, updated_at = NOW()
-		WHERE id = $1
+		WHERE id = $1 AND tenant_id = $13::uuid
 		RETURNING id, name, COALESCE(description,''),
 		          start_time, end_time,
 		          recurring, COALESCE(recurrence_pattern,''),
@@ -210,7 +217,7 @@ func (s *MaintenanceWindowStore) Update(ctx context.Context, id string, w *Maint
 		w.Recurring, w.RecurrencePattern,
 		w.SuppressAlerts, w.SuppressNotifications,
 		w.AffectedAgents, w.AffectedGroups,
-		w.Enabled,
+		w.Enabled, tenantID,
 	).Scan(
 		&updated.ID, &updated.Name, &updated.Description,
 		&updated.StartTime, &updated.EndTime,
@@ -234,8 +241,8 @@ func (s *MaintenanceWindowStore) Update(ctx context.Context, id string, w *Maint
 }
 
 // Delete removes a maintenance window by ID.
-func (s *MaintenanceWindowStore) Delete(ctx context.Context, id string) error {
-	result, err := s.pool.Exec(ctx, "DELETE FROM maintenance_windows WHERE id = $1", id)
+func (s *MaintenanceWindowStore) Delete(ctx context.Context, tenantID, id string) error {
+	result, err := s.pool.Exec(ctx, "DELETE FROM maintenance_windows WHERE id = $1 AND tenant_id = $2::uuid", id, tenantID)
 	if err != nil {
 		return err
 	}
@@ -246,13 +253,14 @@ func (s *MaintenanceWindowStore) Delete(ctx context.Context, id string) error {
 }
 
 // IsActive returns true if any enabled maintenance window is currently active.
-func (s *MaintenanceWindowStore) IsActive(ctx context.Context) (bool, error) {
+func (s *MaintenanceWindowStore) IsActive(ctx context.Context, tenantID string) (bool, error) {
 	var count int
 	err := s.pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM maintenance_windows
 		WHERE enabled = TRUE
+		  AND tenant_id = $1::uuid
 		  AND start_time <= NOW()
-		  AND end_time >= NOW()`).Scan(&count)
+		  AND end_time >= NOW()`, tenantID).Scan(&count)
 	if err != nil {
 		return false, err
 	}
@@ -260,7 +268,7 @@ func (s *MaintenanceWindowStore) IsActive(ctx context.Context) (bool, error) {
 }
 
 // ListActive returns currently active maintenance windows.
-func (s *MaintenanceWindowStore) ListActive(ctx context.Context) ([]*MaintenanceWindow, error) {
+func (s *MaintenanceWindowStore) ListActive(ctx context.Context, tenantID string) ([]*MaintenanceWindow, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, name, COALESCE(description,''),
 		       start_time, end_time,
@@ -271,9 +279,10 @@ func (s *MaintenanceWindowStore) ListActive(ctx context.Context) ([]*Maintenance
 		       created_at, updated_at
 		FROM maintenance_windows
 		WHERE enabled = TRUE
+		  AND tenant_id = $1::uuid
 		  AND start_time <= NOW()
 		  AND end_time >= NOW()
-		ORDER BY start_time DESC`)
+		ORDER BY start_time DESC`, tenantID)
 	if err != nil {
 		return nil, err
 	}

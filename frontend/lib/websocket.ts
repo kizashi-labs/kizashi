@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import type { Alert } from '@/types/api'
+import { fetchStreamTicket, openTicketedEventSource } from '@/lib/api'
 
 type SSEMessage =
   | { type: 'alert'; data: Alert }
@@ -36,11 +37,27 @@ export function useRealtimeAlerts(token?: string | null) {
   const MAX_RECONNECT_ATTEMPTS = 10
   // Track seen alert IDs to avoid double-counting on reconnect.
   const seenIds = useRef<Set<string>>(new Set())
+  // アンマウントの後にチケットが届いても開かないための印
+  const closedRef = useRef(false)
 
   const connect = useCallback(() => {
     if (reconnectAttempts.current >= MAX_RECONNECT_ATTEMPTS) return
-    // Build SSE URL; append token if available.
-    const url = token ? `/ws/alerts?token=${encodeURIComponent(token)}` : '/ws/alerts'
+    if (!token) return
+    // ログインのトークンを URL に載せず、使い捨てのチケットで繋ぐ（台帳 P1-28）。
+    // 繋ぎ直すたびに取り直す（使ったチケットは断られる）。
+    void fetchStreamTicket().then((ticket) => {
+    if (closedRef.current) return
+    if (!ticket) {
+      // チケットが取れなかった（api の再起動中・一時的な断線など）。EventSource を
+      // 作っていないので onerror の繋ぎ直しは走らない。同じ待ち時間で取り直す。
+      reconnectAttempts.current += 1
+      if (reconnectAttempts.current < MAX_RECONNECT_ATTEMPTS) {
+        const delay = Math.min(5000 * Math.pow(2, reconnectAttempts.current - 1), 60000)
+        reconnectTimer.current = setTimeout(connect, delay)
+      }
+      return
+    }
+    const url = `/ws/alerts?ticket=${encodeURIComponent(ticket)}`
     let es: EventSource
     try {
       es = new EventSource(url)
@@ -99,11 +116,14 @@ export function useRealtimeAlerts(token?: string | null) {
     }
 
     esRef.current = es
+    })
   }, [token])
 
   useEffect(() => {
+    closedRef.current = false
     connect()
     return () => {
+      closedRef.current = true
       if (reconnectTimer.current) clearTimeout(reconnectTimer.current)
       esRef.current?.close()
     }
@@ -124,19 +144,19 @@ export function useAgentEventStream(agentID: string) {
   const esRef = useRef<EventSource | null>(null)
 
   useEffect(() => {
-    const es = new EventSource(`/ws/agents/${agentID}/events`)
-
-    es.onmessage = (event) => {
-      try {
-        const evt = JSON.parse(event.data)
-        setEvents(prev => [evt, ...prev].slice(0, 200))
-      } catch (e) {
-        console.error('SSE parse error:', e)
+    // 以前は認証なしで開いていて、サーバ（JWT 必須）に必ず 401 で断られていた。
+    // 使い捨てのチケットで繋ぐ（台帳 P1-28）。
+    return openTicketedEventSource(`/ws/agents/${agentID}/events`, (es) => {
+      es.onmessage = (event) => {
+        try {
+          const evt = JSON.parse(event.data)
+          setEvents(prev => [evt, ...prev].slice(0, 200))
+        } catch (e) {
+          console.error('SSE parse error:', e)
+        }
       }
-    }
-
-    esRef.current = es
-    return () => es.close()
+      esRef.current = es
+    })
   }, [agentID])
 
   return { events }

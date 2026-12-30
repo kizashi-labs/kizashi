@@ -6,6 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/edr-platform/server/internal/safego"
 )
 
 // entry is a single cached value with an expiry timestamp.
@@ -33,13 +35,13 @@ type Cache struct {
 // expired entries at the given cleanupInterval.
 func New(cleanupInterval time.Duration) *Cache {
 	c := &Cache{}
-	go func() {
+	safego.Loop("cache.New", func() {
 		ticker := time.NewTicker(cleanupInterval)
 		defer ticker.Stop()
 		for range ticker.C {
 			c.evictExpired()
 		}
-	}()
+	})
 	return c
 }
 

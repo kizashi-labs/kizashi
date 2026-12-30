@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/edr-platform/server/internal/detection"
@@ -35,7 +36,7 @@ func (a *storeAdapter) setIncidentStore(is *store.IncidentStore) {
 // Title/severity are built by detection.BuildCorrelationIncidentContent so a
 // multi-technique kill chain is a single, higher-severity case rather than N
 // per-technique fragments.
-func (a *storeAdapter) CreateCorrelationIncident(ctx context.Context, agentID string, techniques []string, alertCount int) (string, error) {
+func (a *storeAdapter) CreateCorrelationIncident(ctx context.Context, agentID string, signals []detection.TechniqueSignal, alertCount int) (string, error) {
 	if a.incidentStore == nil {
 		return "", fmt.Errorf("CreateCorrelationIncident: incidentStore が設定されていません")
 	}
@@ -51,14 +52,85 @@ func (a *storeAdapter) CreateCorrelationIncident(ctx context.Context, agentID st
 		}
 	}
 
-	title, description, severity := detection.BuildCorrelationIncidentContent(displayName, techniques, alertCount)
+	title, description, severity := detection.BuildCorrelationIncidentContent(displayName, signals, alertCount)
 	inc := &store.Incident{
 		Title:       title,
 		Description: description,
 		Severity:    severity,
 		Status:      "open",
 	}
-	return a.incidentStore.Insert(ctx, inc)
+	// 端末のテナントに作る（段階 0）。紐付けるアラートは SaveAlert が端末のテナントに
+	// 書いているので、インシデントも揃えないとテナントをまたいだ紐付けになる。
+	// 引けなければ ""（列の既定 ＝ 今までどおり）。
+	tenant, err := store.LookupAgentTenant(ctx, a.pool, agentID)
+	if err != nil {
+		slog.Warn("CreateCorrelationIncident: 端末のテナントを引けません。既定のテナントに作ります",
+			"agent_id", agentID, "error", err)
+	}
+	return a.incidentStore.InsertInTenant(ctx, inc, tenant)
+}
+
+// EscalateCorrelationIncident satisfies detection.IncidentCreator. It raises an
+// existing case's title and severity when later activity is broader than what the
+// case was opened with. **引き上げるだけで、下げない。**
+//
+// ★**再利用を 1 時間から「開いている限り」へ延ばしたので要る。**
+//
+// 以前は窓ごとに新しいインシデントが立っていたので、後から来た多段攻撃は
+// それ自身の重大度 9-10 のインシデントになっていた。吸収するようにすると、
+// 同じ活動が**ケースを立てたときの重大度のまま**になる。
+// **積み上がりを直すために重大事案の信号を消しては本末転倒である。**
+func (a *storeAdapter) EscalateCorrelationIncident(ctx context.Context, incidentID, agentID string,
+	signals []detection.TechniqueSignal, alertCount int) error {
+	if a.pool == nil {
+		return fmt.Errorf("EscalateCorrelationIncident: pool が設定されていません")
+	}
+
+	displayName := agentID
+	var hostname string
+	if err := a.pool.QueryRow(ctx,
+		`SELECT COALESCE(hostname, '') FROM agents WHERE id = $1::uuid`, agentID,
+	).Scan(&hostname); err == nil && hostname != "" {
+		displayName = hostname
+	}
+
+	title, _, severity := detection.BuildCorrelationIncidentContent(displayName, signals, alertCount)
+	basis := detection.CorrelationSeverity(signals)
+
+	// ★**`WHERE severity < $3` で引き上げだけにする。**
+	//
+	// 読んでから書く形にすると、5 分ごとの走行が重なったときに低い側が
+	// 勝ち得る。**述語で絞れば読み出しが要らず、競合もしない。**
+	//
+	// 説明欄は**置き換えずに追記する**。`IncidentEscalator` と
+	// `StaleIncidentCloser` が同じ欄に印を書いており
+	// （`[自動エスカレーション]` / `[自動クローズ]`）、置き換えると
+	// それらの記録が消える。
+	tag, err := a.pool.Exec(ctx, `
+		UPDATE incidents
+		   SET title       = $2,
+		       severity    = $3,
+		       description = COALESCE(description, '') || $4,
+		       updated_at  = NOW()
+		 WHERE id = $1::uuid
+		   AND severity < $3`,
+		incidentID, title, severity,
+		"\n\n[自動エスカレーション] "+time.Now().Format("2006-01-02 15:04:05")+
+			": 同じケースに、より重い活動が加わりました（MITRE テクニック "+
+			fmt.Sprintf("%d 個, アラート %d 件, 構成アラートの最大 %d, 後段の戦術 %d 個",
+				len(signals), alertCount, basis.Peak, len(basis.LateTactics))+
+			"）。重大度を "+fmt.Sprintf("%d", severity)+" へ引き上げ、題名を測り直しました。")
+	if err != nil {
+		return fmt.Errorf("EscalateCorrelationIncident: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		// **引き上げた事実は必ず出す。** 画面の重大度が後から変わるので、
+		// 「いつ・何が理由で上がったのか」を追えないと事故と区別がつかない。
+		slog.Info("CorrelationEngine: 相関インシデントの重大度を引き上げました",
+			"incident_id", incidentID, "agent_id", agentID,
+			"severity", severity, "signals", signals, "alert_count", alertCount)
+	}
+	return nil
 }
 
 // LinkAlerts satisfies detection.IncidentCreator. It attaches the constituent
@@ -86,7 +158,13 @@ func (a *storeAdapter) GetRecentEvents(agentID string, limit int) ([]detection.E
 	if a.pool == nil {
 		return nil, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// **名乗りが要ります。** インターフェースが ctx を取らないので、ここは
+	// `context.Background()` から作り直しています —— テナントも名乗りも
+	// 持たない ctx です。`events` はビューでテナントを絞るようになったので
+	// （migration 469）、名乗らないと **0 行**が返り、エンリッチメントは
+	// 「この端末には何も起きていない」と読みます。**エラーは出ません。**
+	// 検知はテナントを跨ぐ背景の仕事なので、名乗るのが正しい姿です。
+	ctx, cancel := context.WithTimeout(store.WithSystemAccess(context.Background()), 10*time.Second)
 	defer cancel()
 
 	rows, err := a.pool.Query(ctx, `
@@ -167,7 +245,12 @@ func summarizeRaw(eventType string, data map[string]interface{}) string {
 
 // GetAlertHistory satisfies detection.AlertStore.
 func (a *storeAdapter) GetAlertHistory(agentID string, days int) ([]detection.AlertSummary, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// **ここは events の変更より前から壊れていました。** `alerts` は
+	// migration 453 で抜け道を落としてあるので、名乗らない ctx から引くと
+	// 0 行です —— つまり「過去のアラート履歴」を材料にする判定は、この
+	// 経路では常に履歴なしで動いていました。GetRecentEvents と同じ理由で
+	// 名乗ります。
+	ctx, cancel := context.WithTimeout(store.WithSystemAccess(context.Background()), 10*time.Second)
 	defer cancel()
 
 	rows, err := a.alertStore.GetAlertHistory(ctx, agentID, days)
@@ -197,9 +280,14 @@ func (a *storeAdapter) SaveAlert(ctx context.Context, alert *detection.StoredAle
 		Severity:     alert.Severity,
 		Status:       alert.Status,
 		Title:        alert.Title,
+		Source:       alert.Source,
+		RuleKey:      alert.RuleKey,
 		AnomalyScore: &alert.AnomalyScore,
-		CreatedAt:    alert.CreatedAt,
-		UpdatedAt:    alert.UpdatedAt,
+		// スコアの由来も一緒に運ぶ。落とすと列が NULL になり、ボードは
+		// そのアラートをスコアの集計から外す（黙って 0 にはしない）。
+		AnomalySource: alert.AnomalySource,
+		CreatedAt:     alert.CreatedAt,
+		UpdatedAt:     alert.UpdatedAt,
 	}
 	if alert.RuleID != "" {
 		sa.RuleID = &alert.RuleID
@@ -218,6 +306,10 @@ func (a *storeAdapter) SaveAlert(ctx context.Context, alert *detection.StoredAle
 	// []string (see store.scanAlert).
 	sa.AIMITRETags = alert.MITRETags
 	sa.EventIDs = alert.EventIDs
+	// 発生時刻を落とさない。ここで落とすと列は NULL のままになり、
+	// 画面は「発生時刻を知らない」として検知時刻に落ちる —— 実際には
+	// 取れているのに、である。**この行が本体の修正の生死を握る。**
+	sa.EventTime = alert.EventTime
 	if len(alert.RawEvent) > 0 {
 		sa.RawEvent = alert.RawEvent
 	}
@@ -255,6 +347,7 @@ func (a *storeAdapter) GetAlert(ctx context.Context, id string) (*detection.Stor
 	}
 
 	da := &detection.StoredAlert{
+		RuleKey:   sa.RuleKey,
 		ID:        sa.ID,
 		AgentID:   sa.AgentID,
 		Hostname:  sa.Hostname,
@@ -299,7 +392,9 @@ func (a *storeAdapter) ListActiveSuppressions(ctx context.Context) ([]detection.
 // Loads all active IOC entries for the in-memory cache.
 func (a *storeAdapter) ListActiveIOCs(ctx context.Context) ([]detection.IOCRecord, error) {
 	rows, err := a.pool.Query(ctx, `
-		SELECT id, type, value, COALESCE(description,''), severity, COALESCE(confidence,50)
+		SELECT id, type, value, COALESCE(description,''), severity, COALESCE(confidence,50),
+		       COALESCE(match_scope, 'any'), array_to_string(feed_hosts, ','),
+		       COALESCE(tenant_id::text, '')
 		FROM ioc_entries
 		WHERE is_active = TRUE`)
 	if err != nil {
@@ -307,10 +402,18 @@ func (a *storeAdapter) ListActiveIOCs(ctx context.Context) ([]detection.IOCRecor
 	}
 	defer rows.Close()
 
+	// 配布元の組み合わせは十数通りしか無いので、同じ文字列を共有させる
+	// （百万件に 1 本ずつ持たせると、それだけで数十 MB になる）。
+	hostsSeen := map[string]string{}
 	var records []detection.IOCRecord
 	for rows.Next() {
 		var r detection.IOCRecord
-		if err := rows.Scan(&r.ID, &r.Type, &r.Value, &r.Description, &r.Severity, &r.Confidence); err == nil {
+		if err := rows.Scan(&r.ID, &r.Type, &r.Value, &r.Description, &r.Severity, &r.Confidence, &r.MatchScope, &r.FeedHosts, &r.TenantID); err == nil {
+			if shared, ok := hostsSeen[r.FeedHosts]; ok {
+				r.FeedHosts = shared
+			} else {
+				hostsSeen[r.FeedHosts] = r.FeedHosts
+			}
 			records = append(records, r)
 		}
 	}
@@ -356,4 +459,13 @@ func (a *storeAdapter) SaveResponseAction(ctx context.Context, action *detection
 		row.ErrorMsg = &action.Error
 	}
 	return a.alertStore.SaveResponseAction(ctx, row)
+}
+
+// StandbyAlertExists satisfies detection.StandbyAlertLookup: whether the api's
+// stateful-detector standby already wrote this event's alert (台帳 P5-25).
+func (a *storeAdapter) StandbyAlertExists(ctx context.Context, agentID, title, description string, at time.Time, window time.Duration) (bool, error) {
+	if a.pool == nil {
+		return false, nil
+	}
+	return store.AlertExistsNear(ctx, a.pool, agentID, title, description, detection.AlertSourceStatefulStandby, at, window)
 }

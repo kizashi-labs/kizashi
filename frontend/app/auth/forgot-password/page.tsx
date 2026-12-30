@@ -44,7 +44,7 @@ export default function ForgotPasswordPage() {
         <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-64 h-64 rounded-full bg-[#e8002d]/5 blur-3xl pointer-events-none" />
 
         <div className="relative z-10 flex flex-col items-center text-center">
-          <div className="w-20 h-20 rounded-xl bg-linear-to-br from-[#e8002d] to-[#a80020] flex items-center justify-center shadow-falcon-glow-red mb-6">
+          <div className="w-20 h-20 rounded-xl bg-linear-to-br from-[#e8002d] to-[#a80020] flex items-center justify-center shadow-kizashi-glow-red mb-6">
             <Shield className="w-10 h-10 text-white" strokeWidth={1.5} />
           </div>
           <h1 className="text-2xl font-bold text-white tracking-tight mb-2">Kizashi</h1>

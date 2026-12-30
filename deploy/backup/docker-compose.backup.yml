@@ -1,100 +1,172 @@
-version: '3.8'
+# ──────────────────────────────────────────────
+# Kizashi — PostgreSQL のバックアップ / リストア / 掃除 / 定時実行
+#
+# 本体（リポジトリの根の docker-compose.yml）とは**別のプロジェクト**として
+# 動かし、本体が作ったネットワークに外から加わる。リポジトリの根で:
+#
+#   docker compose -p edr-backup --env-file .env \
+#     -f deploy/backup/docker-compose.backup.yml --profile backup run --rm backup
+#
+# `-p edr-backup` を省かないこと。.env に COMPOSE_PROJECT_NAME があると、それが
+# 下の `name:` より強く効き、本体と同じプロジェクトに混ざる。
+#
+# （`make -C deploy/backup docker-backup` が同じことをする。手順書は
+#   docs/ops/バックアップ・リストア.md の 2-6・6-4）
+#
+# ★本体に合わせている名前は 3 つ。本体の側を変えたら、ここも変えること。
+#   server/internal/envcheck/compose_backup_refs_test.go が突き合わせる。
+#
+#   ネットワーク   <本体のプロジェクト名>_kizashi-internal / _kizashi-external
+#                  プロジェクト名は本体を置いたディレクトリ名（既定 edr-platform）。
+#                  別の名前のディレクトリに置いたか、.env に COMPOSE_PROJECT_NAME を
+#                  書いたなら、同じ値を EDR_COMPOSE_PROJECT で渡す。
+#                  ★`${COMPOSE_PROJECT_NAME}` はここでは使えない —— compose はこの
+#                  ファイルを補間するとき、それを**自分の**プロジェクト名（edr-backup）に
+#                  置き換える（2026-12-22 実測。`-p edr-backup` で edr-backup_kizashi-…
+#                  になった）
+#   DB の宛先      kizashi-postgres（本体の postgres の container_name）
+#   DB の利用者    edr / edrplatform（本体の POSTGRES_USER / POSTGRES_DB）
+#
+# ★2026-12-22 まで、この compose は**一度も起動できなかった**（見直し B6）:
+#   - 加わる先が `edr-platform_default` で、本体はそのネットワークを作らない
+#     （本体の網は kizashi-internal / kizashi-external の 2 つだけ）
+#   - ofelia が起こす `edr-backup` という名前のコンテナが、どこにも無かった
+#   - イメージ（素の postgres:16-alpine）に aws CLI が無く、`BACKUP_DEST=s3` は
+#     「AWS CLI が見つかりません」で必ず止まった
+#   - backup.sh / cleanup.sh は bash で書かれているのに `sh` で起こしていた
+#   - backup.sh はログの行が混ざったパスを upload_to_s3 へ渡していたので、
+#     aws CLI があっても S3 へは送れなかった
+#   CI はスクリプトをランナーの上で直に流すので緑のままだった。
+# ──────────────────────────────────────────────
+
+name: edr-backup
+
+# コンテナのログの上限（1 コンテナあたり 100MB × 3 本 = 300MB）。理由は
+# docker-compose.yml の同じ欄。サービスを足すときは logging も書くこと。
+x-logging: &capped-logging
+  driver: json-file
+  options:
+    max-size: "100m"
+    max-file: "3"
+
+x-backup-image: &backup-image
+  logging: *capped-logging
+  # postgres:16-alpine に bash と aws CLI を足しただけ（Dockerfile.backup）。
+  # pg_dump の版は本体の DB（timescale/timescaledb:latest-pg16）に合わせて 16。
+  image: kizashi-backup:local
+  build:
+    context: .
+    dockerfile: Dockerfile.backup
+
+# DB への接続。パスワードは URL に埋めず PGPASSWORD で渡す（記号を含む
+# パスワードでも URL を壊さない）。値は本体と同じ .env の POSTGRES_PASSWORD
+# —— だから `--env-file .env` を付けて呼ぶ。既定値は本体の compose と同じ。
+x-db-env: &db-env
+  DATABASE_URL: ${BACKUP_DATABASE_URL:-postgresql://edr@kizashi-postgres:5432/edrplatform?sslmode=disable}
+  PGPASSWORD: ${POSTGRES_PASSWORD:-edr_dev_password}
 
 services:
   backup:
-    image: postgres:16-alpine
+    <<: *backup-image
+    # ofelia（下の backup-scheduler）は**この名前の既存のコンテナ**を毎日起こす。
+    # ofelia.ini の `container` と一致していること。
+    container_name: kizashi-backup
     environment:
-      - DATABASE_URL
-      - BACKUP_DEST=${BACKUP_DEST:-local}
-      - BACKUP_DIR=/backups
-      - RETENTION_DAYS=${RETENTION_DAYS:-30}
-      - S3_BUCKET
-      - S3_PREFIX=${S3_PREFIX:-edr-backups}
-      - GCS_BUCKET
-      # AWS 認証 (S3使用時)
-      - AWS_ACCESS_KEY_ID
-      - AWS_SECRET_ACCESS_KEY
-      - AWS_DEFAULT_REGION
-      # GCS 認証 (GCS使用時)
-      - GOOGLE_APPLICATION_CREDENTIALS
+      <<: *db-env
+      BACKUP_DEST: ${BACKUP_DEST:-local}
+      BACKUP_DIR: /backups
+      RETENTION_DAYS: ${RETENTION_DAYS:-30}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_PREFIX: ${S3_PREFIX:-edr-backups}
+      GCS_BUCKET: ${GCS_BUCKET:-}
+      # AWS 認証 (S3 使用時)。EC2 のインスタンスロールで足りるなら空でよい
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-}
+      # GCS 認証 (GCS 使用時)。★イメージに gsutil は入れていない（下記）
+      GOOGLE_APPLICATION_CREDENTIALS: ${GOOGLE_APPLICATION_CREDENTIALS:-}
     volumes:
-      - ./backup.sh:/backup.sh:ro
+      # スクリプトはディレクトリで載せる（ファイル単体の bind mount は git checkout で
+      # 置き換わると古い中身を掴み続ける。台帳 P4-25）
+      - ./:/scripts:ro
       - backup_data:/backups
-      # GCS サービスアカウントキー (任意)
       - ${GCS_CREDENTIALS_FILE:-/dev/null}:/gcp-credentials.json:ro
-    command: ["sh", "/backup.sh"]
+    # 引数はそのまま backup.sh へ渡る（`run --rm backup --s3`）
+    entrypoint: ["bash", "/scripts/backup.sh"]
     profiles:
       - backup
+      # 定時実行は、このコンテナを作っておく必要がある（depends_on で作らせる）
+      - backup-scheduler
     networks:
-      - edr-net
-    # aws-cli / gsutil を含むカスタムイメージが必要な場合は下記を有効化
-    # build:
-    #   context: .
-    #   dockerfile: Dockerfile.backup
+      # DB は internal 網にしか居ない。internal 網は外へ出られないので、
+      # S3 へ送るには external 網にも加わる
+      - kizashi-internal
+      - kizashi-external
 
   restore:
-    image: postgres:16-alpine
+    <<: *backup-image
     environment:
-      - DATABASE_URL
-      - BACKUP_DIR=/backups
-      # AWS 認証
-      - AWS_ACCESS_KEY_ID
-      - AWS_SECRET_ACCESS_KEY
-      - AWS_DEFAULT_REGION
-      # GCS 認証
-      - GOOGLE_APPLICATION_CREDENTIALS
+      <<: *db-env
+      BACKUP_DIR: /tmp/edr-restore
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-}
+      GOOGLE_APPLICATION_CREDENTIALS: ${GOOGLE_APPLICATION_CREDENTIALS:-}
     volumes:
-      - ./restore.sh:/restore.sh:ro
-      - backup_data:/backups
+      - ./:/scripts:ro
+      - backup_data:/backups:ro
       - ${GCS_CREDENTIALS_FILE:-/dev/null}:/gcp-credentials.json:ro
-    # 使用例: docker compose run --rm restore sh /restore.sh <backup_file>
-    entrypoint: ["sh"]
-    command: ["/restore.sh"]
+    # 使用例: docker compose … run --rm restore --force /backups/<backup_file>
+    #         （引数はそのまま restore.sh へ渡る。引数なしなら使い方を出す）
+    # bash で動かす（restore.sh は PIPESTATUS と [[ ]] を使う。alpine の sh は
+    # busybox ash なので、sh で起こすと pg_restore の終了コードを読めない）。
+    entrypoint: ["bash", "/scripts/restore.sh"]
+    command: ["--help"]
     profiles:
       - restore
     networks:
-      - edr-net
+      - kizashi-internal
+      - kizashi-external
 
   cleanup:
-    image: postgres:16-alpine
+    <<: *backup-image
     environment:
-      - BACKUP_DIR=/backups
-      - RETENTION_DAYS=${RETENTION_DAYS:-30}
+      BACKUP_DIR: /backups
+      RETENTION_DAYS: ${RETENTION_DAYS:-30}
     volumes:
-      - ./cleanup.sh:/cleanup.sh:ro
+      - ./:/scripts:ro
       - backup_data:/backups
-    command: ["sh", "/cleanup.sh"]
+    # 引数はそのまま cleanup.sh へ渡る（`run --rm cleanup --dry-run`）
+    entrypoint: ["bash", "/scripts/cleanup.sh"]
     profiles:
       - cleanup
-    networks:
-      - edr-net
+    # ローカルのファイルを消すだけなので、どこにも繋がない
+    network_mode: none
 
-  # Cron-like scheduled backup using ofelia
+  # 毎日の定時実行。ofelia が docker の API で kizashi-backup を起こす
+  # （設定は ofelia.ini）。起動した時点で backup が 1 回走る（depends_on）。
   backup-scheduler:
+    logging: *capped-logging
     image: mcuadros/ofelia:latest
     depends_on:
       - backup
-    environment:
-      - DATABASE_URL
-      - BACKUP_DEST=${BACKUP_DEST:-local}
-      - BACKUP_DIR=/backups
-      - RETENTION_DAYS=${RETENTION_DAYS:-30}
-      - S3_BUCKET
-      - GCS_BUCKET
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./ofelia.ini:/etc/ofelia/config.ini:ro
     profiles:
       - backup-scheduler
-    networks:
-      - edr-net
     restart: unless-stopped
+    # docker の socket だけを使う。ネットワークは要らない
+    network_mode: none
 
 volumes:
   backup_data:
     driver: local
 
 networks:
-  edr-net:
+  kizashi-internal:
     external: true
-    name: edr-platform_default
+    name: ${EDR_COMPOSE_PROJECT:-edr-platform}_kizashi-internal
+  kizashi-external:
+    external: true
+    name: ${EDR_COMPOSE_PROJECT:-edr-platform}_kizashi-external

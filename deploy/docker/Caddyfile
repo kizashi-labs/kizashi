@@ -1,6 +1,16 @@
 # EDR Platform - Caddy Reverse Proxy
 # Automatic HTTPS via Let's Encrypt
 
+# API の口だけに掛ける CSP。
+# サイト全体の header（下）に置くと画面が動かなくなる。あのまとまりにはヘッダを
+# 消す行（-Server など）があるので、header の操作は応答を書き出す直前まで後回しに
+# なり、reverse_proxy が写した Next.js の CSP（要求ごとの nonce つき）を上書きする。
+# `?` は「上流が付けていなければ付ける」（後回しで判定する）。api は自分でも同じ CSP
+# を付けている（server/internal/api/middleware/security_headers.go）ので二重にしない。
+(api_csp) {
+    header ?Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
+}
+
 # Redirect bare HTTP to HTTPS
 http://{$EDR_DOMAIN} {
     redir https://{$EDR_DOMAIN}{uri} permanent
@@ -15,7 +25,8 @@ http://{$EDR_DOMAIN} {
 
     # REST API
     handle /api/* {
-        reverse_proxy server-api:8080
+        import api_csp
+        reverse_proxy api:8080
     }
 
     # Agent binary downloads (place agent binaries in ./downloads/ on the host)
@@ -32,13 +43,20 @@ http://{$EDR_DOMAIN} {
         reverse_proxy grafana:3000
     }
 
+    # TAXII 2.1（/taxii2/…）。/api/ の外にあり、ここに無いと Next.js の 404 になる。
+    # サーバ側で認証つき（server/internal/api/routes_noncore.go の TAXII 2.1 Server）。
+    # 単一のパスマッチャにする（Caddy は handle をパスの長さで並べ替えるので、
+    # /* より先に効く。名前付きマッチャは並べ替えの対象外で、順序に頼ることになる）。
+    handle /taxii2* {
+        import api_csp
+        reverse_proxy api:8080
+    }
+
     # WebSocket for real-time updates
     handle /ws/* {
-        reverse_proxy server-api:8080 {
-            transport http {
-                versions h2c 1.1
-            }
-        }
+        import api_csp
+        # versions に h2c を書かない。WebSocket の Upgrade まで HTTP/2 で送ろうとして 502 になる。
+        reverse_proxy api:8080
     }
 
     # Security headers
@@ -50,8 +68,7 @@ http://{$EDR_DOMAIN} {
         X-XSS-Protection "1; mode=block"
         Referrer-Policy "strict-origin-when-cross-origin"
         Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
-        # CSP is set by Next.js for frontend pages; this covers API responses
-        Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
+        # CSP はここに置かない。画面は Next.js が付け、API の口は (api_csp) が付ける
         # Remove server identification headers
         -Server
         -X-Powered-By

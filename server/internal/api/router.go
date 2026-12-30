@@ -4,6 +4,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	nethttppprof "net/http/pprof"
@@ -15,21 +16,29 @@ import (
 	"github.com/edr-platform/server/internal/api/handlers"
 	mw "github.com/edr-platform/server/internal/api/middleware"
 	"github.com/edr-platform/server/internal/auth"
+	"github.com/edr-platform/server/internal/email"
+	"github.com/edr-platform/server/internal/geoblock"
+	"github.com/edr-platform/server/internal/geoip"
 	"github.com/edr-platform/server/internal/license"
 	"github.com/edr-platform/server/internal/metrics"
 	apimw "github.com/edr-platform/server/internal/middleware"
 	"github.com/edr-platform/server/internal/ml"
 	"github.com/edr-platform/server/internal/notification"
+	"github.com/edr-platform/server/internal/redact"
+	"github.com/edr-platform/server/internal/safego"
 	"github.com/edr-platform/server/internal/store"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
 	oteltrace "go.opentelemetry.io/otel/trace"
+
+	"github.com/edr-platform/server/internal/agentstatus"
+	"github.com/edr-platform/server/internal/alertstatus"
+	"github.com/edr-platform/server/internal/businesstz"
 )
 
 // Server holds all API dependencies.
@@ -42,6 +51,12 @@ type Server struct {
 	pool        *pgxpool.Pool
 	apiKeyStore *store.APIKeyStore
 	licMgr      *license.Manager
+	// seatUsage は契約台数の超過を記録する先（利用規約 §7.2 の翌月精算）。
+	seatUsage *store.SeatUsageStore
+	// agentAuthMode は agent 向け REST の認証の強さ（EDR_AGENT_REST_AUTH）。
+	agentAuthMode mw.AgentRESTAuthMode
+	// geo は接続元の国による遮断（台帳 P3-1）。pool が無ければ nil（何もしない）。
+	geo *geoblock.Guard
 }
 
 // Handlers bundles all route handler implementations.
@@ -59,6 +74,7 @@ type Handlers struct {
 	emailMFA       *handlers.EmailMFAHandler
 	passwordPolicy *handlers.PasswordPolicyHandler
 	passwordReset  *handlers.PasswordResetHandler
+	agentRules     *handlers.AgentRulesHandler // setAgentRules で入れる
 
 	// WebSocket real-time handler
 	WebSocket *handlers.WebSocketHandler
@@ -67,6 +83,7 @@ type Handlers struct {
 	Docs            *handlers.DocsHandler
 	Dashboard       *handlers.DashboardHandler
 	Installer       *handlers.InstallerHandler
+	Cert            *handlers.CertHandler // CA の公開証明書（端末の導入が使う）
 	AlertAction     *handlers.AlertActionHandler
 	EmailVerify     *handlers.EmailVerificationHandler
 	UserPreferences *handlers.UserPreferencesHandler
@@ -145,9 +162,6 @@ type Handlers struct {
 	// Task #450: Alert Digest Email Scheduler
 
 	// Task #451: TAXII 2.1 Server
-
-	// Task #452: Agent Auto-Enrollment Approval Workflow
-	Enrollment *handlers.EnrollmentHandler
 
 	// Multi-Tenant Enhanced Management
 
@@ -454,6 +468,16 @@ func NewHandlers(
 }
 
 func NewServer(h *Handlers, wsHub *notification.WebSocketHub, auditStore *store.AuditStore, pool *pgxpool.Pool, licMgr *license.Manager, apiKeyStore ...*store.APIKeyStore) *Server {
+	// ジオブロッキング（台帳 P3-1）。pool が無ければ nil（何もしない）。
+	var geo *geoblock.Guard
+	if pool != nil {
+		geo = geoblock.New(geoblock.NewStore(pool), geoip.NewLocator())
+	}
+	return newServer(geo, h, wsHub, auditStore, pool, licMgr, apiKeyStore...)
+}
+
+// newServer は判定器（geo）を外から渡せる NewServer（試験で全ルートを総なめにするため）。
+func newServer(geo *geoblock.Guard, h *Handlers, wsHub *notification.WebSocketHub, auditStore *store.AuditStore, pool *pgxpool.Pool, licMgr *license.Manager, apiKeyStore ...*store.APIKeyStore) *Server {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
 	// Trust private networks (Docker/internal proxies) so X-Forwarded-For is used for ClientIP
@@ -468,21 +492,46 @@ func NewServer(h *Handlers, wsHub *notification.WebSocketHub, auditStore *store.
 	r.Use(otelMiddleware())
 	r.Use(mw.MetricsMiddleware())
 	r.Use(mw.SlowQueryLogger(2 * time.Second))
-	// Reject request bodies larger than 10 MB to prevent resource exhaustion.
-	r.Use(func(c *gin.Context) {
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 10<<20)
-		c.Next()
-	})
+	// ジオブロッキング（台帳 P3-1）。全体の入口ではログイン系（/api/v1/auth/*）と
+	// WebSocket（/ws*）だけを判定し、認証済みの経路は protected グループで判定する。
+	// ★**端末の経路（/api/v1/agents/:id/* など）は掛けない** —— 海外の端末を切らないため。
+	// /taxii2 は API キーで呼ぶ脅威情報の取得口（protected の外に張ってある）。
+	// 漏れは geo_blocking_routes_test.go が全ルートを総なめにして見つける。
+	r.Use(geo.PrefixMiddleware("/api/v1/auth/", "/ws", "/taxii2"))
+	r.Use(limitRequestBody)
 
 	// 10 auth attempts per 5 min per IP
 	rl := auth.NewRateLimiter(10, 5*time.Minute)
 
-	s := &Server{router: r, handlers: h, wsHub: wsHub, auditStore: auditStore, rateLimiter: rl, pool: pool, licMgr: licMgr}
+	s := &Server{router: r, handlers: h, wsHub: wsHub, auditStore: auditStore, rateLimiter: rl, pool: pool, licMgr: licMgr,
+		seatUsage:     store.NewSeatUsageStore(pool),
+		agentAuthMode: mw.AgentRESTAuthModeFromEnv(),
+		geo:           geo}
 	if len(apiKeyStore) > 0 {
 		s.apiKeyStore = apiKeyStore[0]
 	}
 	s.registerRoutes()
 	return s
+}
+
+// maxRequestBodyBytes は要求の本文の上限（資源の枯渇を防ぐ）。
+const maxRequestBodyBytes = 10 << 20
+
+// configRestorePath は設定バックアップの復元。
+const configRestorePath = "/api/v1/admin/backup/restore"
+
+// limitRequestBody は要求の本文を上限で切る。
+//
+// 設定バックアップの復元だけは上限が大きい。同梱のコミュニティ YARA ルールを
+// 同期すると（既定で同期する）バックアップは 13MB を超え、全体の上限のままでは
+// 自分で作ったバックアップを戻せなかった（実測 2026-12-29）。
+func limitRequestBody(c *gin.Context) {
+	limit := int64(maxRequestBodyBytes)
+	if c.FullPath() == configRestorePath {
+		limit = handlers.MaxConfigBackupBytes
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+	c.Next()
 }
 
 func (s *Server) registerRoutes() {
@@ -528,6 +577,11 @@ func (s *Server) registerRoutes() {
 		}
 	}
 
+	// 問い合わせ先。申し込み画面（ログイン前）も読むので公開。
+	// s.rateLimiter は使わない。ログインと同じ枠（5 分に 10 回）なので、画面を
+	// 開くだけで同じ IP の人のログインが断られる。
+	api.GET("/contact", mw.APIRateLimit(), handlers.GetContact)
+
 	// MFA setup/disable requires authentication
 	authProtected := api.Group("/auth")
 	authProtected.Use(authMiddleware(s.handlers.auth.JWTSecret, s.handlers.auth.Blocklist, s.handlers.auth.UserCache, s.apiKeyStore))
@@ -544,6 +598,7 @@ func (s *Server) registerRoutes() {
 	// では、いままでどおり張られません —— そこは `protected` と同じ状態です。
 	authProtected.Use(s.tenantMiddleware())
 	{
+		authProtected.POST("/ws-ticket", wsTicketHandler)
 		authProtected.POST("/mfa/setup", s.handlers.auth.SetupMFA)
 		authProtected.POST("/mfa/confirm", s.handlers.auth.ConfirmMFA)
 		authProtected.POST("/mfa/disable", s.handlers.auth.DisableMFA)
@@ -553,6 +608,8 @@ func (s *Server) registerRoutes() {
 
 	// ─── Protected Routes ─────────────────────────────────────
 	protected := api.Group("/")
+	// 認証より先に判定する（遮断する国からの総当たりに JWT の検証を回さない）。
+	protected.Use(s.geo.Middleware())
 	protected.Use(authMiddleware(s.handlers.auth.JWTSecret, s.handlers.auth.Blocklist, s.handlers.auth.UserCache, s.apiKeyStore))
 	protected.Use(mw.APIRateLimit())
 	if auditLog != nil {
@@ -580,6 +637,7 @@ func (s *Server) registerRoutes() {
 		agents.POST("/:id/quarantine-file", s.handlers.agents.QuarantineFile)
 		agents.POST("/:id/restore-file", s.handlers.agents.RestoreFile)
 		agents.GET("/:id/response-history", s.handlers.agents.GetResponseHistory)
+		agents.GET("/:id/generations", s.handlers.agents.Generations)
 		agents.GET("/:id/risk-score", s.handlers.agents.RiskScore)
 		agents.GET("/:id/timeline", s.handlers.events.AgentTimeline)
 	}
@@ -611,6 +669,8 @@ func (s *Server) registerRoutes() {
 	{
 		alerts.GET("", s.handlers.alerts.List)
 		alerts.GET("/stats", s.handlers.alerts.Stats)
+		// 件数・割合・グラフはこちら。一覧の 1 ページを画面で数えない（見直し B2）
+		alerts.GET("/aggregate", s.handlers.alerts.Aggregate)
 		alerts.GET("/export", mw.HeavyOperationRateLimit(), s.handlers.alerts.Export)
 		alerts.GET("/mitre-stats", s.handlers.alerts.MITREStats)
 		alerts.GET("/geo-stats", s.handlers.alerts.GeoStats)
@@ -655,50 +715,49 @@ func (s *Server) registerRoutes() {
 	// Notifications
 	notif := protected.Group("/notifications")
 	{
-		notif.GET("/channels", s.handlers.settings.ListChannels)
-		notif.POST("/channels", s.handlers.settings.CreateChannel)
-		notif.PUT("/channels/:id", s.handlers.settings.UpdateChannel)
-		notif.DELETE("/channels/:id", s.handlers.settings.DeleteChannel)
-		notif.POST("/channels/:id/test", s.handlers.settings.TestChannel)
+		// **チャンネルの `config` には資格情報が平文で入ります。**
+		// ここには adminMiddleware() が無く、`ListChannels` は config を
+		// そのまま返していたので、**読み取り専用の viewer でも SMTP の
+		// パスワードを取得できました**。検証EC2 の実測 (2026-09-04) では
+		// その値がプラットフォームの `ADMIN_PASSWORD` と同一で、
+		// **ログインできる誰でも管理者パスワードを読める**状態でした。
+		//
+		// 隣の `/settings` は最初から admin 限定です。**同じ秘密を扱う
+		// 経路が2つあり、片方だけが守られていました。**
+		notifAdmin := notif.Group("/channels")
+		notifAdmin.Use(adminMiddleware())
+		{
+			notifAdmin.GET("", s.handlers.settings.ListChannels)
+			notifAdmin.POST("", s.handlers.settings.CreateChannel)
+			notifAdmin.PUT("/:id", s.handlers.settings.UpdateChannel)
+			notifAdmin.DELETE("/:id", s.handlers.settings.DeleteChannel)
+			notifAdmin.POST("/:id/test", s.handlers.settings.TestChannel)
+		}
 
-		// Unread notification count — open critical alerts + new incidents in last 24h
-		notif.GET("/unread", func(c *gin.Context) {
-			if s.pool == nil {
-				c.JSON(http.StatusOK, gin.H{"count": 0, "urgent_alerts": 0, "new_incidents": 0})
-				return
-			}
-			ctx := c.Request.Context()
-			var urgentAlerts, newIncidents int
-			if !handlers.ReadOK(c, s.pool.QueryRow(ctx,
-				`SELECT COUNT(*) FROM alerts
-					 WHERE severity >= 9 AND status = 'open'
-					   AND created_at >= NOW() - INTERVAL '24 hours'`,
-			).Scan(&urgentAlerts)) {
-				return
-			}
-			if !handlers.ReadOK(c, s.pool.QueryRow(ctx,
-				`SELECT COUNT(*) FROM incidents
-					 WHERE status IN ('open', 'investigating')
-					   AND created_at >= NOW() - INTERVAL '24 hours'`,
-			).Scan(&newIncidents)) {
-				return
-			}
-			total := urgentAlerts + newIncidents
-			c.JSON(http.StatusOK, gin.H{
-				"count":         total,
-				"urgent_alerts": urgentAlerts,
-				"new_incidents": newIncidents,
-			})
-		})
+		// 対応が要るもの（24 時間以内の未対応の重大警報と、未クローズのインシデント）の
+		// 件数と項目。中身と経緯は notifications_unread.go。
+		notif.GET("/unread", s.notificationsUnread)
 	}
 
-	// Settings (admin only)
+	// Settings — プラットフォーム運用者のみ。settings 表は全テナント共有で、
+	// enrollment_token も 1 本（再発行すると全テナントの登録が止まる）。
+	//
+	// 期限と回数の付いた登録トークン（enrollment-tokens、migration 521）も
+	// ここに置く。登録した端末はトークンによらず既定テナントに入るので、
+	// テナントの管理者に発行させると、他テナント（既定テナント）へ端末を
+	// 送り込めてしまう。発行できるのは共通トークンと同じくプラットフォーム運用者だけ。
 	settings := protected.Group("/settings")
-	settings.Use(adminMiddleware())
+	settings.Use(platformOperatorMiddleware())
 	{
 		settings.GET("", s.handlers.settings.Get)
 		settings.PUT("", s.handlers.settings.Update)
 		settings.POST("/enrollment-token", s.handlers.settings.RegenerateToken)
+		settings.GET("/enrollment-token/legacy", s.handlers.settings.GetLegacyEnrollmentToken)
+		settings.PUT("/enrollment-token/legacy", s.handlers.settings.SetLegacyEnrollmentDeadline)
+		settings.GET("/enrollment-tokens", s.handlers.settings.ListEnrollmentTokens)
+		settings.POST("/enrollment-tokens", s.handlers.settings.IssueEnrollmentToken)
+		settings.POST("/enrollment-tokens/:id/revoke", s.handlers.settings.RevokeEnrollmentToken)
+		settings.GET("/enrollment-tokens/:id/agents", s.handlers.settings.EnrollmentTokenAgents)
 		// デイリーブリーフィング設定ステータスとテスト送信
 		settings.GET("/briefing/status", s.briefingStatusHandler())
 		settings.POST("/briefing/test", s.briefingTestHandler())
@@ -731,8 +790,25 @@ func (s *Server) registerRoutes() {
 	usersAdmin.Use(adminMiddleware())
 	{
 		usersAdmin.POST("", s.handlers.users.Create)
+		// 利用者ごとの操作履歴の画面（P3-1）。別テナントの利用者は 404。
+		usersAdmin.GET("/:id", s.handlers.users.Get)
 		usersAdmin.PUT("/:id", s.handlers.users.Update)
 		usersAdmin.DELETE("/:id", s.handlers.users.Deactivate)
+
+		// **画面にはボタンがあり、経路がありませんでした。** MFA を紛失した
+		// 利用者を管理者が救済する手段が、サーバ側に無い状態でした。
+		// 綴りの似た `/auth/mfa/disable` は「自分の MFA を外す」実装なので、
+		// そちらに繋いではいけません（users_handler.go の注記を参照）。
+		usersAdmin.POST("/:id/mfa/reset", s.handlers.users.ResetMFA)
+		usersAdmin.POST("/:id/mfa/disable", s.handlers.users.DisableMFA)
+	}
+	// ユーザー管理の画面のロックとパスワード変更の強制（P3-1）。画面が /admin/users/ の下を呼ぶので
+	// そこに置く。/admin/users の他の経路は UserMgmt が持つ（routes_noncore.go）。
+	adminUserActions := protected.Group("/admin/users")
+	adminUserActions.Use(adminMiddleware())
+	{
+		adminUserActions.PUT("/:id/lock", s.handlers.users.SetLocked)
+		adminUserActions.POST("/:id/force-reset", s.handlers.users.ForcePasswordReset)
 	}
 
 	// Session Management (legacy /sessions routes)
@@ -792,90 +868,10 @@ func (s *Server) registerRoutes() {
 	// Dashboard summary
 	protected.GET("/dashboard", s.handlers.alerts.Dashboard)
 
-	// Security posture summary (calculated from real DB data)
-	protected.GET("/security-posture", func(c *gin.Context) {
-		ctx := c.Request.Context()
-		score := 100
-
-		if s.pool != nil {
-			// Deduct points for recent critical/high alerts (last 7 days)
-			var critCount, highCount int
-			if !handlers.ReadOK(c, s.pool.QueryRow(ctx,
-				`SELECT COUNT(*) FROM alerts WHERE severity >= 9 AND created_at > NOW() - INTERVAL '7 days' AND status NOT IN ('resolved','false_positive')`).Scan(&critCount)) {
-				return
-			}
-			if !handlers.ReadOK(c, s.pool.QueryRow(ctx,
-				`SELECT COUNT(*) FROM alerts WHERE severity >= 7 AND severity < 9 AND created_at > NOW() - INTERVAL '7 days' AND status NOT IN ('resolved','false_positive')`).Scan(&highCount)) {
-				return
-			}
-
-			critDeduct := critCount * 5
-			if critDeduct > 30 {
-				critDeduct = 30
-			}
-			highDeduct := highCount * 2
-			if highDeduct > 15 {
-				highDeduct = 15
-			}
-			score -= critDeduct + highDeduct
-
-			// Deduct for low agent coverage
-			var total, online int
-			if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM agents`).Scan(&total)) {
-				return
-			}
-			if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM agents WHERE status = 'online'`).Scan(&online)) {
-				return
-			}
-			if total > 0 {
-				coverage := online * 100 / total
-				if coverage < 80 {
-					score -= 20
-				} else if coverage < 90 {
-					score -= 10
-				}
-			}
-
-			// Deduct for offline agents.
-			// 'inactive'(30日以上未確認の退役扱い)も可視性の欠落という点では
-			// 同じなので減点対象に含める。
-			var offline int
-			if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM agents WHERE status IN ('offline', 'inactive')`).Scan(&offline)) {
-				return
-			}
-			if offline > 5 {
-				score -= 5
-			}
-		}
-
-		if score < 0 {
-			score = 0
-		}
-		grade := "A"
-		switch {
-		case score < 50:
-			grade = "D"
-		case score < 65:
-			grade = "C"
-		case score < 80:
-			grade = "B"
-		}
-		riskLevel := "low"
-		if score < 65 {
-			riskLevel = "high"
-		} else if score < 80 {
-			riskLevel = "medium"
-		}
-
-		c.JSON(http.StatusOK, gin.H{
-			"score":        score,
-			"grade":        grade,
-			"trend":        0,
-			"risk_level":   riskLevel,
-			"categories":   []interface{}{},
-			"last_updated": time.Now().UTC().Format(time.RFC3339),
-		})
-	})
+	// 総合スコア。経営ダッシュボードとセキュリティ態勢の画面が同じ点を使う。
+	posture := handlers.NewSecurityPostureHandler(s.pool)
+	protected.GET("/security-posture", posture.GetScore)
+	protected.GET("/security-posture/summary", posture.GetSummary)
 
 	// Dashboard widget layout persistence
 	if s.handlers.Dashboard != nil {
@@ -892,24 +888,40 @@ func (s *Server) registerRoutes() {
 		protected.GET("/dashboard/summary", s.handlers.DashboardStats.Summary)
 	}
 
-	// WebSocket / SSE endpoints — JWT required (token accepted via ?token= for EventSource)
+	// WebSocket / SSE endpoints — 認証は使い捨てのチケット（?ticket=）かヘッダ（台帳 P1-28）
 	if s.wsHub != nil {
 		jwtMw := authMiddleware(s.handlers.auth.JWTSecret, s.handlers.auth.Blocklist, s.handlers.auth.UserCache, s.apiKeyStore)
+		// 配信は接続者のテナントに絞る（技術見直し B9。notification.WebSocketHub の注記）。
+		// テナントは認証が置いた tenant_id。tenantMiddleware は下の端末の持ち主の
+		// 確認（agents は RLS 対象）がテナントを名乗って引くために張る。
+		wsTenantMw := s.tenantMiddleware()
+		streamTenant := func(c *gin.Context) string { return c.GetString("tenant_id") }
 		s.router.GET("/ws/alerts",
-			jwtMw,
-			func(c *gin.Context) { s.wsHub.HandleAlerts(c.Writer, c.Request) },
+			jwtMw, wsTenantMw,
+			func(c *gin.Context) { s.wsHub.HandleAlerts(c.Writer, c.Request, streamTenant(c)) },
 		)
+		// :id は gin の c.Param で渡す。以前ハブは r.PathValue("id") を読んでいて
+		// gin の下では常に空になり、この経路は全端末・全テナントのアラートを流していた。
+		// 他テナントの端末・存在しない端末は、繋ぐ前に 404 で断る。
+		agentStreamGuard := handlers.RequireAgentInCallerTenant(nil, "id")
+		if s.handlers.agents != nil && s.handlers.agents.Store != nil {
+			agentStreamGuard = handlers.RequireAgentInCallerTenant(s.handlers.agents.Store, "id")
+		}
 		s.router.GET("/ws/agents/:id/events",
-			jwtMw,
-			func(c *gin.Context) { s.wsHub.HandleAgentEvents(c.Writer, c.Request) },
+			jwtMw, wsTenantMw, agentStreamGuard,
+			func(c *gin.Context) {
+				s.wsHub.HandleAgentEvents(c.Writer, c.Request, c.Param("id"), streamTenant(c))
+			},
 		)
 		s.router.GET("/ws/cloud",
-			jwtMw,
-			func(c *gin.Context) { s.wsHub.HandleCloudEvents(c.Writer, c.Request) },
+			jwtMw, wsTenantMw,
+			func(c *gin.Context) { s.wsHub.HandleCloudEvents(c.Writer, c.Request, streamTenant(c)) },
 		)
+		// 課金の画面（/admin/billing）は管理者だけなので、その更新の流れも管理者だけ。
+		// 以前は認証だけで、どの役割でも購読できた。
 		s.router.GET("/ws/billing",
-			jwtMw,
-			func(c *gin.Context) { s.wsHub.HandleBillingEvents(c.Writer, c.Request) },
+			jwtMw, wsTenantMw, adminMiddleware(),
+			func(c *gin.Context) { s.wsHub.HandleBillingEvents(c.Writer, c.Request, streamTenant(c)) },
 		)
 	}
 
@@ -923,17 +935,41 @@ func (s *Server) registerRoutes() {
 		ingestGroup := api.Group("/ingest")
 		ingestGroup.Use(sysAccess) // agents / alerts（外部の取り込み。トークン認証のみ）
 		ingestGroup.POST("/wazuh", s.handlers.ingest.WazuhAlert)
-		ingestGroup.GET("/wazuh/status", s.handlers.ingest.WazuhStatus)
+		// 状態と「今すぐ同期」は**管理画面だけが呼ぶ**ので、取り込み口の
+		// 群には置かない（台帳 P1-25）。以前はここにあり、トークンも JWT も
+		// 見ないまま、匿名で全件同期を起こせ、状態を読むたびに Wazuh Manager
+		// への認証を試みていた。パスは画面が呼ぶものと同じにしてある。
+		protected.GET("/ingest/wazuh/status", adminMiddleware(), s.handlers.ingest.WazuhStatus)
+		// 「今すぐ同期」（POST /ingest/wazuh/sync）は registerNoncoreRoutes にある。
+		// WazuhSync は noncore のハンドラで、公開版は同梱しない。
 	}
 
 	// Agent heartbeat — public endpoint, no JWT required (agent-facing)
-	api.POST("/agents/:id/heartbeat", sysAccess, s.handlers.agents.Heartbeat)
+	api.POST("/agents/:id/heartbeat", sysAccess, s.agentRESTAuth(), s.handlers.agents.Heartbeat)
+
+	// 署名済みルールバンドルの配布（台帳 P4-21、docs/design/ルール配布設計.md）。
+	//
+	// 公開版も使うので、routes_noncore.go ではなくここで登録します（公開版は
+	// あちらを空の写しに差し替える）。
+	//
+	// **旧 /yara-rules（routes_noncore.go）とは別の口です。** あちらは署名も版も無い旧経路で、
+	// 2026-12-07 に畳みました（410 を返すだけ）。こちらは署名付き・版つきで、
+	// 端末は RulesPublicKey で検証してから入れ替えます。
+	//
+	// **`agentRESTAuth` を張ります。** 設計の初稿は `/agent/rules`（名乗りなし）
+	// でしたが、それだと届く者は誰でも運用者のルール本文を読めます。ルールの
+	// 中身は「何を見ているか」そのもので、読めれば避け方が分かる。:id を取る形に
+	// して、他のエージェント向け REST と同じ認証を通します
+	// （9091 は素でも到達できる。台帳 issue_ingestion_9091_open_plaintext）。
+	if s.handlers.agentRules != nil {
+		api.GET("/agents/:id/rules", sysAccess, s.agentRESTAuth(), s.handlers.agentRules.Serve)
+	}
 
 	// Agent disk-encryption status report — public endpoint, no JWT required (agent-facing).
 	// Persists one row per agent into endpoint_encryption (upsert); the compliance
 	// scorer's PR.DS-1 (data-at-rest protection) control counts these rows.
 	if s.pool != nil {
-		api.POST("/agents/:id/encryption/report", sysAccess, func(c *gin.Context) {
+		api.POST("/agents/:id/encryption/report", sysAccess, s.agentRESTAuth(), func(c *gin.Context) {
 			agentID := c.Param("id")
 			var req struct {
 				Encrypted bool   `json:"encrypted"`
@@ -965,7 +1001,7 @@ func (s *Server) registerRoutes() {
 	// definitions as checks JSONB), plus one per-agent hardening_assessments row
 	// carrying the score and the per-check results as findings JSONB.
 	if s.pool != nil {
-		api.POST("/agents/:id/hardening/report", sysAccess, func(c *gin.Context) {
+		api.POST("/agents/:id/hardening/report", sysAccess, s.agentRESTAuth(), func(c *gin.Context) {
 			agentID := c.Param("id")
 			var req struct {
 				Benchmark string `json:"benchmark"`
@@ -1063,12 +1099,12 @@ func (s *Server) registerRoutes() {
 	}
 
 	// Agent scan results report — public endpoint, no JWT required (agent-facing)
-	api.POST("/agents/:id/scan-results", sysAccess, s.handlers.agents.ReportScanResults)
+	api.POST("/agents/:id/scan-results", sysAccess, s.agentRESTAuth(), s.handlers.agents.ReportScanResults)
 
 	// Agent quarantine completion report — public endpoint (agent-facing).
 	// The protected /quarantine POST is for human/UI callers; the agent
 	// posts here so it can authenticate via mTLS / agent-id without a JWT.
-	api.POST("/agents/:id/quarantine-result", sysAccess, s.handlers.agents.ReportQuarantineResult)
+	api.POST("/agents/:id/quarantine-result", sysAccess, s.agentRESTAuth(), s.handlers.agents.ReportQuarantineResult)
 
 	// Health check (unauthenticated)
 	s.router.GET("/health", func(c *gin.Context) {
@@ -1087,13 +1123,18 @@ func (s *Server) registerRoutes() {
 		c.JSON(http.StatusOK, resp)
 	})
 
-	// Detailed health check (unauthenticated — includes DB latency, memory, goroutines)
+	// Detailed health check
 	if s.handlers.DetailedHealth != nil {
-		// **公開経路ですが、agents / alerts / incidents を数えます**
-		// （`SELECT COUNT(*) FROM agents WHERE status='online'` ほか 3 本）。
-		// テナントを跨ぐ集計なので名乗りが要ります。同じハンドラ群でも
-		// uptime / dependencies / incidents は 4 表に触りません。
-		s.router.GET("/api/v1/health/detailed", sysAccess, s.handlers.DetailedHealth.DetailedHealth)
+		// ★**ログインを要する（2026-11-25 まで匿名で読めた）。** agents / alerts /
+		// incidents を数えるので、公開 URL に匿名で GET すると未対応インシデント
+		// 1,503・未対応アラート 2,611・オンライン端末 4 が返っていた（検証 EC2 で
+		// 実測）。使うのはログイン後の画面（管理のサーバ状態・ヘルプ）だけで、
+		// どちらも apiFetch でトークンを付けている。
+		//
+		// 以前は sysAccess で全テナントを数えていた。protected はテナントを名乗る
+		// ので、**数はそのテナントの分になる**（他テナントの件数を見せない）。
+		// uptime / dependencies / incidents は 4 表に触らないので公開のまま。
+		protected.GET("/health/detailed", s.handlers.DetailedHealth.DetailedHealth)
 		s.router.GET("/api/v1/health/uptime", s.handlers.DetailedHealth.GetUptimeStats)
 		s.router.GET("/api/v1/health/dependencies", s.handlers.DetailedHealth.GetDependencies)
 		s.router.GET("/api/v1/health/incidents", s.handlers.DetailedHealth.GetIncidentHistory)
@@ -1103,7 +1144,11 @@ func (s *Server) registerRoutes() {
 	if s.handlers.Health != nil {
 		s.router.GET("/healthz", s.handlers.Health.Live)
 		s.router.GET("/readyz", s.handlers.Health.Ready)
-		s.router.GET("/api/v1/status", s.handlers.Health.Status)
+		// ★**管理者だけ（2026-11-25 まで匿名で読めた）。** コミット・ビルド日・
+		// 適用済みマイグレーション・DB の接続数を返す。画面もスクリプトも使って
+		// おらず、使い道は運用者が世代を確かめること（世代は
+		// scripts/service-build-drift.sh がイメージのラベルで測る）。
+		protected.GET("/status", adminMiddleware(), s.handlers.Health.Status)
 	}
 
 	// pprof profiling endpoints (only when ENABLE_PPROF=true)
@@ -1120,7 +1165,18 @@ func (s *Server) registerRoutes() {
 	}
 
 	// Prometheus-compatible metrics (unauthenticated; bind to loopback in prod)
-	s.router.GET("/metrics", gin.WrapH(promhttp.Handler()))
+	//
+	// **promhttp.Handler() では手書きのカウンタが出ません。** internal/metrics は
+	// atomic.Int64 で数えているものがあり（NotifsSent / NotifsError / … ）、
+	// それらは client_golang のレジストリに載っていないため promhttp からは
+	// 見えません。実測 (2026-09-08): api が 1,130 個の指標を出していながら
+	// edr_notifications_sent_total は 1 つも無く、**api 経由で送った通知が
+	// 届いたかを外から確かめる手段がありませんでした**（detection 側だけが
+	// metrics.Handler() を使っていて見えていた）。
+	//
+	// metrics.Handler() は手書きぶんを書いたうえで DefaultGatherer も
+	// 出力するので、promhttp で見えていたものは 1 つも減りません。
+	s.router.GET("/metrics", gin.WrapH(http.HandlerFunc(metrics.Handler())))
 
 	// OpenAPI spec (unauthenticated)
 	s.router.Static("/docs", "./docs")
@@ -1132,6 +1188,11 @@ func (s *Server) registerRoutes() {
 	if s.handlers.download != nil {
 		s.router.GET("/api/v1/agents/download", s.handlers.download.GetBinary)
 		s.router.GET("/api/v1/agents/download/checksum", s.handlers.download.GetChecksum)
+		// 署名付きリリースマニフェスト。エージェントはこれを検証してからでないと
+		// 自己更新しない（台帳 P1-9）。認証不要なのは他の配布物と同じ理由で、
+		// 真正性は署名が担保しており経路の秘匿には依存しない。
+		s.router.GET("/api/v1/agents/release-manifest", s.handlers.download.GetReleaseManifest)
+		s.router.GET("/api/v1/agents/release-manifest.sig", s.handlers.download.GetReleaseManifestSignature)
 	}
 
 	// OpenAPI / Swagger UI
@@ -1149,12 +1210,23 @@ func (s *Server) registerRoutes() {
 		installer.GET("/download/:os/:arch", s.handlers.Installer.Download)
 		installer.GET("/script", s.handlers.Installer.GenerateInstallScript)
 		installer.GET("/script/:os/:arch", s.handlers.Installer.GenerateInstallScript)
+		// 上のインストーラで入れた端末を消すスクリプト（linux | darwin | windows）。
+		installer.GET("/uninstall/:os", s.handlers.Installer.Uninstaller)
 
-		// Token management — admin only (uses protected group)
-		installerAdmin := protected.Group("/admin/installer")
-		installerAdmin.GET("/tokens", s.handlers.Installer.ListTokens)
-		installerAdmin.POST("/tokens", s.handlers.Installer.CreateToken)
-		installerAdmin.DELETE("/tokens/:id", s.handlers.Installer.RevokeToken)
+		// /admin/installer/tokens（installer_tokens の発行・一覧・失効）は削除した。
+		// サーバはそのトークンをどこでも照合しておらず、使い道が無かった。
+		// エージェントの登録に使うのは設定の登録トークン（/settings/enrollment-token）。
+	}
+
+	// Agent mTLS CA certificate (public: installers fetch it to trust ingestion).
+	//
+	// **POST /agents/:id/cert/enroll は削除した。** ログインした利用者なら誰でも、
+	// パスに書いた任意の端末 ID のクライアント証明書を得られた（CN = パス）。
+	// エージェントもインストーラも使っておらず、端末証明書の発行は ingestion の
+	// Enroll（トークンと鍵の束縛を確かめる）→ api の内部署名口だけに寄せた。
+	if s.handlers.Cert != nil {
+		agentsCertPublic := api.Group("/agents")
+		agentsCertPublic.GET("/:id/cert/ca", s.handlers.Cert.GetCA)
 	}
 
 	// 有償版だけが持つ経路。中身はビルドタグで切り替わる
@@ -1185,7 +1257,13 @@ func (s *Server) registerRoutes() {
 	if s.handlers.AgentConfig != nil {
 		s.router.GET("/api/v1/agent-config/schema", s.handlers.AgentConfig.GetSchema)
 		agents.GET("/:id/effective-config", s.handlers.AgentConfig.GetEffective)
-		agents.PUT("/:id/config-override", s.handlers.AgentConfig.UpdateOverride)
+		// 端末へ届く設定（収集の有効／無効を含む）を書き換える。以前は持ち主を
+		// 見ておらず、他テナントの端末の設定を上書きできた。
+		overrideGuard := handlers.RequireAgentInCallerTenant(nil, "id")
+		if s.handlers.agents != nil && s.handlers.agents.Store != nil {
+			overrideGuard = handlers.RequireAgentInCallerTenant(s.handlers.agents.Store, "id")
+		}
+		agents.PUT("/:id/config-override", overrideGuard, s.handlers.AgentConfig.UpdateOverride)
 	}
 
 	// Response Cache admin endpoints
@@ -1202,7 +1280,7 @@ func (s *Server) registerRoutes() {
 	// Password Policy Management (pool-based, Task #432)
 	if s.handlers.PasswordPolicy != nil {
 		ppAdmin := protected.Group("/admin/password-policy")
-		ppAdmin.Use(adminMiddleware())
+		ppAdmin.Use(platformOperatorMiddleware())
 		{
 			ppAdmin.GET("", s.handlers.PasswordPolicy.Get)
 			ppAdmin.PUT("", s.handlers.PasswordPolicy.Update)
@@ -1211,23 +1289,11 @@ func (s *Server) registerRoutes() {
 		}
 	}
 
-	// Agent Auto-Enrollment (Task #452)
-	if s.handlers.Enrollment != nil {
-		// Public enrollment request endpoint — guarded by agent limit.
-		api.POST("/enrollment/request", sysAccess, apimw.EnforceAgentLimit(s.licMgr), s.handlers.Enrollment.RequestEnrollment)
-		// Admin enrollment management
-		enrollAdmin := protected.Group("/admin/enrollment")
-		enrollAdmin.Use(adminMiddleware())
-		{
-			enrollAdmin.GET("/requests", s.handlers.Enrollment.ListRequests)
-			// Approve also creates an agent — enforce agent limit.
-			enrollAdmin.POST("/requests/:id/approve", apimw.EnforceAgentLimit(s.licMgr), s.handlers.Enrollment.ApproveRequest)
-			enrollAdmin.POST("/requests/:id/deny", s.handlers.Enrollment.DenyRequest)
-			enrollAdmin.GET("/rules", s.handlers.Enrollment.ListRules)
-			enrollAdmin.POST("/rules", s.handlers.Enrollment.CreateRule)
-			enrollAdmin.DELETE("/rules/:id", s.handlers.Enrollment.DeleteRule)
-		}
-	}
+	// ★REST の登録申請（Task #452、/enrollment/request と /admin/enrollment/*）は
+	// 2026-12-10 に閉じた。認証の無い申請に、テナントの列の無い自動承認の
+	// ルールを全顧客分当てていた。承認もテナントの無い agents の行を作っていた。
+	// 呼ぶ者は居ない —— 登録は gRPC の Enroll（登録トークンで守る）だけ。
+	// 固定は enrollment_routes_closed_test.go。戻さないこと。
 
 	// ML-based Behavioral Analysis (Professional plan required, admin only)
 	if s.handlers.MLAnalytics != nil {
@@ -1259,69 +1325,11 @@ func (s *Server) registerRoutes() {
 	// Platform upgrade management (real data handler)
 	s.registerPlatformUpgradeRoutes(protected)
 
-	// A: Security posture summary alias (security-posture page calls /security-posture/summary)
-	// Handled by the same inline function as /security-posture, just forward the score calc.
-	protected.GET("/security-posture/summary", func(c *gin.Context) {
-		ctx := c.Request.Context()
-		score := 100
-		if s.pool != nil {
-			var critical, high int
-			if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM alerts WHERE severity >= 9 AND status='open'`).Scan(&critical)) {
-				return
-			}
-			if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM alerts WHERE severity >= 7 AND severity < 9 AND status='open'`).Scan(&high)) {
-				return
-			}
-			score = 100 - (critical * 5) - (high * 2)
-			if score < 0 {
-				score = 0
-			}
-		}
-		grade := "A"
-		if score < 90 {
-			grade = "B"
-		}
-		if score < 75 {
-			grade = "C"
-		}
-		if score < 60 {
-			grade = "D"
-		}
-		if score < 40 {
-			grade = "F"
-		}
-		// Build 30-day trend points
-		trend30d := make([]gin.H, 30)
-		for i := 0; i < 30; i++ {
-			trend30d[i] = gin.H{
-				"date":  time.Now().UTC().AddDate(0, 0, i-29).Format("2006-01-02"),
-				"score": score,
-			}
-		}
-		c.JSON(http.StatusOK, gin.H{
-			"overall_score": score,
-			"grade":         grade,
-			"trend":         0,
-			"domain_scores": gin.H{
-				"endpoint": score, "network": score,
-				"identity": score, "data": score, "cloud": score,
-			},
-			"critical_findings": []interface{}{},
-			"coverage_metrics": gin.H{
-				"agent_coverage": 0, "vuln_scan_coverage": 0, "patched_sla": 0,
-				"mfa_coverage": 0, "encrypted_data": 0, "log_retention": 0,
-			},
-			"recent_improvements": []interface{}{},
-			"open_risks":          []interface{}{},
-			"compliance_heatmap":  []interface{}{},
-			"trend_30d":           trend30d,
-		})
-	})
-
-	// A: Threat models save endpoint (for /threat-modeling page)
-	protected.POST("/threat-models", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"message": "threat model saved"})
-	})
+	// POST /threat-models は外した（2026-12-11、P3-1）。何も保存せずに
+	// {"message":"threat model saved"} を返すスタブで、/threat-modeling と
+	// /threat-modeling/advanced はそれを見て「保存しました」と出していた（成功の
+	// 捏造）。保存先の表も無い。/threat-modeling の保存ボタンは押せなくし、
+	// /threat-modeling/advanced は畳んだ。
 
 	// A: Certificate monitoring (for /cert-monitor page)
 	{
@@ -1487,6 +1495,7 @@ func (s *Server) registerRoutes() {
 	// A: Threat Graph (admin page - process/file/network relationship graph)
 	{
 		tg := protected.Group("/admin/threat-graph")
+		tg.Use(adminMiddleware())
 		tg.GET("/stats", func(c *gin.Context) {
 			c.JSON(http.StatusOK, gin.H{
 				"process": 0, "file": 0, "network": 0, "agent": 0, "alert": 0,
@@ -1503,7 +1512,21 @@ func (s *Server) registerRoutes() {
 		})
 	}
 
-	// A: Software vulnerabilities endpoint (for /software page)
+	// **これは実装ではありません。空の答えを返すだけの経路です。**
+	//
+	// DB に一切触らず、常に `{"vulns":[]}` を返します。実データを返すのは
+	// `SoftwareVulnerabilityHandler.List`（`/api/v1/software-inventory`、
+	// routes_noncore.go）で、vulnerability_findings → vulnerabilities →
+	// ヒューリスティックの 3 段で答えます。
+	//
+	// **ソフトウェア管理画面の「脆弱性 (CVE)」タブはこちらを呼んでいたので、
+	// 構造上つねに空でした。** 検証環境で実測（2026-09-02）: `vulnerabilities`
+	// に 237 行あるのに、この経路の応答は `{"vulns":[]}`。画面は「脆弱性なし」に
+	// 見えます —— **無いのではなく、訊いていませんでした。**
+	//
+	// 画面側を `/software-inventory` に向け直しました。この経路は Free 版
+	// （routes_noncore.go を no-op に差し替える構成）でも 404 にしないための
+	// 受け皿として残します。**実装だと思って読まないでください。**
 	protected.GET("/software/vulnerabilities", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"vulns": []interface{}{}})
 	})
@@ -1524,10 +1547,22 @@ func (s *Server) auditListHandler() gin.HandlerFunc {
 			perPage = 50
 		}
 		offset := (page - 1) * perPage
+		// 呼び出し元のテナントの利用者が操作した行だけ。利用者を辿れない行
+		// （失敗したログイン・システムの操作）はどのテナントのものか分からない
+		// ので、プラットフォーム運用者にだけ見せる。
+		tenantID := c.GetString("tenant_id")
+		if tenantID == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "テナントを特定できないため、監査ログは返せません", "tenant_missing": true})
+			return
+		}
+		// user_id は利用者ごとの操作履歴の画面（/admin/users/[id]/activity、P3-1）が使う。完全一致。
 		filter := store.AuditFilter{
-			UserEmail:  c.Query("user"),
-			Method:     c.Query("method"),
-			OnlyErrors: c.Query("errors") == "1",
+			UserEmail:        c.Query("user"),
+			UserID:           c.Query("user_id"),
+			Method:           c.Query("method"),
+			OnlyErrors:       c.Query("errors") == "1",
+			TenantID:         tenantID,
+			WithUnattributed: strings.EqualFold(strings.TrimSpace(tenantID), platformTenantID()),
 		}
 		logs, total, err := s.auditStore.List(c.Request.Context(), perPage, offset, filter)
 		if err != nil {
@@ -1548,6 +1583,19 @@ func (s *Server) Run(addr string) error {
 	return s.router.Run(addr)
 }
 
+// Handler returns the router so the caller can wrap it in its own
+// *http.Server.
+//
+// **`Run` には止める手段がありません。** gin の `Run` は
+// `http.ListenAndServe` を呼ぶだけで、戻るのは listen に失敗したときだけ。
+// SIGTERM を受けても居座るので、docker は 10 秒、k8s は 30 秒待ってから
+// SIGKILL することになり、**処理中の要求が途中で切られます**。
+// 排水するには `http.Server.Shutdown` が要り、そのために素の Handler を渡す。
+// 実測は internal/graceful/cancel_does_not_drain_test.go。
+func (s *Server) Handler() http.Handler {
+	return s.router
+}
+
 // ─── Platform upgrade stubs ───────────────────────────────────────────────────
 // These endpoints serve the /admin/platform-upgrade page.
 
@@ -1556,9 +1604,23 @@ func (s *Server) Run(addr string) error {
 func authMiddleware(jwtSecret string, blocklist *auth.TokenBlocklist, userCache *auth.UserStatusCache, apiKeyStore *store.APIKeyStore) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		tokenStr := extractBearerToken(c)
+		// ヘッダを付けられない接続（WebSocket・EventSource）は、URL に JWT を載せず
+		// 使い捨てのチケットを載せる（台帳 P1-28）。チケットは WebSocket の口でだけ
+		// 受け、引き換えたら消える。中身は出したときのトークンの名乗りで、この後の
+		// 失効・パスワード変更・役割の確かめはトークンと同じに通す。
+		var ticketClaims *JWTClaims
 		if tokenStr == "" {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "認証が必要です"})
-			return
+			if t := c.Query("ticket"); t != "" && wsTicketPath(c.Request.URL.Path) {
+				tk, ok := wsTickets.Redeem(t)
+				if !ok {
+					c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "接続用のチケットが無効です（使用済みか期限切れ）"})
+					return
+				}
+				ticketClaims = &JWTClaims{UserID: tk.UserID, Role: tk.Role, JTI: tk.JTI, TenantID: tk.TenantID, IssuedAt: tk.IssuedAt}
+			} else {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "認証が必要です"})
+				return
+			}
 		}
 
 		// **認証はテナントが決まる前に走ります。** 鶏と卵で、誰なのかを
@@ -1588,11 +1650,11 @@ func authMiddleware(jwtSecret string, blocklist *auth.TokenBlocklist, userCache 
 			}
 			// Update last_used_at asynchronously to avoid blocking the request.
 			keyID := apiKey.ID
-			go func() {
+			safego.Go("api.authMiddleware", func() {
 				if err := apiKeyStore.UpdateLastUsed(context.Background(), keyID); err != nil {
 					slog.Warn("api key last_used update failed", "key_id", keyID, "error", err)
 				}
-			}()
+			})
 			c.Set("user_id", apiKey.UserID)
 			c.Set("user_role", "api_key")
 			// 鍵の持ち主のテナント。**以前はここが無条件に "" でした。**
@@ -1606,16 +1668,56 @@ func authMiddleware(jwtSecret string, blocklist *auth.TokenBlocklist, userCache 
 			//
 			// 持ち主が引けなかったときは空のままです。その場合は
 			// 「分からない」として拒否される側に倒れます。
+			// テナントの分からない鍵は通さない（空のテナントを「分離の無い配備」と
+			// 読む経路が残っているので、ここで明示的に閉める）。
+			if apiKey.TenantID == "" {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "この APIキーの持ち主のテナントが分かりません"})
+				return
+			}
 			c.Set("tenant_id", apiKey.TenantID)
 			c.Set("api_key_id", apiKey.ID)
 			c.Set("api_key_scopes", apiKey.Scopes)
+			// ★スコープはここで効かせます。以前は置くだけで誰も読まず、
+			// **read の鍵でも書き込み（アラートの削除・端末の隔離など）が通って
+			// いました。** read は読むだけ、write と admin は書き込みまで。
+			// admin でも管理者専用の口は通りません（role は api_key のまま。
+			// 鍵の持ち主の権限を引き継ぐ仕組みは無い）。
+			if !apiKeyAllowsMethod(apiKey.Scopes, c.Request.Method) && !readOnlyPOSTRoutes[c.FullPath()] {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+					"error": "この APIキーには書き込みの権限がありません（write スコープが必要です）",
+				})
+				return
+			}
+			// 鍵の持ち主の**いまの**役割でも絞る。以前は鍵を作った時点のスコープ
+			// だけを見ていて、作った後で閲覧者に下げられた人の write の鍵は
+			// 書き込みを続けられた（管理者が他人の鍵を取り消す口も無い）。
+			if !apiKeyOwnerMayWrite(apiKey.OwnerRole) && !isReadMethod(c.Request.Method) && !readOnlyPOSTRoutes[c.FullPath()] {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+					"error": "この APIキーの持ち主は閲覧専用のため、書き込みはできません",
+				})
+				return
+			}
 			c.Next()
 			return
 		}
 
-		claims, err := parseJWT(tokenStr, jwtSecret)
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "無効なトークンです"})
+		claims := ticketClaims
+		if claims == nil {
+			var err error
+			claims, err = parseJWT(tokenStr, jwtSecret)
+			if err != nil {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "無効なトークンです"})
+				return
+			}
+		}
+
+		// **MFA の途中のトークンは通さない**（台帳 P1-27）。パスワードの段で出す
+		// 5 分の pre_auth トークンは、MFA の確認口（/auth/mfa/verify。この
+		// ミドルウェアの外）でだけ使う。生成側の注記は「ミドルウェアが断る」と
+		// 書いていたが、断る処理は無く、パスワードだけで管理者以外の API が
+		// 使えた（テナントも空なので、全テナント可の抜け道に落ちる表もある）。
+		if claims.Role == "pre_auth" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "MFA の確認が済んでいません"})
 			return
 		}
 
@@ -1625,20 +1727,79 @@ func authMiddleware(jwtSecret string, blocklist *auth.TokenBlocklist, userCache 
 			return
 		}
 
-		// Check user active status (account deactivation takes effect within ~5 min)
+		// 利用者の状態（無効化・パスワードの変更）。反映は ~5 分以内。
+		// **パスワードを変えた時刻より前に発行されたトークンは通さない**（台帳 P1-26）。
+		// 以前は is_active しか見ておらず、再設定しても既存のセッションが残った。
 		if userCache != nil && claims.UserID != "admin" {
-			if !userCache.IsActive(authCtx, claims.UserID) {
-				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "アカウントが無効化されています"})
+			if ok, reason := userCache.AcceptsToken(authCtx, claims.UserID, claims.IssuedAt); !ok {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": reason})
 				return
 			}
 		}
 
+		// 役割は**いまの DB の値**を使う（台帳 P1-27）。トークンに焼き込んだ役割は
+		// ログイン時点のもので、権限を下げても期限まで残った。DB を読めないとき
+		// （fail-open）と、DB に行の無い環境変数の管理者だけ、トークンの値を使う。
+		role := claims.Role
+		if userCache != nil && claims.UserID != "admin" {
+			if r, ok := userCache.Role(authCtx, claims.UserID); ok {
+				role = r
+			}
+		}
+
 		c.Set("user_id", claims.UserID)
-		c.Set("user_role", claims.Role)
+		c.Set("user_role", role)
 		c.Set("tenant_id", claims.TenantID)
 		c.Set("jti", claims.JTI) // for session tracking / revocation
+		c.Set("token_iat", claims.IssuedAt)
 		c.Next()
 	}
+}
+
+// readOnlyPOSTRoutes は、本文で条件を受けるために POST だが**読むだけ**の口です。
+// read の鍵でも通します（検索や照会を SIEM・SOAR から read の鍵で呼ぶため）。
+// 足すときは、その口が何も書かないことを確かめること。脅威情報の照会は外部の
+// 評価を IOC として控えるが、値を決めるのはサーバで呼び手ではない。
+var readOnlyPOSTRoutes = map[string]bool{
+	"/api/v1/events/search":            true,
+	"/api/v1/search":                   true,
+	"/api/v1/export":                   true,
+	"/api/v1/threat-intel/enrich":      true,
+	"/api/v1/threat-intel/enrich/bulk": true,
+	"/api/v1/intel/vt/lookup":          true,
+	"/api/v1/geo/lookup/bulk":          true,
+}
+
+// apiKeyAllowsMethod は鍵のスコープでその HTTP メソッドが許されるかを返します。
+// 読み取り（GET・HEAD・OPTIONS）はどのスコープでも通し、それ以外は write か
+// admin を持つ鍵だけ。スコープが空の鍵は作成時に read に揃えているので、
+// 空も読み取りだけです（閉める側に倒す）。
+// apiKeyOwnerMayWrite は、鍵の持ち主のいまの役割が書き込みを許すかを返します。
+// 閲覧者と、役割が分からない（持ち主の行が引けない）ときは許さない。
+func apiKeyOwnerMayWrite(ownerRole string) bool {
+	return ownerRole != "" && ownerRole != "viewer"
+}
+
+// isReadMethod は読み取りの HTTP メソッドか。
+func isReadMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	return false
+}
+
+func apiKeyAllowsMethod(scopes []string, method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	for _, sc := range scopes {
+		if sc == "write" || sc == "admin" {
+			return true
+		}
+	}
+	return false
 }
 
 func adminMiddleware() gin.HandlerFunc {
@@ -1652,13 +1813,130 @@ func adminMiddleware() gin.HandlerFunc {
 	}
 }
 
-// viewerReadOnlyMiddleware blocks viewer-role users from write operations (POST/PUT/PATCH/DELETE).
+// DefaultPlatformTenantID は migration 027 が作る既定テナントの ID です。
+// 既存データの移行先であり、単一テナント配備ではここに運用者が入ります。
+const DefaultPlatformTenantID = "00000000-0000-0000-0000-000000000001"
+
+// platformTenantID はプラットフォーム運用者のテナント ID を返します。
+// 運用者のテナントが既定テナントでない配備のために環境変数で上書きできます。
+func platformTenantID() string {
+	if v := strings.TrimSpace(os.Getenv("PLATFORM_TENANT_ID")); v != "" {
+		return v
+	}
+	return DefaultPlatformTenantID
+}
+
+// PlatformTenantID は platformTenantID を cmd/api から配線するための公開名です
+// （handler は cmd/api で組み立てるものがあるため）。
+func PlatformTenantID() string { return platformTenantID() }
+
+// platformOperatorMiddleware は**プラットフォーム運用者**だけを通します。
+//
+// ## なぜ adminMiddleware() では足りないのか
+//
+// `adminMiddleware()` が見るのは**テナント内の role** だけで、どのテナントの
+// admin かを一切見ません。バックアップの取得・削除・ダウンロードは
+// **プラットフォーム全体を対象にした操作**なので、粒度が合っていません。
+//
+// 実測（2026-09-06、検証EC2）ではテナントが 3 件あり、それぞれに admin が
+// いました。`/admin/backups/:name/download` は `c.File()` で全テナント分を
+// 含む生ダンプを配るので、**他テナントの admin でも通る粒度**になっています。
+//
+// **訂正（2026-09-07）**: ここに「他テナントの admin 2 人が全部取れる状態
+// でした」と書いていましたが、**取れません**でした。その 2 人は
+// `is_active = false` で、`store.GetUserByEmail` が
+// `WHERE email = $1 AND is_active = true` で絞るため、**トークンの発行段階で
+// 落ちます**。閉じているのはこのゲートではなく利用者の有効フラグで、
+// **1 つ立て直せば通る**状態です。粒度が誤っているという事実は変わりません
+// —— 変わるのは「今日この瞬間に持ち出せる」かどうかだけです。
+//
+// ## これは DB 側の分離では止まりません
+//
+//	RLS（何表に張ろうと）        効かない
+//	events ビューのテナント絞り  効かない
+//	edr_app の最小権限          効かない
+//	ダンプファイルの 0600 化     効かない（api 自身が配るため）
+//
+// クエリではなく**ファイルを配る**ので、DB 側の分離は一切関与しません。
+// 止められるのは経路の手前だけです。
+//
+// ★ここに RLS の表数を書かないこと。以前は「11 表」と書いてあり、
+// migration 462 で 12 表になった時点で古くなりました。**この論証に表の数は
+// 関係ありません** —— 11 でも 12 でも、ラチェット（未 RLS 97 表）を全部
+// 塞いだ後でも、ファイルを配る経路は同じように素通りします。数えたい人は
+// 正の一覧である `store.rlsTables`（rls_policy_contract_test.go）を見てください。
+//
+// ## テナント件数で判定してはいけません
+//
+// 「テナントが 1 つのときだけ許可」は一見同じですが、意味が違います。
+// 検証EC2 は既に 3 件あるので、その実装だと**既定テナントの運用者まで
+// 今日この瞬間から弾かれます**。見るべきは件数ではなく「この admin は
+// プラットフォーム運用者か」です。
+//
+// 単一テナント配備では運用者は既定テナントにいるので**現在の運用は変わらず**、
+// 2 件目以降のテナントができた時点で他テナントの admin が自動的に閉まります。
+//
+// tenant_id が空のときは通しません。トークンを発行する経路はすべて
+// テナントを埋めており（埋まらない場合は既定テナントに寄せています）、
+// 空で届くのは想定外なので、開ける側ではなく閉める側に倒します。
+func platformOperatorMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		role, _ := c.Get("user_role")
+		if role != "admin" {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "管理者権限が必要です"})
+			return
+		}
+		tenantVal, _ := c.Get("tenant_id")
+		tenantID, _ := tenantVal.(string)
+		if !strings.EqualFold(strings.TrimSpace(tenantID), platformTenantID()) {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+				"error": "この操作はプラットフォーム運用者に限定されています",
+			})
+			return
+		}
+		c.Next()
+	}
+}
+
+// viewerSelfServiceRoutes — 閲覧者にも書き込みを許す、**本人のアカウントに閉じた**経路
+// （台帳 P1-32）。キーは「メソッド ＋ gin のルートの型（c.FullPath()）」。
+//
+// 閲覧専用は「他人のもの・テナントのものを変えられない」であって、「自分の
+// パスワードも変えられない」ではない。以前は GET 以外を一律に断っていたので、
+// `must_change_password` が立った閲覧者は「変えろ」と言われたまま変えられなかった
+// （2026-12-02、検証 EC2 で実測）。
+//
+// ★**ここに足してよいのは、ハンドラが本人しか触れない経路だけ。** 経路に `:id` が
+// あるものは、ハンドラ自身が「本人か」を確かめていること（理由の欄に書く）。
+// 型で照合するので、`/users/:id`（管理者の更新）のような似た経路は素通ししない。
+//
+// 入れていないもの:
+//   - PUT /api/v1/profile —— メールアドレスを確認なしに書き換える。ログイン名が
+//     変わるので、閲覧者に開けるかは別に決める（full_name は PATCH /users/me で変えられる）
+//   - MFA の設定 —— `authProtected` の下で、この門はもともと掛かっていない
+var viewerSelfServiceRoutes = map[string]string{
+	"PUT /api/v1/users/:id/password":          "UpdatePassword が isSelf || isAdmin を見る。閲覧者が他人の :id を指すと 403",
+	"PUT /api/v1/profile/password":            "ChangePassword は user_id（トークンの本人）しか書かない",
+	"PATCH /api/v1/users/me":                  "UpdateMe は本人の full_name だけを書く",
+	"PUT /api/v1/users/me/notification-prefs": "本人の通知設定（UserID はトークンの本人）",
+	"DELETE /api/v1/auth/sessions":            "本人のセッションを全部失効（WHERE user_id = 本人）",
+	"DELETE /api/v1/auth/sessions/:id":        "本人のセッションを 1 つ失効（WHERE id = :id AND user_id = 本人）",
+	"DELETE /api/v1/sessions":                 "旧経路。上と同じハンドラ",
+	"DELETE /api/v1/sessions/:id":             "旧経路。上と同じハンドラ",
+}
+
+// viewerReadOnlyMiddleware blocks viewer-role users from write operations (POST/PUT/PATCH/DELETE),
+// except the self-service routes in viewerSelfServiceRoutes.
 func viewerReadOnlyMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		role, _ := c.Get("user_role")
 		if role == "viewer" {
 			method := c.Request.Method
 			if method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions {
+				if _, ok := viewerSelfServiceRoutes[method+" "+c.FullPath()]; ok {
+					c.Next()
+					return
+				}
 				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "閲覧専用ロールのため、書き込み操作は許可されていません"})
 				return
 			}
@@ -1737,13 +2015,40 @@ func corsMiddleware() gin.HandlerFunc {
 func requestLogger() gin.HandlerFunc {
 	return gin.LoggerWithConfig(gin.LoggerConfig{
 		SkipPaths: []string{"/health", "/metrics"},
+		// ★**既定の整形はクエリ文字列をそのまま出す。** WebSocket は
+		// ヘッダを付けられないのでトークンがクエリで来る
+		// （`/ws/alerts?token=<JWT>`）。実測 (2026-11-12、検証 EC2): api の
+		// アクセスログに有効な管理者 JWT が平文で並んでおり、
+		// `docker logs` を読める人はそのまま使えた。
+		Formatter: accessLogFormatter,
 	})
+}
+
+// accessLogFormatter — gin の既定と同じ見た目で、クエリの秘密だけを伏せる。
+//
+// ★**見た目を変えないこと。** 運用で `| <N>s |` を grep して遅い要求を
+// 探している（この書式に依存した調査を実際に行った）。列の幅も既定に合わせる。
+func accessLogFormatter(p gin.LogFormatterParams) string {
+	if p.Latency > time.Minute {
+		p.Latency = p.Latency.Truncate(time.Second)
+	}
+	// gin の既定は `|%s %-7s %s %#v` で、色が空のときに空白が 2 つ入る。
+	// **手で桁を数えると外れる** —— 最初 1 文字足りず、gin の既定と
+	// 突き合わせる試験が差分を出した。
+	return fmt.Sprintf("[GIN] %v | %3d | %13v | %15s | %-7s  %#v\n%s",
+		p.TimeStamp.Format("2006/01/02 - 15:04:05"),
+		p.StatusCode,
+		p.Latency,
+		p.ClientIP,
+		p.Method,
+		redact.PathWithQuery(p.Path),
+		p.ErrorMessage,
+	)
 }
 
 func metricsMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Next()
-		metrics.HTTPRequests.Add(1)
 		if c.Writer.Status() >= 400 {
 			metrics.HTTPErrors.Add(1)
 		}
@@ -1765,7 +2070,9 @@ func otelMiddleware() gin.HandlerFunc {
 		span.SetAttributes(
 			attribute.String("http.method", c.Request.Method),
 			attribute.String("http.route", c.FullPath()),
-			attribute.String("http.url", c.Request.URL.String()),
+			// ★クエリにトークンが載るので伏せる（WebSocket の ?token=）。
+			// trace は外部へ送られることがあり、ログより広がりやすい。
+			attribute.String("http.url", redact.URL(c.Request.URL.String())),
 			attribute.String("http.client_ip", c.ClientIP()),
 			attribute.String("http.user_agent", c.Request.UserAgent()),
 		)
@@ -1823,11 +2130,48 @@ func extractBearerToken(c *gin.Context) string {
 	if len(header) > 7 && header[:7] == "Bearer " {
 		return header[7:]
 	}
-	// Fallback: ?token= query param (for EventSource / SSE where custom headers are not possible)
-	if t := c.Query("token"); t != "" {
-		return t
-	}
+	// **`?token=` は受けない**（台帳 P1-28）。以前は全ルートで JWT を URL から
+	// 受けていて、URL は逆プロキシのログに残った（検証 EC2 の Caddy に 1,216 行）。
+	// ヘッダを付けられない接続は使い捨てのチケット（?ticket=）を使う。
 	return ""
+}
+
+// wsTickets は WebSocket・EventSource 用の使い捨てチケットの置き場（台帳 P1-28）。
+var wsTickets = auth.NewWSTicketStore()
+
+// wsTicketPath はチケットを受けてよい口か。ヘッダを付けられない接続だけ:
+// WebSocket・EventSource の口と、バックアップのダウンロード（`<a href>` で開く。
+// 中身が大きいので、ブラウザのメモリに載せる fetch には替えない）。普通の API で
+// チケットを受けると、チケットを URL に載せる経路がまた増える。
+func wsTicketPath(p string) bool {
+	if strings.HasPrefix(p, "/ws/") || p == "/api/v1/ws" {
+		return true
+	}
+	return strings.HasPrefix(p, "/api/v1/admin/backups/") && strings.HasSuffix(p, "/download")
+}
+
+// wsTicketHandler は接続用のチケットを出す（POST /api/v1/auth/ws-ticket）。
+// ヘッダで認証済みの要求からだけ出す（authProtected の後ろ）。API キーには出さない
+// （鍵は WebSocket の画面を持たない。出すと鍵の権限が URL に載る形になる）。
+func wsTicketHandler(c *gin.Context) {
+	if _, isKey := c.Get("api_key_id"); isKey {
+		c.JSON(http.StatusForbidden, gin.H{"error": "API キーには接続用のチケットを出しません"})
+		return
+	}
+	iat, _ := c.Get("token_iat")
+	issuedAt, _ := iat.(time.Time)
+	t, err := wsTickets.Issue(auth.WSTicket{
+		UserID:   c.GetString("user_id"),
+		Role:     c.GetString("user_role"),
+		TenantID: c.GetString("tenant_id"),
+		JTI:      c.GetString("jti"),
+		IssuedAt: issuedAt,
+	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "チケットを出せませんでした"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ticket": t, "expires_in": int(auth.WSTicketTTL.Seconds())})
 }
 
 // JWTClaims holds the parsed JWT payload (used by middleware).
@@ -1836,6 +2180,8 @@ type JWTClaims struct {
 	Role     string
 	JTI      string // JWT ID — used for server-side revocation
 	TenantID string // empty for non-tenant tokens
+	// IssuedAt は発行時刻（iat）。パスワードを変えた時刻より前のトークンを断るのに使う。
+	IssuedAt time.Time
 }
 
 // parseJWT validates a token string and returns its claims.
@@ -1862,7 +2208,11 @@ func parseJWT(tokenStr, secret string) (*JWTClaims, error) {
 		return nil, jwt.ErrTokenInvalidClaims
 	}
 
-	return &JWTClaims{UserID: rc.UserID, Role: rc.Role, JTI: rc.ID, TenantID: rc.TenantID}, nil
+	out := &JWTClaims{UserID: rc.UserID, Role: rc.Role, JTI: rc.ID, TenantID: rc.TenantID}
+	if rc.IssuedAt != nil {
+		out.IssuedAt = rc.IssuedAt.Time
+	}
+	return out, nil
 }
 
 // briefingStatusHandler returns the current daily briefing delivery configuration status.
@@ -1872,9 +2222,9 @@ func (s *Server) briefingStatusHandler() gin.HandlerFunc {
 		c.JSON(http.StatusOK, gin.H{
 			"slack_enabled":   os.Getenv("BRIEFING_SLACK_WEBHOOK_URL") != "",
 			"webhook_enabled": os.Getenv("BRIEFING_WEBHOOK_URL") != "",
-			"email_enabled":   os.Getenv("BRIEFING_EMAIL_TO") != "",
+			"email_enabled":   email.BriefingEmailEnabled(),
 			"email_to":        os.Getenv("BRIEFING_EMAIL_TO"),
-			"smtp_host":       os.Getenv("BRIEFING_SMTP_HOST"),
+			"smtp_host":       email.BriefingSMTPFromEnv().Host,
 			"hour":            8,
 		})
 	}
@@ -1891,13 +2241,14 @@ func (s *Server) briefingTestHandler() gin.HandlerFunc {
 		ctx := c.Request.Context()
 
 		var urgentAlerts, openIncidents, newAlertsToday int
-		if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM alerts WHERE severity >= 7 AND status = 'open'`).Scan(&urgentAlerts)) {
+		if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM alerts al WHERE `+agentstatus.AlertNotOfGoneAgentSQL+` AND severity >= 7 AND status = 'open'`).Scan(&urgentAlerts)) {
 			return
 		}
-		if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM incidents WHERE status IN ('open','investigating','contained')`).Scan(&openIncidents)) {
+		if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM incidents WHERE status NOT IN (`+alertstatus.IncidentClosedSQL+`)`).Scan(&openIncidents)) {
 			return
 		}
-		if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM alerts WHERE created_at >= CURRENT_DATE`).Scan(&newAlertsToday)) {
+		if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM alerts WHERE created_at >= $1`,
+			businesstz.StartOfDay(time.Now(), businesstz.Location())).Scan(&newAlertsToday)) {
 			return
 		}
 
@@ -1907,7 +2258,7 @@ func (s *Server) briefingTestHandler() gin.HandlerFunc {
 			"open_incidents":   openIncidents,
 			"new_alerts_today": newAlertsToday,
 			"slack_enabled":    os.Getenv("BRIEFING_SLACK_WEBHOOK_URL") != "",
-			"email_enabled":    os.Getenv("BRIEFING_EMAIL_TO") != "",
+			"email_enabled":    email.BriefingEmailEnabled(),
 		})
 	}
 }
@@ -1967,7 +2318,7 @@ func (s *Server) darkwebFindingsHandler() gin.HandlerFunc {
 		}
 		if err := rows.Err(); err != nil {
 			slog.Warn("darkwebFindingsHandler: 結果セットの読み取りが途中で終わりました。応答は不完全です", "error", err)
-			c.JSON(http.StatusOK, gin.H{"findings": []interface{}{}})
+			handlers.ReadFailure(c, err, gin.H{"findings": []interface{}{}})
 			return
 		}
 		if findings == nil {
@@ -2008,7 +2359,7 @@ func (s *Server) darkwebMonitorListHandler() gin.HandlerFunc {
 		}
 		if err := rows.Err(); err != nil {
 			slog.Warn("darkwebMonitorListHandler: 結果セットの読み取りが途中で終わりました。応答は不完全です", "error", err)
-			c.JSON(http.StatusOK, gin.H{"monitors": []interface{}{}})
+			handlers.ReadFailure(c, err, gin.H{"monitors": []interface{}{}})
 			return
 		}
 		if monitors == nil {
@@ -2111,7 +2462,7 @@ func (s *Server) darkwebSitesHandler() gin.HandlerFunc {
 		}
 		if err := rows.Err(); err != nil {
 			slog.Warn("darkwebSitesHandler: 結果セットの読み取りが途中で終わりました。応答は不完全です", "error", err)
-			c.JSON(http.StatusOK, gin.H{"sites": []interface{}{}})
+			handlers.ReadFailure(c, err, gin.H{"sites": []interface{}{}})
 			return
 		}
 		if sites == nil {
@@ -2285,25 +2636,27 @@ func (s *Server) adoptionMetricsHandler() gin.HandlerFunc {
 		// total ≠ online + offline + isolated となってサマリの辻褄が合わなくなる。
 		// 「退役ホストを触らない」判断が要る経路(heartbeat_monitor / autoupdate 等)
 		// とは異なり、ここは単なる死活サマリなので offline 側に寄せる。
-		if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE status='online'), COUNT(*) FILTER (WHERE status IN ('offline','inactive')) FROM agents`).
+		if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE status='online'), COUNT(*) FILTER (WHERE status IN ('offline','inactive')) FROM agents WHERE `+agentstatus.NotGoneSQL).
 			Scan(&totalAgents, &onlineAgents, &offlineAgents)) {
 			return
 		}
-		if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE status='open'), COUNT(*) FILTER (WHERE severity>=9 AND status='open') FROM alerts`).
+		if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE status='open'), COUNT(*) FILTER (WHERE severity>=9 AND status='open') FROM alerts al WHERE `+agentstatus.AlertNotOfGoneAgentSQL+` AND merged_into IS NULL`).
 			Scan(&totalAlerts, &openAlerts, &criticalAlerts)) {
 			return
 		}
-		if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM incidents WHERE status IN ('open','investigating','contained')`).Scan(&totalIncidents)) {
+		if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM incidents WHERE status NOT IN (`+alertstatus.IncidentClosedSQL+`)`).Scan(&totalIncidents)) {
 			return
 		}
 		if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM darkweb_findings`).Scan(&darkwebFindings)) {
 			return
 		}
 		var weeklyAlerts, weeklyResolved int
-		if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM alerts WHERE created_at >= NOW() - INTERVAL '7 days'`).Scan(&weeklyAlerts)) {
+		// 週次の新規・解決は重複排除の統合の写しを数えない（写しは作られてすぐ
+		// resolved になり、解決の大半を占めていた）。
+		if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM alerts WHERE created_at >= NOW() - INTERVAL '7 days' AND merged_into IS NULL`).Scan(&weeklyAlerts)) {
 			return
 		}
-		if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM alerts WHERE status='resolved' AND updated_at >= NOW() - INTERVAL '7 days'`).Scan(&weeklyResolved)) {
+		if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM alerts WHERE status IN (`+alertstatus.HumanResolvedSQL+`) AND merged_into IS NULL AND updated_at >= NOW() - INTERVAL '7 days'`).Scan(&weeklyResolved)) {
 			return
 		}
 		var totalYara, enabledYara, totalRules, enabledRules int
@@ -2353,40 +2706,6 @@ func (s *Server) adoptionMetricsHandler() gin.HandlerFunc {
 }
 
 // ── YARA Scan Job handlers ────────────────────────────────────────────────────
-
-func (s *Server) yaraScanRequestHandler() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		if s.pool == nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "データベースが利用できません"})
-			return
-		}
-		var req struct {
-			AgentID  string `json:"agent_id"`
-			ScanPath string `json:"scan_path"`
-		}
-		_ = c.ShouldBindJSON(&req)
-		if req.ScanPath == "" {
-			req.ScanPath = "/"
-		}
-		var id string
-		var err error
-		if req.AgentID != "" {
-			err = s.pool.QueryRow(c.Request.Context(),
-				`INSERT INTO yara_scan_jobs (agent_id, scan_path) VALUES ($1::uuid, $2) RETURNING id`,
-				req.AgentID, req.ScanPath,
-			).Scan(&id)
-		} else {
-			err = s.pool.QueryRow(c.Request.Context(),
-				`INSERT INTO yara_scan_jobs (scan_path) VALUES ($1) RETURNING id`, req.ScanPath,
-			).Scan(&id)
-		}
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "スキャンジョブの作成に失敗しました"})
-			return
-		}
-		c.JSON(http.StatusCreated, gin.H{"id": id, "message": "スキャンジョブを作成しました", "scan_path": req.ScanPath})
-	}
-}
 
 func (s *Server) yaraScanJobsHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -2438,7 +2757,7 @@ func (s *Server) yaraScanJobsHandler() gin.HandlerFunc {
 		}
 		if err := rows.Err(); err != nil {
 			slog.Warn("yaraScanJobsHandler: 結果セットの読み取りが途中で終わりました。応答は不完全です", "error", err)
-			c.JSON(http.StatusOK, gin.H{"jobs": []interface{}{}})
+			handlers.ReadFailure(c, err, gin.H{"jobs": []interface{}{}})
 			return
 		}
 		if jobs == nil {

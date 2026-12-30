@@ -1,9 +1,11 @@
 'use client'
 
 import React, { useMemo, useState } from 'react'
+import { buildScanRows, stoppedScanLabel, type ScanRow } from '@/lib/scanHistory'
 import { useParams, useRouter } from 'next/navigation'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiFetch } from '@/lib/api'
+import { inEdition } from '@/lib/edition'
 import { formatDistanceToNow, parseISO } from 'date-fns'
 import { ja } from 'date-fns/locale'
 import {
@@ -13,7 +15,9 @@ import {
 } from 'lucide-react'
 import Link from 'next/link'
 import { PageDataUnavailable } from '@/components/PageDataUnavailable'
+import { DataUnavailable } from '@/components/DataUnavailable'
 import { PageSaveFailed } from '@/components/PageSaveFailed'
+import { CustomFieldsPanel } from '@/components/CustomFieldsPanel'
 
 import { AgentStatusBadge, OSIcon } from '@/components/ui/badges'
 import { useCanWrite } from '@/lib/auth'
@@ -155,107 +159,51 @@ export default function EndpointDetailPage() {
     enabled: activeTab === 'vulnerabilities',
   })
 
+  // 同じ物理ホストの前の世代（台帳 P4-36）。
+  //
+  // **何のために出すか。** 再インストールすると端末は別の ID で登録され直す
+  // （設定と証明書が消えて旧 ID を名乗れない）。読む側は退役端末を外すので
+  // （#2040・#2059）、割れた古い行のアラートは**どの画面にも出ない**。
+  // 実測 (2026-11-23、検証 EC2): 退役 6 行が「誰にも見えない open」を 9,674 件
+  // 抱えていた（97% が 1 台の Windows 機の 2 行）。
+  //
+  // ★**行は統合しない。** 並べて見せるだけで、`alerts.agent_id` は書き換えない
+  // （指紋はクローンした AMI で一致するので、機械で同一と決めてはいけない）。
+  interface AgentGeneration {
+    id: string
+    hostname: string
+    status: string
+    enrolled_at: string
+    last_seen?: string
+    retired: boolean
+    alert_count: number
+    open_count: number
+  }
+  const {
+    data: generations,
+    error: generationsError,
+  } = useQuery<{ generations: AgentGeneration[]; total: number }>({
+    queryKey: ['agent-generations', id],
+    queryFn: () => apiFetch(`/api/v1/agents/${id}/generations`),
+    enabled: activeTab === 'overview',
+  })
   const { data: responseHistory } = useQuery<{ data: ResponseAction[]; total: number }>({
     queryKey: ['agent-response-history', id],
     queryFn: () => apiFetch(`/api/v1/agents/${id}/response-history`),
     enabled: activeTab === 'response-history',
+    // 隔離・解除の「送出済み → 完了」はハートビート（30 秒）で確認されるので、
+    // 開いている間は取り直す (#670)。
+    refetchInterval: activeTab === 'response-history' ? 15_000 : false,
   })
 
-  // Pair `scan` (issued) and `scan_result` (reported) records into a single
-  // logical row so the history table reads as one scan = one entry instead of
-  // alternating issue/result lines. Pairing is heuristic (closest scan_result
-  // within 10 minutes after a scan), which is sufficient because scans never
-  // run in parallel for a given agent.
-  type ScanRow = {
-    type: 'scan'
-    key: string
-    triggeredAt: string
-    triggeredBy?: string
-    triggeredByName?: string
-    completedAt?: string
-    status: 'pending' | 'success' | 'warning' | 'failed' | 'cancelled' | 'timeout'
-    scanType?: string
-    target?: string
-    scanned?: number
-    matched?: number
-    matches?: { file: string; rule: string; sha256?: string; size?: number }[]
-  }
   type OtherRow = { type: 'other'; key: string; action: ResponseAction }
   type DisplayRow = ScanRow | OtherRow
 
   const displayRows: DisplayRow[] = useMemo(() => {
     const all: ResponseAction[] = responseHistory?.data ?? []
-    const scans = all.filter(a => a.action_type === 'scan')
-      .sort((a, b) => +new Date(a.triggered_at) - +new Date(b.triggered_at))
-    const results = all.filter(a => a.action_type === 'scan_result')
-      .sort((a, b) => +new Date(a.triggered_at) - +new Date(b.triggered_at))
+    // 1 回のスキャン（指示 scan と結果 scan_result）を 1 行にまとめる
+    const rows: DisplayRow[] = buildScanRows(all)
     const others = all.filter(a => a.action_type !== 'scan' && a.action_type !== 'scan_result')
-
-    const usedResults = new Set<string>()
-    const rows: DisplayRow[] = []
-    const PAIR_WINDOW_MS = 10 * 60 * 1000
-
-    for (const scan of scans) {
-      const scanTime = +new Date(scan.triggered_at)
-      let pair: ResponseAction | undefined
-      for (const r of results) {
-        if (usedResults.has(r.id)) continue
-        const rTime = +new Date(r.triggered_at)
-        if (rTime < scanTime) continue
-        if (rTime - scanTime > PAIR_WINDOW_MS) continue
-        pair = r
-        break
-      }
-      if (pair) usedResults.add(pair.id)
-
-      const sd = (scan.details ?? {}) as { scan_type?: string }
-      const rd = (pair?.details ?? {}) as {
-        target?: string; scanned?: number; matched?: number
-        matches?: { file: string; rule: string; sha256?: string; size?: number }[]
-      }
-      rows.push({
-        type: 'scan',
-        key: scan.id,
-        triggeredAt: scan.triggered_at,
-        triggeredBy: scan.triggered_by,
-        triggeredByName: scan.triggered_by_name,
-        completedAt: pair?.triggered_at,
-        // No result paired: a scan still shows "実行中" only while a result could
-        // realistically still arrive (within the pairing window). Past that the
-        // agent restarted / the result was lost, so mark it timed-out rather than
-        // leaving it spinning forever.
-        status: pair
-          ? (pair.status as ScanRow['status'])
-          : (Date.now() - scanTime > PAIR_WINDOW_MS ? 'timeout' : 'pending'),
-        scanType: sd.scan_type,
-        target: rd.target,
-        scanned: rd.scanned,
-        matched: rd.matched,
-        matches: rd.matches,
-      })
-    }
-
-    // Orphan scan_results (no matching scan within window — typically older records)
-    for (const r of results) {
-      if (usedResults.has(r.id)) continue
-      const rd = (r.details ?? {}) as {
-        target?: string; scanned?: number; matched?: number
-        matches?: { file: string; rule: string; sha256?: string; size?: number }[]
-      }
-      rows.push({
-        type: 'scan',
-        key: r.id,
-        triggeredAt: r.triggered_at,
-        triggeredBy: r.triggered_by,
-        triggeredByName: r.triggered_by_name,
-        completedAt: r.triggered_at,
-        status: r.status as ScanRow['status'],
-        target: rd.target,
-        scanned: rd.scanned,
-        matched: rd.matched,
-        matches: rd.matches,
-      })
-    }
 
     for (const o of others) {
       rows.push({ type: 'other', key: o.id, action: o })
@@ -289,7 +237,11 @@ export default function EndpointDetailPage() {
 
   const unisolate = useMutation({
     mutationFn: () => apiFetch(`/api/v1/agents/${id}/unisolate`, { method: 'POST' }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['agent', id] }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['agent', id] })
+      // 送出済み → 端末で反映（完了）の遷移を対応履歴で見られるようにする (#670)
+      qc.invalidateQueries({ queryKey: ['agent-response-history', id] })
+    },
   })
 
   const scan = useMutation({
@@ -471,7 +423,7 @@ export default function EndpointDetailPage() {
     setLrOutput(prev => [`[${new Date().toLocaleTimeString()}] 不明なコマンド: ${cmd}`, ...prev])
   }
 
-  const tabs = [
+  const allTabs = [
     { id: 'overview',       label: '概要' },
     { id: 'processes',      label: 'プロセス' },
     { id: 'process-tree',   label: 'プロセスツリー' },
@@ -483,6 +435,11 @@ export default function EndpointDetailPage() {
     { id: 'response-history', label: '対応履歴' },
     { id: 'live-response',  label: 'ライブレスポンス' },
   ] as const
+  // この版に API の無いタブは出さない（開くと必ず取得に失敗する）。
+  const tabs = allTabs.filter(t =>
+    !(t.id === 'process-tree' && !inEdition('process_tree')) &&
+    !(t.id === 'software' && !inEdition('software_inventory')) &&
+    !(t.id === 'vulnerabilities' && !inEdition('vulnerabilities')))
 
   return (
     <div className="p-6 space-y-6">
@@ -603,6 +560,76 @@ export default function EndpointDetailPage() {
       {/* Tab content */}
       {activeTab === 'overview' && (
         <div className="space-y-4">
+          {/* ★**「前の世代は無い」と「数えられなかった」を混ぜない。** 取得に
+              失敗したときは帯で伝える（空の一覧として描かない）。台帳 P4-36。 */}
+          <DataUnavailable error={generationsError} what="この端末の前の世代" />
+
+          {/* カスタムフィールド（定義は /admin/custom-fields） */}
+          {inEdition('custom_fields') && <CustomFieldsPanel entityType="endpoint" entityId={id} />}
+
+          {/* 前の世代が在るときだけ出す。指紋は新しい登録にだけ付くので、
+              通常の端末では空で、このカードは描かれない。 */}
+          {(generations?.generations?.length ?? 0) > 0 && (
+            <div className="bg-[#111827] rounded-xl border border-amber-700/60 p-5 space-y-3">
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="w-4 h-4 text-amber-400" />
+                <h2 className="text-white font-semibold">
+                  同じ端末の前の世代（{generations!.generations.length} 件）
+                </h2>
+              </div>
+              <p className="text-[#8899aa] text-xs leading-relaxed">
+                再インストールで端末の ID が振り直されたため、同じ物理ホストが複数行に分かれています。
+                <span className="text-amber-300">退役扱いの行のアラートは一覧・集計・通知に出ません</span>
+                ので、未対応が残っていればここだけが入口です。
+                <br />
+                ★同一性は指紋（OS の machine id のハッシュ）が一致する候補で、
+                クローンした端末でも一致し得ます。<span className="text-white">ホスト名と時刻で確かめてください。</span>
+              </p>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="text-left text-[#8899aa] border-b border-[#1e2d42]">
+                      <th className="px-3 py-2 font-medium">ホスト名</th>
+                      <th className="px-3 py-2 font-medium">状態</th>
+                      <th className="px-3 py-2 font-medium">登録</th>
+                      <th className="px-3 py-2 font-medium">最終応答</th>
+                      <th className="px-3 py-2 font-medium text-right">アラート</th>
+                      <th className="px-3 py-2 font-medium text-right">未対応</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {generations!.generations.map(g => (
+                      <tr key={g.id} className="border-b border-[#1e2d42]/60">
+                        <td className="px-3 py-2 text-white">{g.hostname}</td>
+                        <td className="px-3 py-2">
+                          <span className={g.retired ? 'text-amber-300' : 'text-[#8899aa]'}>
+                            {g.status}{g.retired ? '（読む側から外れています）' : ''}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-[#8899aa] text-xs">
+                          {new Date(g.enrolled_at).toLocaleString('ja-JP')}
+                        </td>
+                        <td className="px-3 py-2 text-[#8899aa] text-xs">
+                          {g.last_seen ? new Date(g.last_seen).toLocaleString('ja-JP') : '—'}
+                        </td>
+                        <td className="px-3 py-2 text-right text-white font-mono text-xs">
+                          {g.alert_count.toLocaleString()}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono text-xs">
+                          <span className={g.open_count > 0 && g.retired ? 'text-amber-300' : 'text-white'}>
+                            {g.open_count.toLocaleString()}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <p className="text-[#5a6a7a] text-[11px] font-mono">
+                {generations!.generations.map(g => g.id).join(' / ')}
+              </p>
+            </div>
+          )}
           <div className="bg-[#111827] rounded-xl border border-[#1e2d42] p-5 space-y-4">
             <h2 className="text-white font-semibold">システム情報</h2>
             <dl className="grid grid-cols-2 gap-x-8 gap-y-3 text-sm">
@@ -1306,18 +1333,35 @@ export default function EndpointDetailPage() {
                         </td>
                         <td className="px-4 py-3">
                           <div className="flex items-center gap-1.5">
-                            {action.status === 'success'
-                              ? <CheckCircle className="w-3.5 h-3.5 text-green-400" />
-                              : action.status === 'failed'
-                              ? <XCircle className="w-3.5 h-3.5 text-red-400" />
-                              : <RefreshCw className="w-3.5 h-3.5 text-blue-400 animate-spin" />}
-                            <span className={`text-xs ${
-                              action.status === 'success' ? 'text-green-400' :
-                              action.status === 'failed'  ? 'text-red-400'   : 'text-blue-400'
-                            }`}>
-                              {action.status === 'failed' ? '失敗' :
-                               action.status === 'success' ? '完了' : '実行中'}
-                            </span>
+                            {(() => {
+                              // 状態は store.Status* の語彙（failure / timeout / dispatched …）。
+                              // 以前は 'failed' と比べていたので失敗も期限切れも「実行中」と
+                              // 回っていた。隔離・解除は送出（dispatched）と端末での反映
+                              // （success）が別で、反映はハートビートの報告で確認される (#670)。
+                              const st = action.status
+                              const failed = st === 'failure' || st === 'failed'
+                              const label =
+                                st === 'success'    ? '完了' :
+                                failed              ? '失敗' :
+                                st === 'timeout'    ? '期限切れ（結果未確認）' :
+                                st === 'dispatched' ? '送出済み（端末で未反映）' :
+                                st === 'suppressed' ? '抑止' :
+                                st === 'cancelled'  ? '取消' : '実行中'
+                              const color =
+                                st === 'success' ? 'text-green-400' :
+                                failed           ? 'text-red-400'   :
+                                st === 'timeout' ? 'text-yellow-400' : 'text-blue-400'
+                              return (
+                                <>
+                                  {st === 'success'
+                                    ? <CheckCircle className="w-3.5 h-3.5 text-green-400" />
+                                    : failed || st === 'timeout'
+                                    ? <XCircle className={`w-3.5 h-3.5 ${color}`} />
+                                    : <RefreshCw className="w-3.5 h-3.5 text-blue-400 animate-spin" />}
+                                  <span className={`text-xs ${color}`}>{label}</span>
+                                </>
+                              )
+                            })()}
                           </div>
                           {action.error && (
                             <p className="text-red-400 text-xs mt-0.5 truncate max-w-[260px]">{action.error}</p>
@@ -1387,7 +1431,7 @@ export default function EndpointDetailPage() {
                           ) : row.status === 'cancelled' ? (
                             <div className="flex items-center gap-1.5">
                               <XCircle className="w-3.5 h-3.5 text-amber-400" />
-                              <span className="text-xs text-amber-400">停止済み ({row.scanned ?? 0}件走査)</span>
+                              <span className="text-xs text-amber-400">{stoppedScanLabel(row)}</span>
                             </div>
                           ) : row.status === 'timeout' ? (
                             <div className="flex items-center gap-1.5">
@@ -1411,6 +1455,14 @@ export default function EndpointDetailPage() {
                               <CheckCircle className="w-3.5 h-3.5 text-green-400" />
                               <span className="text-xs text-green-400">クリーン ({row.scanned ?? 0}件)</span>
                             </div>
+                          )}
+                          {row.ruleCoverage?.badge && (
+                            <span
+                              className="mt-1 inline-block text-[10px] px-1.5 py-0.5 rounded-sm bg-amber-900/30 border border-amber-700/50 text-amber-300"
+                              title={row.ruleCoverage.summary}
+                            >
+                              {row.ruleCoverage.badge}
+                            </span>
                           )}
                         </td>
                         <td className="px-4 py-3 text-[#8899aa] text-xs truncate max-w-[180px]" title={row.triggeredBy}>{actorLabel(row.triggeredByName, row.triggeredBy)}</td>
@@ -1438,6 +1490,12 @@ export default function EndpointDetailPage() {
                                 </div>
                               </div>
                             </div>
+                            {row.ruleCoverage && (
+                              <div className={`text-xs mb-3 ${row.ruleCoverage.partial ? 'text-amber-300' : 'text-[#7d92b0]'}`}>
+                                <span className="text-[#5a6a7a] mr-2">YARAルール</span>
+                                {row.ruleCoverage.summary}
+                              </div>
+                            )}
                             {(row.matches ?? []).length > 0 ? (
                               <div className="space-y-1.5">
                                 <div className="text-[11px] text-[#5a6a7a] uppercase tracking-wider">検知ファイル</div>

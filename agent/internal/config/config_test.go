@@ -49,10 +49,6 @@ func TestDefaultConfig_HasExpectedValues(t *testing.T) {
 	if cfg.Collection.MaxEventsPerSecond <= 0 {
 		t.Errorf("MaxEventsPerSecond = %d, want > 0", cfg.Collection.MaxEventsPerSecond)
 	}
-	// Response defaults
-	if !cfg.Response.AutoResponseEnabled {
-		t.Error("AutoResponseEnabled should be true by default")
-	}
 	// Logging defaults
 	if cfg.Logging.Level == "" {
 		t.Error("Logging.Level should not be empty by default")
@@ -272,60 +268,56 @@ func TestGet_NilBeforeLoad(t *testing.T) {
 	}
 }
 
-// ─── Manager.ApplyRemote ─────────────────────────────────────
+// ─── Manager.ApplyPolicyModules ──────────────────────────────
+//
+// ★旧 ApplyRemote の 3 本を置き換えたもの。型がサーバの送る分だけに狭まった
+// ので、「コレクション設定を丸ごと上書きする」ことを確かめる試験は意味を失い、
+// 代わりに「2 つだけを書く」「読み直しても残る」を確かめる（applyremote_test.go）。
 
-func TestApplyRemote_OverridesCollection(t *testing.T) {
+func TestApplyPolicyModules_WritesOnlyTheTwoToggles(t *testing.T) {
 	dir := t.TempDir()
 	path := writeTOML(t, dir, minimalValidTOML)
 	m := NewManager(path)
 	if err := m.Load(); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-
-	remote := &RemoteConfig{
-		ProcessMonitoring:    false,
-		FileMonitoring:       false,
-		NetworkMonitoring:    false,
-		MonitoredPaths:       []string{"/opt/app"},
-		ExcludedPaths:        []string{"/tmp"},
-		ExcludedProcesses:    []string{"cron"},
-		EventBatchIntervalMS: 1000,
-		AutoResponseEnabled:  false,
-	}
+	before := m.Get()
 
 	vBefore := m.Version()
-	m.ApplyRemote(remote)
-	vAfter := m.Version()
-
-	if vAfter <= vBefore {
-		t.Errorf("version did not increment after ApplyRemote: %d -> %d", vBefore, vAfter)
+	m.ApplyPolicyModules(PolicyModules{PolicyID: "p-1", Network: true, DNS: true})
+	if m.Version() <= vBefore {
+		t.Errorf("版が上がっていません: %d → %d", vBefore, m.Version())
 	}
 
 	cfg := m.Get()
-	if cfg.Collection.ProcessMonitoring {
-		t.Error("ProcessMonitoring should be false after remote override")
+	if !cfg.Collection.NetworkMonitoring || !cfg.Collection.DNSMonitoring {
+		t.Error("指示された 2 つが入っていません")
 	}
-	if cfg.Collection.EventBatchIntervalMS != 1000 {
-		t.Errorf("EventBatchIntervalMS = %d, want 1000", cfg.Collection.EventBatchIntervalMS)
+	if cfg.Collection.EventBatchIntervalMS != before.Collection.EventBatchIntervalMS {
+		t.Errorf("EventBatchIntervalMS が変わりました: %d → %d",
+			before.Collection.EventBatchIntervalMS, cfg.Collection.EventBatchIntervalMS)
 	}
-	if cfg.Response.AutoResponseEnabled {
-		t.Error("AutoResponseEnabled should be false after remote override")
+	if cfg.Collection.MaxEventsPerSecond != before.Collection.MaxEventsPerSecond {
+		t.Errorf("MaxEventsPerSecond が変わりました: %d → %d",
+			before.Collection.MaxEventsPerSecond, cfg.Collection.MaxEventsPerSecond)
 	}
 }
 
-func TestApplyRemote_BeforeLoad_IsNoop(t *testing.T) {
+func TestApplyPolicyModules_BeforeLoad_IsNoop(t *testing.T) {
 	m := NewManager("/nonexistent")
-	// Should not panic when current is nil.
-	remote := &RemoteConfig{ProcessMonitoring: true}
-	m.ApplyRemote(remote)
+	// current が nil でも panic しないこと。
+	m.ApplyPolicyModules(PolicyModules{PolicyID: "p-1", Network: true})
 
-	// current is still nil.
 	if m.Get() != nil {
-		t.Error("Get should still be nil after ApplyRemote with no loaded config")
+		t.Error("読み込み前なので Get は nil のままであること")
+	}
+	// ★覚えてはいる: 次の Load で適用される（起動直後に届いたポリシーを捨てない）。
+	if p, ok := m.PolicyModules(); !ok || p.PolicyID != "p-1" {
+		t.Errorf("覚えているポリシー = %+v (ok=%v), want p-1", p, ok)
 	}
 }
 
-func TestApplyRemote_MultipleRemoteUpdates(t *testing.T) {
+func TestApplyPolicyModules_MultipleUpdates(t *testing.T) {
 	dir := t.TempDir()
 	path := writeTOML(t, dir, minimalValidTOML)
 	m := NewManager(path)
@@ -334,7 +326,7 @@ func TestApplyRemote_MultipleRemoteUpdates(t *testing.T) {
 	}
 
 	for i, enabled := range []bool{true, false, true} {
-		m.ApplyRemote(&RemoteConfig{NetworkMonitoring: enabled})
+		m.ApplyPolicyModules(PolicyModules{PolicyID: "p-1", Network: enabled})
 		cfg := m.Get()
 		if cfg.Collection.NetworkMonitoring != enabled {
 			t.Errorf("iteration %d: NetworkMonitoring = %v, want %v", i, cfg.Collection.NetworkMonitoring, enabled)

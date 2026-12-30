@@ -80,6 +80,9 @@ H = 'server/internal/scheduler/heartbeat.go'
 F = 'server/internal/scheduler/fail_reaches_someone_test.go'
 CO = 'server/internal/detection/correlation.go'
 CP = 'server/internal/cloud/poller.go'
+RW = 'server/internal/tick/registered_workers_test.go'
+DW = 'server/internal/scheduler/darkweb_scheduler.go'
+WZ = 'server/internal/sync/wazuh.go'
 R = 'server/internal/store/rows_err_returnable_test.go'
 
 CASES = [
@@ -100,7 +103,7 @@ CASES = [
      '`Fail` が、切られる段に落ちる'),
 
     # ── ワーカーが包まれていること ───────────────────────────────────────
-    (CO, '\t\t\ttick.Run(ctx, "correlation_engine", ce.runOnce)\n',
+    (CO, '\t\t\ttick.Exclusive(ctx, ce.pool, "correlation_engine", every, ce.runOnce)\n',
          '\t\t\tce.runOnce(ctx)\n',
      '相関エンジンが、**毎回の枝だけ**素通しに戻る（起動時の1回は包んだ'
      'まま —— 記録されるのは起動だけになります）'),
@@ -112,7 +115,7 @@ CASES = [
     (T, '\tif usesTimeFunc(body, "NewTicker", "Tick") {',
         '\tif usesTimeFunc(body, "NewTickerXXX", "TickXXX") {',
      '`time.NewTicker` を1つも見つけなくなる（**0件を検査して緑**）'),
-    (T, '\t\tif pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "tick" && sel.Sel.Name == "Run" {\n\t\t\tfound = true\n\t\t}',
+    (T, '\t\tif pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "tick" &&\n\t\t\t(sel.Sel.Name == "Run" || sel.Sel.Name == exclusiveName) {\n\t\t\tfound = true\n\t\t}',
         '\t\tif pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "tick" {\n\t\t\tfound = true\n\t\t}',
      '`tick` の別の関数も「記録している」に数える'),
     (T, 'const minUntrackedCandidates = 40', 'const minUntrackedCandidates = 0',
@@ -140,6 +143,20 @@ CASES = [
         '',
      '`tick.Fail` を報告と認めなくなる（**scheduler の外で書かれた報告が'
      '「届いていない」に数えられます**）'),
+
+    # ── 登録したのに回っていない（2026-09-15 追加）────────────────────────
+    #
+    # `edr_scheduler_registered` は「設定で止めた」と「結線が外れた」を
+    # 区別するためのもの。**登録の位置と名前がずれると、区別が消えます。**
+    (DW, '\treturn\n\t}\n\tregister("darkweb_scheduler", 24*time.Hour)', '\treturn\n\t}',
+     '登録をゲートの後から外す（**止めたワーカーが registered=1 になります**）'),
+    (WZ, '\ttick.Register("wazuh_sync_vulns", wazuhVulnInterval)\n', '',
+     '登録を 1 本消す（**下限が気づきます**）'),
+    (WZ, 'tick.Register("wazuh_sync_vulns", wazuhVulnInterval)', 'tick.Register("wazuh_sync_vuln", wazuhVulnInterval)',
+     '名前を 1 文字ずらす（**unless on (…, scheduler) が一致せず、健全でも鳴り続けます**）'),
+    (RW, 'const registeredFloor = 13', 'const registeredFloor = 0',
+     '下限を 0 にする（**空の集合を検査して「全部一致」で緑になります**）'),
+
 ]
 
 RSC = 'server/internal/reports/scheduler.go'
@@ -206,14 +223,25 @@ CASES += [
         "\t\tif strings.HasPrefix(rel, \"tick/\") || strings.HasPrefix(rel, \"scheduler/\") {\n\t\t\treturn nil\n\t\t}\n",
      '`internal/scheduler` をまた丸ごと対象外にする（**39 の枝が'
      '枝ごとの検査から外れます**）'),
+    # ★**包み手を足したら、錨もその形に直す。** 2 度やっている:
+    # `runExclusive` を足したとき、`tick.Exclusive` に移したとき。
+    # 当たらない錨は Mutation Harness が「対象が動いています」で落とす。
     (T, '\t\tif id, ok := call.Fun.(*ast.Ident); ok && id.Name == trackRunName {\n\t\t\tfound = true\n\t\t\treturn true\n\t\t}\n',
         '',
      '`trackRun` を「記録している」と認めなくなる（**`internal/scheduler` の'
      '39 の枝が全部違反として並びます**）'),
+    # 同上。`isRunCall` 側の裸の名前。
     (T, '\tif id, ok := fun.(*ast.Ident); ok {\n\t\treturn id.Name == trackRunName\n\t}\n',
         '',
      '`trackRun` に渡している 26 の仕事を「回している仕事」に数えなくなる'
      '（**そこに `metrics.BackgroundFailed` を書いても何も言いません**）'),
+    # ★**`tick.Exclusive` を「記録している」と認めなくなる。**
+    # 排他して走る 7 つの周期ワーカーが、全部「包んでいない」に数えられる
+    # （実測でそう落ちることを確かめてから、この変異を置いている）。
+    (T, '(sel.Sel.Name == "Run" || sel.Sel.Name == exclusiveName)',
+        'sel.Sel.Name == "Run"',
+     '`tick.Exclusive` を「記録している」と認めなくなる（**排他して走る'
+     '7 つの周期ワーカーが全部違反として並びます**）'),
     (T, 'const minTrackedWorkerNames = 80', 'const minTrackedWorkerNames = 0',
      '対象の床を 0 に落とす（走査そのものの床）'),
     (T, '\t\tfn := findFunc(f, trackRunName)\n', '\t\tfn := findFunc(f, "trackRunXXX")\n',
@@ -235,7 +263,11 @@ RUN_TICK = ('TestEveryPeriodicWorkerRecordsThatItRan|TestTheWorkerDetectorRecogn
             'TestTheInertReasonJudgementRecognisesTheRealThing|'
             'TestTheOnlyTrackRunIsTheSchedulerDelegation|TestTheSpellingDetectorRecognisesTheRealThing|'
             'TestTheTrackRunVerdictRecognisesTheRealThing|TestTheTrackedWorkerNameFloorNoticesAnEmptyWalk|'
-            'TestTrackedWorkersDoNotReportPastTheRun')
+            'TestTrackedWorkersDoNotReportPastTheRun|'
+            # 登録の 4 件（DW / WZ / RW）を捕まえるのはこの 3 本。**一覧に無いと、
+            # 変異は走っても誰も見ていないので全部生き残ります**（実測 2026-09-25）。
+            'TestRegisteredNamesMatchTheRunningOnes|TestRegisterComesAfterTheConfigGate|'
+            'TestRegisteredIntervalMatchesTheTicker|TestTheRegisteredFloorNoticesAnEmptyWalk')
 
 HARNESS = Harness(
     root=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),

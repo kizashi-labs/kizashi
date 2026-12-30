@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -136,15 +137,36 @@ func RecordSoftwareSnapshot(ctx context.Context, ex snapshotExecer, agentID stri
 	if err != nil {
 		return err
 	}
-	_, err = ex.Exec(ctx, `
-		INSERT INTO software_inventory_snapshots (agent_id, snapshot_date, software_count, software)
-		VALUES ($1::uuid, CURRENT_DATE, $2, $3)
+	// **tenant_id は agents から写します** (migration 464)。endpoint_software
+	// (463) と同じ形です —— 引数で受けると、呼び出し側の取り違えで他テナントの
+	// 行が作れます。
+	//
+	// **0 行 INSERT を成功と読みません。** SELECT が空になるのは「その端末を
+	// 引けなかった」ときで、RLS 下では他テナントの端末や、テナントも名乗りも
+	// 持たない接続がこれに当たります。ここを黙って通すと、**差分の元が
+	// 書かれないまま UpsertBatch が成功します** —— 翌日の差分は「変化なし」に
+	// なり、その日に入った・消えたソフトは二度と分かりません。
+	ct, err := ex.Exec(ctx, `
+		INSERT INTO software_inventory_snapshots
+		  (agent_id, tenant_id, snapshot_date, software_count, software)
+		SELECT a.id, a.tenant_id, CURRENT_DATE, $2::int, $3::jsonb
+		  FROM agents a
+		 WHERE a.id = $1::uuid
 		ON CONFLICT (agent_id, snapshot_date)
 		DO UPDATE SET software_count = EXCLUDED.software_count,
 		              software       = EXCLUDED.software`,
 		agentID, len(items), payload,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return fmt.Errorf(
+			"端末 %s のソフトウェアスナップショットを記録できませんでした: "+
+				"端末を引けません（テナントを名乗っていないか、他テナントの端末です）",
+			agentID)
+	}
+	return nil
 }
 
 // CreateSnapshot upserts a software inventory snapshot for the agent.
@@ -167,11 +189,16 @@ func (s *SoftwareDiffStore) CreateSnapshot(ctx context.Context, agentID string, 
 // and a fixed CURRENT_DATE - 1 lookup silently finds nothing for it.
 func (s *SoftwareDiffStore) PreviousSnapshot(ctx context.Context, agentID string) ([]SoftwareItem, bool, error) {
 	var payload []byte
+	// agents との JOIN は 463 と同じ二段目の門です。分離の本体は表自身の
+	// 方針 (464) ですが、方針が 1 つ静かに消えても全テナントに開かないように
+	// 残しています。
 	err := s.pool.QueryRow(ctx, `
-		SELECT software FROM software_inventory_snapshots
-		WHERE agent_id = $1::uuid AND snapshot_date < CURRENT_DATE
-		ORDER BY snapshot_date DESC
-		LIMIT 1`, agentID).Scan(&payload)
+		SELECT sn.software
+		  FROM software_inventory_snapshots sn
+		  JOIN agents a ON a.id = sn.agent_id
+		 WHERE sn.agent_id = $1::uuid AND sn.snapshot_date < CURRENT_DATE
+		 ORDER BY sn.snapshot_date DESC
+		 LIMIT 1`, agentID).Scan(&payload)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -205,8 +232,10 @@ func (s *SoftwareDiffStore) UpsertDiff(ctx context.Context, agentID string, adde
 	var id string
 	err = s.pool.QueryRow(ctx, `
 		INSERT INTO software_inventory_diffs
-		  (agent_id, diff_date, added, removed, added_count, removed_count)
-		VALUES ($1::uuid, CURRENT_DATE, $2, $3, $4, $5)
+		  (agent_id, tenant_id, diff_date, added, removed, added_count, removed_count)
+		VALUES ($1::uuid,
+		        (SELECT a.tenant_id FROM agents a WHERE a.id = $1::uuid),
+		        CURRENT_DATE, $2, $3, $4, $5)
 		ON CONFLICT (agent_id, diff_date) DO UPDATE
 		SET added = EXCLUDED.added, removed = EXCLUDED.removed,
 		    added_count = EXCLUDED.added_count, removed_count = EXCLUDED.removed_count,
@@ -238,4 +267,35 @@ func DiffSoftware(previous, current []SoftwareItem) (added, removed []SoftwareIt
 		}
 	}
 	return added, removed
+}
+
+// ComputeAndStoreDiff は「今日の差分」を 1 件作る。棚卸しを受け取った直後に呼ぶ。
+//
+// ★**これを呼ぶ人が居なかった。** 差分を作る口は
+// `POST /agents/:id/software/diffs/compute` の手動呼び出しだけで、定期実行の
+// 登録も無かった。**実測 (2026-11-25、検証 EC2)**: 控え
+// （software_inventory_snapshots）は 306 件あるのに、
+// software_inventory_diffs は **0 件**。画面の「変更差分」は常に空で、
+// タブのバッジも件数も 0 のままだった。
+//
+// ★**棚卸しの保存と同じトランザクションには入れない。** 中に入れると、差分の
+// 書き込みが失敗したときに**届いている棚卸しごと巻き戻る**。棚卸しは一次情報で、
+// 差分はそこから導けるもの —— 失う順序が逆になる。
+//
+// ★**前回が無ければ差分を作らない。** 初回は「全部が追加された」ように見えるが、
+// それは**端末が初めて報告しただけ**で、変更ではない。false を返して呼び出し側に
+// 「作らなかった」と伝える（0 件の差分を書くと「変化なし」と区別がつかない）。
+func (s *SoftwareDiffStore) ComputeAndStoreDiff(ctx context.Context, agentID string, current []SoftwareItem) (bool, error) {
+	previous, ok, err := s.PreviousSnapshot(ctx, agentID)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, nil
+	}
+	added, removed := DiffSoftware(previous, current)
+	if _, err := s.UpsertDiff(ctx, agentID, added, removed); err != nil {
+		return false, err
+	}
+	return true, nil
 }

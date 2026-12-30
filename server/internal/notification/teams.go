@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/edr-platform/server/internal/urlredact"
 )
 
 // TeamsSender sends alert notifications to Microsoft Teams via Incoming Webhook.
@@ -92,7 +94,7 @@ func (s *TeamsSender) Send(ctx context.Context, n *AlertNotification) error {
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("teams webhook リクエスト失敗: %w", err)
+		return fmt.Errorf("teams webhook リクエスト失敗: %w", urlredact.Err(err))
 	}
 	defer resp.Body.Close()
 

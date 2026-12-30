@@ -47,13 +47,13 @@ Y = 'server/internal/store/yara_rules.go'
 CASES = [
     (G, '\tif err := g.pool.QueryRow(ctx, `\n'
         '\t\t\tSELECT COUNT(*) FROM alerts\n'
-        '\t\t\tWHERE severity >= 9 AND created_at BETWEEN $1 AND $2\n'
-        '\t\t`, spec.DateRange.Start, spec.DateRange.End).Scan(&data.CriticalAlerts); err != nil {\n'
+        '\t\t\tWHERE tenant_id = $3::uuid AND severity >= 9 AND created_at BETWEEN $1 AND $2\n'
+        '\t\t`, spec.DateRange.Start, spec.DateRange.End, spec.TenantID).Scan(&data.CriticalAlerts); err != nil {\n'
         '\t\treturn nil, fmt.Errorf("数えられないため報告を作りません: %w", err)\n\t}\n',
         '\t_ = g.pool.QueryRow(ctx, `\n'
         '\t\t\tSELECT COUNT(*) FROM alerts\n'
-        '\t\t\tWHERE severity >= 9 AND created_at BETWEEN $1 AND $2\n'
-        '\t\t`, spec.DateRange.Start, spec.DateRange.End).Scan(&data.CriticalAlerts)\n',
+        '\t\t\tWHERE tenant_id = $3::uuid AND severity >= 9 AND created_at BETWEEN $1 AND $2\n'
+        '\t\t`, spec.DateRange.Start, spec.DateRange.End, spec.TenantID).Scan(&data.CriticalAlerts)\n',
      'エグゼクティブ報告書の「重大アラート」が、読めなかった 0 として'
      '綴じられる（元の実装）'),
     (A, '\tif err := l.pool.QueryRow(ctx, countQuery, args...).Scan(&total); err != nil {\n'
@@ -75,7 +75,7 @@ CASES = [
      '返ります**）'),
 
     # ── 走査そのもの ─────────────────────────────────────────────────────
-    (T, 'const discardedReadSites = 1', 'const discardedReadSites = 100',
+    (T, 'const discardedReadSites = 0', 'const discardedReadSites = 100',
      '留めている数を実測から引き離す'),
     (T, '\treturn reasons[key] == ""\n', '\treturn false\n',
      '理由の無い箇所を1件も挙げなくなる'),

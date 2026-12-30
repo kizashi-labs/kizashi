@@ -128,10 +128,21 @@ func (s *ThreatFeedStore) SetActive(ctx context.Context, id string, active bool)
 }
 
 // MarkSynced updates last_sync_at and last_count after a successful sync.
+// 成功した時刻（last_success_at、migration 585）もここで進める。
 func (s *ThreatFeedStore) MarkSynced(ctx context.Context, id string, count int) error {
 	_, err := s.pool.Exec(ctx,
-		"UPDATE threat_feeds SET last_sync_at=NOW(), last_count=$2, updated_at=NOW() WHERE id=$1",
+		"UPDATE threat_feeds SET last_sync_at=NOW(), last_success_at=NOW(), last_count=$2, updated_at=NOW() WHERE id=$1",
 		id, count)
+	return err
+}
+
+// MarkSyncFailed は取得に失敗した回を記録する。last_sync_at は進めて次の周回まで
+// 再試行を待たせるが、**last_success_at は進めない**。失敗し続けているフィードを
+// 「最終同期が新しい」で隠さないため（マルウェアファミリーの画面が止まりの判定に使う）。
+func (s *ThreatFeedStore) MarkSyncFailed(ctx context.Context, id string) error {
+	_, err := s.pool.Exec(ctx,
+		"UPDATE threat_feeds SET last_sync_at=NOW(), last_count=0, updated_at=NOW() WHERE id=$1",
+		id)
 	return err
 }
 

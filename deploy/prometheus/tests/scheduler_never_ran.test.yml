@@ -1,0 +1,176 @@
+# EDRSchedulerRegisteredButNeverRan の単体検査。
+#
+# **このルールは実データでは検証できません。** registered=1 で runs_total
+# が無いワーカーは、健全なときには存在しないからです。実機に当てて
+# 「鳴らない」ことを確かめても、それは「正しく黙っている」と「材料の
+# 指標がそもそも無くて黙っている」のどちらでも同じ形をします。
+#
+# なので材料を合成して、**鳴る側と鳴らない側の両方**を固定します。
+# 片側だけだと、expr を `vector(0)` に潰しても緑のままです。
+rule_files:
+  - ../rules/edr-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ── 稼働がまだ周期の 2 倍に届いていない（＝これまでの誤検知） ──────
+  - interval: 1m
+    name: "24h 周期のワーカーは稼働 19.5h では鳴らない"
+    input_series:
+      - series: 'edr_scheduler_registered{job="edr-api",instance="api:8080",scheduler="api_key_rotator"}'
+        values: '1+0x200'
+      - series: 'edr_scheduler_interval_seconds{job="edr-api",instance="api:8080",scheduler="api_key_rotator"}'
+        values: '86400+0x200'
+      # time() は 0 から始まるので、19.5h 前に起動＝負の値を入れます。
+      - series: 'process_start_time_seconds{job="edr-api",instance="api:8080"}'
+        values: '-70200+0x200'
+    alert_rule_test:
+      - eval_time: 180m
+        alertname: EDRSchedulerRegisteredButNeverRan
+        exp_alerts: []
+
+  # ── 周期の 2 倍を過ぎてもまだ 1 度も回っていない（＝本物） ──────────
+  - interval: 1m
+    name: "周期の 2 倍を過ぎて未実行なら鳴る"
+    input_series:
+      - series: 'edr_scheduler_registered{job="edr-api",instance="api:8080",scheduler="api_key_rotator"}'
+        values: '1+0x200'
+      - series: 'edr_scheduler_interval_seconds{job="edr-api",instance="api:8080",scheduler="api_key_rotator"}'
+        values: '86400+0x200'
+      # 3 日前に起動（2 倍の 48h を超えている）
+      - series: 'process_start_time_seconds{job="edr-api",instance="api:8080"}'
+        values: '-259200+0x200'
+    alert_rule_test:
+      - eval_time: 180m
+        alertname: EDRSchedulerRegisteredButNeverRan
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: platform
+              job: edr-api
+              instance: api:8080
+              scheduler: api_key_rotator
+            exp_annotations:
+              summary: "スケジューラ 'api_key_rotator' が登録後に一度も回っていません"
+              description: "goroutine は起きているのに、プロセスの稼働が周期の 2 倍を過ぎてもまだ 1 度も tick が来ていません。 **設定で止めたワーカーはここに出ません** —— 登録は設定のゲートより後で行うためです。 **このアラートでは捉えられない形があります:** 周期が再起動の間隔より長いワーカーは、配備のたびにタイマーが振り出しに戻って永久に回りませんが、稼働が周期の 2 倍に届かないので鳴りません。 再配備の間隔が長周期ワーカーの周期より短い環境では、それらの初回実行を別に確かめてください。\n"
+
+  # ── 回っているワーカーは、どれだけ古くても鳴らない ──────────────────
+  - interval: 1m
+    name: "runs_total があれば鳴らない"
+    input_series:
+      - series: 'edr_scheduler_registered{job="edr-api",instance="api:8080",scheduler="api_key_rotator"}'
+        values: '1+0x200'
+      - series: 'edr_scheduler_interval_seconds{job="edr-api",instance="api:8080",scheduler="api_key_rotator"}'
+        values: '86400+0x200'
+      - series: 'edr_scheduler_runs_total{job="edr-api",instance="api:8080",scheduler="api_key_rotator"}'
+        values: '3+0x200'
+      - series: 'process_start_time_seconds{job="edr-api",instance="api:8080"}'
+        values: '-259200+0x200'
+    alert_rule_test:
+      - eval_time: 180m
+        alertname: EDRSchedulerRegisteredButNeverRan
+        exp_alerts: []
+
+  # ── 毎窓ほかのインスタンスに譲っているワーカーは鳴らない ────────────
+  # `tick.Exclusive` は譲った側で `runs_total` を増やさず、
+  # `yields_total` を増やします。api は detection より 5 秒あとに tick
+  # するので、共有している仕事では毎回譲る側になり、`runs_total` の
+  # 系列は永久に現れません。それでも回っている（クラスタとしては走って
+  # いる）ので鳴らしてはいけません。除外を消すと、稼働 3 日・周期 15 分の
+  # この形で鳴ります（2026-10-14、promtool v2.53.0 で実測）。
+  - interval: 1m
+    name: "毎窓譲り続けるインスタンスは runs_total が無くても鳴らない"
+    input_series:
+      - series: 'edr_scheduler_registered{job="edr-api",instance="api:8080",scheduler="insider_threat_detector"}'
+        values: '1+0x200'
+      - series: 'edr_scheduler_interval_seconds{job="edr-api",instance="api:8080",scheduler="insider_threat_detector"}'
+        values: '900+0x200'
+      - series: 'edr_scheduler_yields_total{job="edr-api",instance="api:8080",scheduler="insider_threat_detector"}'
+        values: '288+0.0667x200'
+      - series: 'process_start_time_seconds{job="edr-api",instance="api:8080"}'
+        values: '-259200+0x200'
+    alert_rule_test:
+      - eval_time: 180m
+        alertname: EDRSchedulerRegisteredButNeverRan
+        exp_alerts: []
+
+  # ── 境界: 周期の 1 倍は超えたが 2 倍には届いていない ────────────────
+  # `* 2` を `* 1` に変えても上の 3 件は緑のままでした（19.5h も 72h も、
+  # 1 倍と 2 倍の同じ側にある）。1 倍と 2 倍の間に置いて、倍率そのものを
+  # 固定します。24h 周期・稼働 30h で起動し、60m 後（稼働 31h）に評価:
+  # 2 倍 (48h) には届かないので鳴らない。`* 1` なら t=0 から条件が立ち、
+  # `for: 30m` を満たして鳴ります。
+  - interval: 1m
+    name: "24h 周期のワーカーは稼働 31h（1 倍超・2 倍未満）では鳴らない"
+    input_series:
+      - series: 'edr_scheduler_registered{job="edr-api",instance="api:8080",scheduler="api_key_rotator"}'
+        values: '1+0x200'
+      - series: 'edr_scheduler_interval_seconds{job="edr-api",instance="api:8080",scheduler="api_key_rotator"}'
+        values: '86400+0x200'
+      - series: 'process_start_time_seconds{job="edr-api",instance="api:8080"}'
+        values: '-108000+0x200'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: EDRSchedulerRegisteredButNeverRan
+        exp_alerts: []
+
+  # ── 境界: 2 倍を越えた瞬間から `for` の分だけ待って鳴る ──────────────
+  # 稼働 47h で起動。式は `2*周期 < 稼働` の厳密な不等号なので、稼働が
+  # ちょうど 48h になる 60m ではまだ立たず、61m に立ちます。そこから
+  # `for: 30m` で 91m に firing、90m はまだ pending（＝exp_alerts に出ない）。
+  - interval: 1m
+    name: "24h 周期のワーカーは稼働が 48h を越えて for の 30m 後に鳴る"
+    input_series:
+      - series: 'edr_scheduler_registered{job="edr-api",instance="api:8080",scheduler="api_key_rotator"}'
+        values: '1+0x200'
+      - series: 'edr_scheduler_interval_seconds{job="edr-api",instance="api:8080",scheduler="api_key_rotator"}'
+        values: '86400+0x200'
+      - series: 'process_start_time_seconds{job="edr-api",instance="api:8080"}'
+        values: '-169200+0x200'
+    alert_rule_test:
+      - eval_time: 59m
+        alertname: EDRSchedulerRegisteredButNeverRan
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: EDRSchedulerRegisteredButNeverRan
+        exp_alerts: []
+      - eval_time: 91m
+        alertname: EDRSchedulerRegisteredButNeverRan
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: platform
+              job: edr-api
+              instance: api:8080
+              scheduler: api_key_rotator
+            exp_annotations:
+              summary: "スケジューラ 'api_key_rotator' が登録後に一度も回っていません"
+              description: "goroutine は起きているのに、プロセスの稼働が周期の 2 倍を過ぎてもまだ 1 度も tick が来ていません。 **設定で止めたワーカーはここに出ません** —— 登録は設定のゲートより後で行うためです。 **このアラートでは捉えられない形があります:** 周期が再起動の間隔より長いワーカーは、配備のたびにタイマーが振り出しに戻って永久に回りませんが、稼働が周期の 2 倍に届かないので鳴りません。 再配備の間隔が長周期ワーカーの周期より短い環境では、それらの初回実行を別に確かめてください。\n"
+
+  # ── 捉えられない形（既知の引き換え） ──────────────────────────────────
+  # 周期 24h のワーカーが 20h ごとの再配備でタイマーを振り出しに戻され、
+  # 永久に回らない。旧 `for: 6h` は鳴らしていましたが、この式では稼働が
+  # 2 倍 (48h) に届く前に必ず再起動が来るので**鳴りません**。ルール側の
+  # コメントと description にそう書いてあります。ここはそれが事実である
+  # ことを固定するもので、望ましい振る舞いを表すものではありません ——
+  # 捉える形に作り直したら、この期待を反転させてください。
+  - interval: 1m
+    name: "再起動でタイマーが戻り続けるワーカーは鳴らない（既知の穴）"
+    input_series:
+      - series: 'edr_scheduler_registered{job="edr-api",instance="api:8080",scheduler="api_key_rotator"}'
+        values: '1+0x4400'
+      - series: 'edr_scheduler_interval_seconds{job="edr-api",instance="api:8080",scheduler="api_key_rotator"}'
+        values: '86400+0x4400'
+      # 20h (=1200m, 72000s) ごとに再起動
+      - series: 'process_start_time_seconds{job="edr-api",instance="api:8080"}'
+        values: '0+0x1199 72000+0x1199 144000+0x1199 216000+0x1199'
+    alert_rule_test:
+      - eval_time: 1199m
+        alertname: EDRSchedulerRegisteredButNeverRan
+        exp_alerts: []
+      - eval_time: 2399m
+        alertname: EDRSchedulerRegisteredButNeverRan
+        exp_alerts: []
+      - eval_time: 4399m
+        alertname: EDRSchedulerRegisteredButNeverRan
+        exp_alerts: []

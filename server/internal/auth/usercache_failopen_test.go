@@ -37,12 +37,13 @@ func TestIsActiveSeparatesAbsenceFromFailure(t *testing.T) {
 	}
 	var fn *ast.FuncDecl
 	for _, d := range f.Decls {
-		if x, ok := d.(*ast.FuncDecl); ok && x.Name.Name == "IsActive" {
+		// 判定の本体は load（IsActive と AcceptsToken が共有する。台帳 P1-26）
+		if x, ok := d.(*ast.FuncDecl); ok && x.Name.Name == "load" {
 			fn = x
 		}
 	}
 	if fn == nil {
-		t.Fatal("IsActive が見つかりません。走査が届いていません")
+		t.Fatal("load が見つかりません。走査が届いていません")
 	}
 
 	var absenceDenies, failureLogsAndAllows bool
@@ -54,11 +55,11 @@ func TestIsActiveSeparatesAbsenceFromFailure(t *testing.T) {
 		cond, body := render(fset, is.Cond), render(fset, is.Body)
 		switch {
 		case strings.Contains(cond, "pgx.ErrNoRows"):
-			if strings.Contains(body, "return false") {
+			if strings.Contains(body, "return nil, false") {
 				absenceDenies = true
 			}
 		case strings.Contains(cond, "err != nil"):
-			if strings.Contains(body, "return true") && strings.Contains(body, "slog.") {
+			if strings.Contains(body, "active: true}, true") && strings.Contains(body, "slog.") {
 				failureLogsAndAllows = true
 			}
 		}

@@ -2,6 +2,14 @@
 # Usage:  docker compose -f deploy/docker-compose.demo.yml up -d
 # Reset:  ./deploy/demo/reset-demo.sh
 #
+# ★ホストへの公開は既定で 127.0.0.1 だけです（2026-11-12）。
+#
+# 以前は frontend 3010 / api 8090 / grafana 3011 を **0.0.0.0** に出して
+# いました。**このファイルは冒頭に管理者の資格情報を書いて配る構成**なので、
+# 公開ホストに置くと管理コンソールが開いたままになります。
+#
+# 見せるときは DEMO_BIND=0.0.0.0 にする（または逆プロキシを前に置く）。
+# 既定を閉じただけで、デモとして使えなくしたわけではありません。
 # Pre-configured credentials (DO NOT use in production):
 #   Frontend / API admin : admin@demo.edr.local / Admin1234!
 #   Frontend / API SOC   : analyst@demo.edr.local / Demo1234!
@@ -13,6 +21,17 @@
 #   8090  — API (REST + WebSocket)
 #   3011  — Grafana dashboards
 #   5433  — PostgreSQL (localhost only, for debugging)
+
+# コンテナのログの上限（1 コンテナあたり 20MB × 5 本 = 100MB、デモ全体で 700MB）。
+#
+# Docker の既定（json-file）には上限がなく、消えるのはコンテナを作り直したときだけ。
+# 実測 (2026-12-28): 9 か月動かした手元のデモで postgres のログが 14GB に育っていた
+# （同じ警告が 1 秒に 1 件以上）。サービスを足すときは logging も書くこと。
+x-logging: &capped-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
 
 services:
 
@@ -27,12 +46,12 @@ services:
         # Must point to the Docker service name (not localhost).
         API_URL: http://api:8080
     restart: unless-stopped
+    logging: *capped-logging
     ports:
-      - "3010:3000"
+      - "${DEMO_BIND:-127.0.0.1}:3010:3000"
     environment:
       NODE_ENV: production
-      NEXTAUTH_URL: http://localhost:3010
-      NEXTAUTH_SECRET: d3m0-n3xtauth-k3y-edr-platform-2026-xQ7rL5vN
+      # NEXTAUTH_* は誰も読みません（deploy/docker-compose.prod.yml の注記）
       NEXT_PUBLIC_API_URL: http://localhost:8090/api/v1
       # API_URL is used by next.config.js rewrites (server-side, must use Docker service name)
       API_URL: http://api:8080
@@ -42,7 +61,8 @@ services:
       api:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/ || exit 1"]
+      # localhost は ::1 が先に選ばれる。画面は 0.0.0.0（IPv4）でしか待ち受けない。
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3000/ || exit 1"]
       interval: 30s
       timeout: 10s
       start_period: 30s
@@ -62,9 +82,11 @@ services:
       dockerfile: deploy/docker/server.Dockerfile
       args:
         SERVICE: api
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
     restart: unless-stopped
+    logging: *capped-logging
     ports:
-      - "8090:8080"
+      - "${DEMO_BIND:-127.0.0.1}:8090:8080"
     environment:
       # Database
       DATABASE_URL: postgres://edr:demo123@postgres:5432/edrplatform?sslmode=disable
@@ -73,7 +95,7 @@ services:
       # Auth
       JWT_SECRET: d3m0-jwt-k3y-edr-platform-2026-not4prod-xK9mP2nQ
       # Server
-      HTTP_PORT: "8080"
+      # HTTP_PORT は渡しません。cmd/api は API_PORT で待ち受けます。
       LOG_LEVEL: info
       ENVIRONMENT: demo
       # AI analysis off by default in demo (no API key needed)
@@ -110,13 +132,16 @@ services:
       dockerfile: deploy/docker/server.Dockerfile
       args:
         SERVICE: detection
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
     restart: unless-stopped
+    logging: *capped-logging
     expose:
-      - "9090"
+      - "8081"
     environment:
       DATABASE_URL: postgres://edr:demo123@postgres:5432/edrplatform?sslmode=disable
       NATS_URL: nats://nats:4222
-      GRPC_PORT: "9090"
+      # GRPC_PORT は渡しません。cmd/detection は gRPC サーバを持たず、
+      # 読むのは METRICS_PORT だけです（実測 2026-10-12）。
       RULES_DIR: /rules
       LOG_LEVEL: info
       ENVIRONMENT: demo
@@ -130,7 +155,8 @@ services:
       nats:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "nc -z localhost 9090 || exit 1"]
+      # cmd/detection が開けるのは METRICS_PORT（既定 8081）だけ。/readyz は DB と NATS も見る。
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8081/readyz || exit 1"]
       interval: 30s
       timeout: 10s
       start_period: 25s
@@ -147,6 +173,13 @@ services:
   postgres:
     image: timescale/timescaledb:latest-pg16
     restart: unless-stopped
+    logging: *capped-logging
+    # ★**デモは単独で起動する**（root の docker-compose.yml を重ねない）ので、
+    # ここにも書く。TimescaleDB の既定 `basic` は 24 時間ごとに
+    # Timescale Inc.（米国）へ報告を送ろうとする。**オフラインのデモで
+    # 外へ出ようとするのは筋が通らない** —— 同じ節の Grafana も
+    # `GF_ANALYTICS_REPORTING_ENABLED=false` にしてある。
+    command: ["postgres", "-c", "timescaledb.telemetry_level=off"]
     environment:
       POSTGRES_DB: edrplatform
       POSTGRES_USER: edr
@@ -183,6 +216,7 @@ services:
   nats:
     image: nats:2-alpine
     restart: unless-stopped
+    logging: *capped-logging
     command: >
       -js
       -sd /data
@@ -208,15 +242,20 @@ services:
   prometheus:
     image: prom/prometheus:v2.51.0
     restart: unless-stopped
+    logging: *capped-logging
     command:
-      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--config.file=/etc/prometheus/config/prometheus.yml"
       - "--storage.tsdb.path=/prometheus"
       # Keep only 7 days of metrics data for demo (saves disk space)
       - "--storage.tsdb.retention.time=7d"
       - "--storage.tsdb.retention.size=1GB"
       - "--web.enable-lifecycle"
     volumes:
-      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # ★設定本体も**ディレクトリごと**配る（P4-25）。以前は
+      # `./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro` の単一ファイル
+      # mount で、`git checkout` がファイルを置き換えるとコンテナは古い実体を
+      # 掴んだままになり、`/-/reload` では直らなかった（実測 2026-11-12、検証EC2）。
+      - ./prometheus/config:/etc/prometheus/config:ro
       - prometheus_data_demo:/prometheus
     networks:
       - demo
@@ -240,8 +279,9 @@ services:
   grafana:
     image: grafana/grafana:10.4.2
     restart: unless-stopped
+    logging: *capped-logging
     ports:
-      - "3011:3000"
+      - "${DEMO_BIND:-127.0.0.1}:3011:3000"
     environment:
       # Demo credentials — intentionally simple for ease of access
       GF_SECURITY_ADMIN_USER: demo

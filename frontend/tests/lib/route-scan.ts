@@ -126,6 +126,117 @@ const REGISTER = /(\w+)\.(GET|POST|PUT|PATCH|DELETE|Any)\(\s*"([^"]*)"/g
  * appears five times), so every base it could have is kept.
  */
 export function serverRoutes(sources: string[]): Set<string> {
+  const resolve = groupResolver(sources)
+  const routes = new Set<string>()
+  forEachRegistration(sources, resolve, (method, path) => addRoute(routes, method, path))
+  return routes
+}
+
+/**
+ * `x.Use(authMiddleware(...))` — 認証を要求しているグループ変数。
+ *
+ * 綴りはひとつです。`protected` と `authProtected` のほか、
+ * routes_noncore.go が自分で束ね直している group（`disc` / `vr` / `wl` /
+ * `sw` / `soarEx` / `sh` / `metricsHist`）も同じ呼び方をしています。
+ */
+const AUTH_USE = /(\w+)\.Use\(\s*authMiddleware\(/g
+
+/**
+ * The routes that require a JWT, as "METHOD /path".
+ *
+ * 認証を要求しているグループ変数を根として、そこから派生した group の
+ * 登録をすべて数えます。フロント側が Authorization を付けずに呼んで
+ * いい経路は、この集合に入っていないものだけです。
+ */
+export function authRequiredRoutes(sources: string[]): Set<string> {
+  const authed = new Set<string>()
+  for (const src of sources) {
+    const clean = blankNoiseGo(src)
+    AUTH_USE.lastIndex = 0
+    let m: RegExpExecArray | null
+    while ((m = AUTH_USE.exec(clean)) !== null) authed.add(m[1])
+  }
+  const resolve = groupResolver(sources)
+  const routes = new Set<string>()
+  forEachRegistration(sources, resolve, (method, path, chain) => {
+    if (chain.some(n => authed.has(n))) addRoute(routes, method, path)
+  })
+  return routes
+}
+
+/** A group prefix together with the chain of variables it was reached through. */
+interface GroupBase {
+  prefix: string
+  /** 根から自分自身までのグループ変数名。認証の判定に使います。 */
+  chain: string[]
+}
+
+type Resolver = (name: string, at: number, i: number) => GroupBase[]
+
+/** METHOD /path を、/api/v1 を剥がした綴りも添えて集合に入れる。 */
+function addRoute(routes: Set<string>, method: string, path: string): void {
+  const p = normalisePath(path)
+  const methods = method === 'Any' ? METHODS : [method]
+  for (const meth of methods) {
+    routes.add(`${meth} ${p}`)
+    // Some routes are registered straight on the router with the version
+    // prefix spelled out (`s.router.GET("/api/v1/health/detailed", …)`).
+    if (p.startsWith(API_PREFIX)) routes.add(`${meth} ${p.slice(API_PREFIX.length) || '/'}`)
+  }
+}
+
+/** 登録をひとつずつ、解決済みの絶対パスとして渡す。 */
+function forEachRegistration(
+  sources: string[],
+  resolve: Resolver,
+  visit: (method: string, path: string, chain: string[]) => void
+): void {
+  sources.forEach((src, i) => {
+    const clean = blankNoiseGo(src)
+    REGISTER.lastIndex = 0
+    let m: RegExpExecArray | null
+    while ((m = REGISTER.exec(clean)) !== null) {
+      const [, name, method, path] = m
+      for (const base of resolve(name, m.index, i)) visit(method, base.prefix + path, base.chain)
+    }
+  })
+}
+
+/** 1 件の登録と、その登録行で渡しているハンドラの式。 */
+export interface Registration {
+  method: string
+  /** 解決済みの絶対パス（`/api/v1` 付きのことがある）。 */
+  path: string
+  /** 経路の文字列の後ろ、行末まで。`s.handlers.ITDR.ListIncidents)` など。 */
+  rest: string
+}
+
+/**
+ * 登録をハンドラの式ごと返す。`serverRoutes` は経路しか持たないので、
+ * 「どの経路がどのハンドラに行くか」を問う検査（unavailable-features）用。
+ */
+export function routeRegistrations(sources: string[]): Registration[] {
+  const resolve = groupResolver(sources)
+  const out: Registration[] = []
+  sources.forEach((src, i) => {
+    const clean = blankNoiseGo(src)
+    REGISTER.lastIndex = 0
+    let m: RegExpExecArray | null
+    while ((m = REGISTER.exec(clean)) !== null) {
+      const [, name, method, path] = m
+      const after = m.index + m[0].length
+      let eol = clean.indexOf('\n', after)
+      if (eol < 0) eol = clean.length
+      const rest = clean.slice(after, eol)
+      for (const base of resolve(name, m.index, i)) {
+        out.push({ method, path: normalisePath(base.prefix + path), rest })
+      }
+    }
+  })
+  return out
+}
+
+function groupResolver(sources: string[]): Resolver {
   type Decl = { parent: string; path: string; at: number }
   // すべての file をまたいだ表（宣言が別 file にある変数のため）。
   const bases = new Map<string, Decl[]>()
@@ -163,52 +274,37 @@ export function serverRoutes(sources: string[]): Set<string> {
    * 宣言が無ければ（引数で渡された `protected` など）、今まで通り
    * file をまたいだ表を使います。
    */
-  const resolve = (name: string, at: number, i: number, depth = 0): string[] => {
-    if (depth > 8) return ['']
+  const resolve = (name: string, at: number, i: number, depth = 0): GroupBase[] => {
+    if (depth > 8) return [{ prefix: '', chain: [name] }]
     const local = (perSource[i].get(name) ?? []).filter(d => d.at < at)
     if (local.length) {
       const d = local[local.length - 1]
-      return resolve(d.parent, d.at, i, depth + 1).map(pp => pp + d.path)
+      return resolve(d.parent, d.at, i, depth + 1)
+        .map(pp => ({ prefix: pp.prefix + d.path, chain: [...pp.chain, name] }))
     }
     const global = bases.get(name)
-    if (!global) return ['']
-    const out: string[] = []
+    if (!global) return [{ prefix: '', chain: [name] }]
+    const out: GroupBase[] = []
     for (const d of global) {
-      for (const pp of resolveGlobal(d.parent, depth + 1)) out.push(pp + d.path)
+      for (const pp of resolveGlobal(d.parent, depth + 1)) {
+        out.push({ prefix: pp.prefix + d.path, chain: [...pp.chain, name] })
+      }
     }
-    return out.length ? out : ['']
+    return out.length ? out : [{ prefix: '', chain: [name] }]
   }
 
-  const resolveGlobal = (name: string, depth = 0): string[] => {
-    if (depth > 8 || !bases.has(name)) return ['']
-    const out: string[] = []
+  const resolveGlobal = (name: string, depth = 0): GroupBase[] => {
+    if (depth > 8 || !bases.has(name)) return [{ prefix: '', chain: [name] }]
+    const out: GroupBase[] = []
     for (const d of bases.get(name)!) {
-      for (const pp of resolveGlobal(d.parent, depth + 1)) out.push(pp + d.path)
+      for (const pp of resolveGlobal(d.parent, depth + 1)) {
+        out.push({ prefix: pp.prefix + d.path, chain: [...pp.chain, name] })
+      }
     }
-    return out.length ? out : ['']
+    return out.length ? out : [{ prefix: '', chain: [name] }]
   }
 
-  const routes = new Set<string>()
-  const add = (method: string, path: string) => {
-    const p = normalisePath(path)
-    const methods = method === 'Any' ? METHODS : [method]
-    for (const meth of methods) {
-      routes.add(`${meth} ${p}`)
-      // Some routes are registered straight on the router with the version
-      // prefix spelled out (`s.router.GET("/api/v1/health/detailed", …)`).
-      if (p.startsWith(API_PREFIX)) routes.add(`${meth} ${p.slice(API_PREFIX.length) || '/'}`)
-    }
-  }
-  sources.forEach((src, i) => {
-    const clean = blankNoiseGo(src)
-    REGISTER.lastIndex = 0
-    let m: RegExpExecArray | null
-    while ((m = REGISTER.exec(clean)) !== null) {
-      const [, name, method, path] = m
-      for (const base of resolve(name, m.index, i)) add(method, base + path)
-    }
-  })
-  return routes
+  return (name, at, i) => resolve(name, at, i)
 }
 
 /**
@@ -218,7 +314,7 @@ export function serverRoutes(sources: string[]): Set<string> {
  * blankNoise as-is — it keeps double-quoted contents and only blanks comments
  * and raw backtick strings, which is where the SQL and the doc comments live.
  */
-function blankNoiseGo(src: string): string {
+export function blankNoiseGo(src: string): string {
   const keep = (s: string) => s.replace(/[^\n]/g, ' ')
   const out: string[] = []
   let i = 0
@@ -295,10 +391,22 @@ export function matchesRoute(pattern: string, path: string): boolean {
 // のように、object の型は中に `;` を持ちます。括弧だけを境にします ——
 // 非貪欲なので、次の `(` を越えることはありません。
 const CALL_SITES = [
-  { re: /\bapiFetch(?:List)?\s*(?:<[^()]*?>)?\s*\(/g, pathArg: 0 },
-  { re: /\bpersist\s*\(/g, pathArg: 1 },
-  { re: /(?<![.\w])fetch\s*\(/g, pathArg: 0 },
+  { re: /\bapiFetch(?:List)?\s*(?:<[^()]*?>)?\s*\(/g, pathArg: 0, raw: false },
+  { re: /\bpersist\s*\(/g, pathArg: 1, raw: false },
+  { re: /(?<![.\w])fetch\s*\(/g, pathArg: 0, raw: true },
 ]
+
+/**
+ * Does this call hand the server a bearer token?
+ *
+ * apiFetch と persist は中で付けるので常に真です。素の fetch は、その
+ * 呼び出し自身が書いていなければ付きません。**`credentials: 'include'`
+ * は数えません** —— このプラットフォームの JWT は localStorage にあり
+ * Cookie ではないので、あれを書いても何も送られません。書いた側が
+ * 「認証を渡したつもり」になる綴りなので、ここで数えると判定が
+ * 意味を失います。
+ */
+const SENDS_AUTH = /Authorization|authHeaders\s*\(/
 
 export interface Call {
   method: Method
@@ -307,6 +415,10 @@ export interface Call {
   /** Every concrete path the literal can produce. */
   paths: string[]
   line: number
+  /** 素の fetch か（apiFetch / persist ではない）。 */
+  raw: boolean
+  /** その呼び出しが Authorization を渡しているか。 */
+  sendsAuth: boolean
 }
 
 /**
@@ -323,7 +435,7 @@ export function frontendCalls(src: string): Call[] {
   // the one thing blankNoise erases. Offsets are identical between the two.
   const clean = blankNoise(src)
   const calls: Call[] = []
-  for (const { re, pathArg } of CALL_SITES) {
+  for (const { re, pathArg, raw } of CALL_SITES) {
     re.lastIndex = 0
     let m: RegExpExecArray | null
     while ((m = re.exec(clean)) !== null) {
@@ -345,6 +457,8 @@ export function frontendCalls(src: string): Call[] {
         path: paths[0],
         paths,
         line: src.slice(0, m.index).split('\n').length,
+        raw,
+        sendsAuth: !raw || SENDS_AUTH.test(args),
       })
     }
   }

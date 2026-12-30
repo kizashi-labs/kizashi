@@ -23,14 +23,83 @@ groups:
             Affected instance: {{ $labels.instance }}.
           runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edragentsoffline"
 
+  # ────────────────────────────────────────────────────────────────────
+  # 契約台数（請求の露出）
+  #
+  # 2026-11-16 から、台数の上限は**拒否ではなく事後精算**になった
+  # （利用規約 §7.2、台帳 P3-3）。**上限を超えても誰も止めないので、
+  # 増え方そのものを見張る。** 止まらない代わりに請求に出る。
+  #
+  # ★**job="edr-api" で絵る。** detection / ingestion も同じパッケージを
+  # 読み込むので、あちらの /metrics にも 0 が並ぶ（edr_active_agents で
+  # 実際に起きている：job="edr-detection" が 0 を返していた）。
+  #
+  # ★**観測は 1 時間ごと（SeatUsageSampler）。** 分単位の検知にはならない。
+  # 請求の露出は遅い信号なので、窓を 6h / 1h と広く取ってある。
+  # ────────────────────────────────────────────────────────────────────
+  - name: edr_seat_alerts
+    rules:
+      # 契約数を超えている。**これは障害ではなく、翌月の請求に出る。**
+      #
+      # 1h 持続で鳥らすのは、観測が 1 時間ごとなので 1 点だけでは
+      # 消えるかもしれない増え方と区別できないため。
+      - alert: EDRSeatOverageBilled
+        expr: |
+          edr_seat_overage{job="edr-api"} > 0
+        for: 1h
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "契約台数を {{ $value }} 台超過しています（翌月精算）"
+          description: >
+            契約数を {{ $value }} 台超えています。**登録は止まっていません** ——
+            利用規約 §7.2 により、超過分は翌月の請求に乗ります。
+            意図した増設なら放置して構いません。意図していないなら、
+            休眠端末（席に数えない）と生きている端末を /admin/license で見てください。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrseatoveragebilled"
+
+      # 異常な増え方。**絶対数と割合の両方**を要求する。
+      #
+      # ★**固定値だけでは成り立たない。** 配備の大きさが違う（検証環境は
+      # 4 台、顧客は数十〜数百台）。割合だけでも小さい配備で 1 台増えると
+      # 25% になるので鳥る。だから **6 時間で 5 台以上かつ 20% 超**の両方。
+      #
+      # 5 台は、Lite の最小購入単位（¥500 × 5）と揃えてある ——
+      # 請求に出る最小の増分を下限にする。
+      - alert: EDRSeatCountGrowingFast
+        expr: |
+          (
+            edr_licensed_seats_used{job="edr-api"}
+            - (edr_licensed_seats_used{job="edr-api"} offset 6h)
+          ) >= 5
+          and
+          (
+            edr_licensed_seats_used{job="edr-api"}
+            - (edr_licensed_seats_used{job="edr-api"} offset 6h)
+          )
+          / clamp_min(edr_licensed_seats_used{job="edr-api"} offset 6h, 1) > 0.20
+        for: 30m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "端末数が 6 時間で {{ $value }} 台増えています"
+          description: >
+            席に数えている端末が 6 時間で {{ $value }} 台（5 台以上かつ 20% 超）
+            増えました。**上限は拒否しないので、意図しない登録も止まりません**
+            （利用規約 §7.2 の翌月精算）。席の増分は請求に出るので、
+            意図した増設かを確かめてください。登録トークンの漏洩もこの形で出ます。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrseatcountgrowingfast"
+
   - name: edr_api_alerts
     rules:
       # Fire when the 5xx error fraction exceeds 5% for 3 consecutive minutes.
       - alert: EDRHighAPIErrorRate
         expr: |
           (
-            sum(rate(http_requests_total{job="edr-api", status=~"5.."}[5m]))
-            / clamp_min(sum(rate(http_requests_total{job="edr-api"}[5m])), 1e-9)
+            sum(rate(edr_http_requests_total{job="edr-api", status=~"5.."}[5m]))
+            / clamp_min(sum(rate(edr_http_requests_total{job="edr-api"}[5m])), 1e-9)
           ) > 0.05
         for: 3m
         labels:
@@ -49,7 +118,7 @@ groups:
         expr: |
           histogram_quantile(0.95,
             sum by (le) (
-              rate(http_request_duration_seconds_bucket{job="edr-api"}[5m])
+              rate(edr_http_request_duration_seconds_bucket{job="edr-api"}[5m])
             )
           ) > 2
         for: 5m
@@ -67,12 +136,45 @@ groups:
   - name: edr_infrastructure_alerts
     rules:
       # Fire when free disk space on the database host drops below 20%.
+      #
+      # `mountpoint="/var/lib/postgresql"` was the matcher here until
+      # 2026-09-05, and it could never match. That path is where the postgres
+      # *container* mounts the `postgres_data` volume; node_exporter reports
+      # *host* mountpoints, and on the host the volume lives under
+      # /var/lib/docker/volumes on whatever filesystem carries `/`. Measured on
+      # a live node_exporter: the reported mountpoints are `/`, `/mnt`, ... and
+      # no `/var/lib/postgresql` among them.
+      #
+      # So we score every real filesystem instead of naming one. The pseudo and
+      # image filesystems are excluded by fstype — they sit at ~100% used by
+      # construction and would fire forever — and the 1GB floor drops the EFI /
+      # boot partitions, which are small and routinely near-full without meaning
+      # anything. `mountpoint` stays on the series, so the annotation below still
+      # says which one is filling up.
+      #
+      # DiskSpaceLow (deploy/prometheus_alerts.yml) scores the same filesystems
+      # at warning level and alertmanager.yml inhibits it while this critical one
+      # is firing, so one full disk is one page.
+      #
+      # ★**This rule's 20%-free threshold is the ceiling for that warning.**
+      # A warning whose threshold sits above this one can only fire when this
+      # critical is already firing, so the inhibit rule silences it forever and
+      # **it never reaches a human**. That is what happened until 2026-09-13:
+      # DiskSpaceLow was at 85% used while this fires at 80% used, and the live
+      # stack showed critical=ACTIVE / warning=suppressed. DiskSpaceLow is now
+      # at 70%. If you add another disk warning, put it **below** 80% used.
+      #
+      # PostgresDiskUsageHigh used to be here too. It scored node_filesystem —
+      # never Postgres — with the *same* 80% threshold, so it was structurally
+      # unreachable for the same reason. It now measures
+      # pg_database_size_bytes and is no longer inhibited by this rule.
       - alert: EDRDiskSpaceLow
         expr: |
           (
-            node_filesystem_avail_bytes{job="node", mountpoint="/var/lib/postgresql", fstype!="tmpfs"}
-            / node_filesystem_size_bytes{job="node", mountpoint="/var/lib/postgresql", fstype!="tmpfs"}
+            node_filesystem_avail_bytes{job="node", fstype!~"tmpfs|ramfs|devtmpfs|overlay|squashfs|autofs|iso9660|vfat|9p|nfs.*|cifs|fuse.*"}
+            / node_filesystem_size_bytes{job="node", fstype!~"tmpfs|ramfs|devtmpfs|overlay|squashfs|autofs|iso9660|vfat|9p|nfs.*|cifs|fuse.*"}
           ) < 0.20
+          and node_filesystem_size_bytes{job="node", fstype!~"tmpfs|ramfs|devtmpfs|overlay|squashfs|autofs|iso9660|vfat|9p|nfs.*|cifs|fuse.*"} > 1e9
         for: 5m
         labels:
           severity: critical
@@ -88,9 +190,16 @@ groups:
 
       # Fire when any NATS JetStream consumer has more than 10,000
       # pending (unacknowledged) messages — indicating a stuck or slow consumer.
+      #
+      # The metric was `nats_consumer_num_pending` until 2026-09-05 and no
+      # exporter has ever emitted that name. prometheus-nats-exporter publishes
+      # JetStream consumer state under the `jetstream_` prefix (measured against
+      # natsio/prometheus-nats-exporter with a live stream + consumer:
+      # `jetstream_consumer_num_pending{consumer_name="DETECT",stream_name="EVENTS"} 5`).
+      # The `consumer_name` / `stream_name` labels the annotation uses are real.
       - alert: EDRNATSQueueDepth
         expr: |
-          nats_consumer_num_pending{job="nats"} > 10000
+          jetstream_consumer_num_pending{job="nats"} > 10000
         for: 5m
         labels:
           severity: warning
@@ -129,60 +238,72 @@ groups:
             being silently lost. Likely a DB-constraint break (non-UUID rule_id → 22P02,
             CHECK violation, or param-cast 42P08). Check recent rule/schema changes.
 
-      # Canary for total detection-pipeline death: on an active fleet at least one
-      # source fires within an hour. Zero detections across ALL sources for 1h means
-      # the pipeline (ingestion → JetStream → engine/AlertPipeline) has gone dark.
+      # ★**この警報が覆うのは「エンジンは動いているのに検知が出ない」です。**
+      #
+      # 「エンジンがイベントを処理しなくなった」側は、下の
+      # `EDRDetectionPipelineStalled`（`edr_detection_last_event_timestamp_seconds`、
+      # 5 分精度）が覆います。こちらは**イベントを処理し続けているのに検知が
+      # 1 件も出ない**形 —— ルールが全部無効になった、評価器が黙って空を返す、
+      # など —— を覆うので、消してはいけません。
+      #
+      # ★**窓は 1 時間ではなく 12 時間です（2026-11-09 訂正）。**
+      #
+      # 元の注記はこう書いていました ——「on an active fleet at least one source
+      # fires within an hour」。**この前提が実流量と合っていませんでした。**
+      #
+      # 実測 (2026-11-09、検証EC2、直近 7 日):
+      #
+      #	検知の密度                        643 件 / 7 日 ≒ 3.8 件/時
+      #	「検知 0」になった標本（15分刻み、/672）
+      #	    窓 1h    187 標本 (27.8%)   ← 当時の設定
+      #	    窓 2h    104 標本 (15.5%)
+      #	    窓 3h     64 標本 ( 9.5%)
+      #	    窓 6h      4 標本 ( 0.6%)
+      #	    窓 12h     0 標本 ( 0.0%)
+      #	    窓 24h     0 標本 ( 0.0%)
+      #
+      # 1 時間の窓では **7 日のうち 38.3 時間（27.8%）firing** していました。
+      # そして**その全てでパイプラインは生きていました**:
+      #
+      #	鳴っていた間のイベント流量     毎時 約 39,000 件（24h で 1,095,271 件）
+      #	「イベント 0 の 1 時間窓」      7 日間で一度も無い（系列なし）
+      #	「検知 0 かつイベント有り」     187/672 = 鳴った標本の **全部**
+      #	EDRDetectionPipelineStalled   最後の処理から 10.2 秒（閾値 300）で健全
+      #
+      # **鳴りっぱなしの警報は、本物が来たときに区別が付きません。**
+      # 12 時間はノイズ（6 時間で 4 標本）の上で、「ルールが全部死んだ」側は
+      # 無限に 0 が続くのでその下です。`for: 15m` と合わせて、検出は約 12 時間。
+      # エンジンが止まる側は上記 Stalled が 5 分で捕まえるので、この遅さは許容
+      # できます。
+      #
+      # ★**イベントが流れていることを条件に足します。**
+      #
+      # 窓を伸ばすだけでは、この箱の流量に合わせた調整にすぎません。端末が
+      # 1 台も繋がっていない配備では検知が 0 なのは**正しい**ので、
+      # 「静かな環境」と「壊れた環境」を分ける目印が要ります。それが
+      # イベントの流量です。閾値 1,000 件/12h は、この箱の実測
+      # （470,000 件/12h 相当）に対して十分低く、端末が 1 台でも動いていれば
+      # 超えます。**`> 0` にしないのは、心拍だけが届いている状態を
+      # 「活動中の艦隊」と読まないためです。**
       - alert: EDRDetectionPipelineSilent
         expr: |
-          sum(increase(edr_detections_total[1h])) == 0
+          (sum(increase(edr_detections_total[12h])) == 0)
+          and
+          (sum(increase(edr_events_ingested_total[12h])) > 1000)
         for: 15m
         labels:
           severity: warning
           team: detection
         annotations:
-          summary: "EDR detection pipeline has produced no detections in 1h"
+          summary: "EDR detection pipeline has produced no detections in 12h"
           description: >
             No detections from any engine (sigma/behavioral/heuristic/yara/ioc/chain/
-            baseline/memory/credential_access/process_block) in the last hour. On an
-            active fleet this is abnormal — check ingestion, JetStream consumers
-            (detection-engine / alert-pipeline), and the event flow end-to-end.
-
-      # Curate self-policing: enabled Sigma rules that never fire are silently inert
-      # (a broken field reference, a missing alias) — the class of failure that let
-      # auth/network rules sit dead for weeks. The curate scheduler's canary counts
-      # curate-enabled rules with zero fires in a week despite being on past a 7d grace.
-      - alert: EDRCurateInertRules
-        expr: |
-          edr_curate_inert_rules > 0
-        for: 6h
-        labels:
-          severity: warning
-          team: detection
-        annotations:
-          summary: "{{ $value }} curate-enabled Sigma rules have not fired in a week"
-          description: >
-            Rules enabled >7d ago produced zero alerts in the last 7d — likely
-            silently inert (referencing a field the telemetry never emits, a broken
-            alias, or a category with no matching activity). Check the CurateScheduler
-            log for the sample list and verify with the field-contract gate.
-
-      # Curate hygiene: the reconciler had to re-disable rules that were quarantined
-      # (auto-flagged FP) yet still enabled — an enable path is re-enabling them
-      # without clearing state, so FP rules keep firing until the next reconcile tick.
-      - alert: EDRCurateQuarantineReenabled
-        expr: |
-          increase(edr_curate_quarantine_reconciled_total[6h]) > 0
-        for: 5m
-        labels:
-          severity: warning
-          team: detection
-        annotations:
-          summary: "Quarantined Sigma rules were found enabled and re-disabled"
-          description: >
-            {{ $value | humanize }} rules were curate_state='quarantined' yet
-            enabled=true (an FP rule that kept firing). The reconciler re-disabled
-            them, but an enable path (manual batch / category-wide UPDATE) is
-            re-enabling quarantined rules without clearing their state — fix that path.
+            baseline/memory/credential_access/process_block) in the last 12h, while
+            events were still arriving. The engine is consuming events but producing
+            nothing — check that rules are enabled and loaded (rulepacks on boot,
+            `EDR_SIGMA_DB_RULES`, the `rules` table), and the evaluator itself.
+            If the engine stopped consuming altogether, EDRDetectionPipelineStalled
+            fires instead (5min resolution).
 
   # ──────────────────────────────────────────────────────────────────────
   # Background work that fails without producing a symptom
@@ -234,11 +355,33 @@ groups:
       # 3600s = an hour without a successful tick. Several workers run on a
       # 15-minute interval and a few are daily; if you have daily workers that
       # matter, either raise this or add a per-scheduler override.
+      #
+      # ★ `on (scheduler)` は**このルール全体を評価不能にしていました**
+      #   （2026-09-05、検証EC2 で node-exporter を結線した際に発覚）:
+      #
+      #     found duplicate series for the match group {scheduler="heartbeat_monitor"}
+      #     ...many-to-many matching not allowed
+      #
+      #   api と detection が**同じ名前のスケジューラを両方で動かしている**ため
+      #   です。実測で 53 個中 4 個が該当（heartbeat_monitor /
+      #   insider_threat_detector / network_anomaly_detector /
+      #   suppression_matcher_refresh）。metrics.go のラベルは `scheduler` だけ
+      #   ですが、Prometheus が scrape 時に job/instance を足すので、同名が
+      #   2 系列になります。
+      #
+      #   **評価エラーは1本の問題では終わりません** —— ルールが丸ごと
+      #   `health=err` になるので、**53 個すべてがこの警報の対象外**でした。
+      #   在って、構文も通って、一度も評価されない。このファイルが扱っている
+      #   沈黙と同じ形が、演算子の側にありました。
+      #
+      #   `on` を外すと既定のベクトル照合（`__name__` 以外の全ラベル一致）に
+      #   なり、**各プロセスの run とそのプロセス自身の success** が対になり
+      #   ます。比べたかったのは元々それです。
       - alert: EDRSchedulerRunningWithoutSucceeding
         expr: |
           (
             edr_scheduler_last_run_timestamp_seconds
-            - on (scheduler) edr_scheduler_last_success_timestamp_seconds
+            - edr_scheduler_last_success_timestamp_seconds
           ) > 3600
         for: 15m
         labels:
@@ -256,10 +399,254 @@ groups:
       # A scheduler that has never succeeded at all since the process started.
       # The subtraction above cannot fire for these: last_success is absent, so
       # the vector has no matching sample and the expression yields nothing.
+      #
+      # ★ ここも `on (scheduler)` を外しました。`unless` は集合演算なので
+      #   多対多でもエラーになりません —— **代わりに静かに間違えます。**
+      #   api の heartbeat_monitor が成功していれば、`scheduler` だけで照合
+      #   するかぎり detection 側の同名スケジューラも「成功あり」として
+      #   除外され、一度も成功していないことが隠れます。
+      #   上のルールが赤くなって気づけたのに対し、こちらは何も言いません。
+      # ── 止まったことに気づく ────────────────────────────────────────
+      #
+      # **実測 (2026-09-14): 81 のワーカーのうち、止まったことを鳴らせるのは
+      # 1 本だけでした**（#1145 で名指しした agent_manifest_observer）。
+      #
+      # 上の 2 本では拾えません。ワーカーが丸ごと止まると **last_run と
+      # last_success が同時に固まる**ので、差は広がらず、成功も在ります。
+      # **どちらも沈黙し、「回っていて健全」と同じ姿になります。**
+      #
+      # 汎用のルールが書けなかった理由も測れました。**周期が 1 分〜24 時間で
+      # 1440 倍あり、どこにも出力されていません。** ticker の引数の約半分は
+      # 構造体フィールド（設定で変わる）なので、静的な表に書いても実物と
+      # ずれます。
+      #
+      # ★**その場で較正します。** 「起動してからの時間 ÷ 回った回数」が
+      #   そのワーカーの平均周期です。実値から出るので、設定を変えても
+      #   ルールは追随します。
+      #
+      # 実測 (2026-09-14, 検証EC2): 健全な 36 ワーカーの倍率は**最大 1.06**
+      # で、閾値 3 まで 3 倍近い余裕があります。誤爆 0 件を確認済みです。
+      # ── 登録したのに、一度も回っていない ──────────────────────────────
+      #
+      # 下の 2 本（Stalled / SilentForADay）も、上の 2 本も、**系列が在ること
+      # を前提にしています。** ワーカーが一度も回っていないと
+      # `edr_scheduler_runs_total` の系列自体が生まれないので、**4 本すべてが
+      # 沈黙します。**
+      #
+      # 実測 (2026-09-15, 検証EC2): 74 本のうち **14 本に系列がありません**
+      # でした。1 本ずつ実装を読んで切り分けた結果、その回はすべて設定で
+      # 止めたもの（`ANTHROPIC_API_KEY` 未設定・`WAZUH_MANAGER_URL` 未設定・
+      # 最初の tick 待ち）でしたが、**外から見て結線が外れたのと同じ姿**です。
+      #
+      # `edr_scheduler_registered` は**実際に goroutine が起きた場所**でだけ
+      # 立ちます（設定のゲートより後）。だから 2 つを区別できます:
+      #
+      #	registered=1 かつ runs_total が無い  → 登録したのに回っていない
+      #	registered の系列が無い              → 起動していない（設定どおり）
+      #
+      # **窓ではなく、そのワーカー自身の周期と比べます。**
+      #
+      # 最初は `for: 6h` でした。これは 6 時間より長い周期のワーカーを
+      # 全部誤検知します —— 実測 (2026-09-24, 検証EC2): api の稼働 19.5h に
+      # 対し `api_key_rotator` と `backup_scheduler` は周期 24h で、1 回目の
+      # tick が来る前に warning が鳴っていました。**配備のたびに、健全な
+      # ワーカーが鳴ります。**
+      #
+      # かといって窓を最長周期 (7 日) より広げると、週に一度でも再配備の
+      # ある環境では二度と鳴らず、「鳴らないので健全」に見える死んだ
+      # ルールになります。窓を当てる限り、この 2 つは両立しません。
+      #
+      # `edr_scheduler_interval_seconds` を見て、**稼働時間がそのワーカーの
+      # 周期の 2 倍を超えてもなお 1 度も回っていない**ときだけ鳴らします。
+      # 閾値がソースの走査ではなく実行時の値になるので、#1195 で踏んだ
+      # 「変数で渡される 7 日周期を見落として定数を決めた」経路も閉じます。
+      #
+      # **引き換えに、捉えられなくなった形があります。** 周期が再起動の
+      # 間隔より長いワーカー（例: 周期 24h・20h ごとに再配備）は、配備の
+      # たびにタイマーが振り出しに戻って永久に回りません。旧 `for: 6h` は
+      # これを鳴らしていましたが、この式では稼働時間が周期の 2 倍に届く
+      # 前に必ず再起動が来るので、**鳴りません**。この形は起動から次の
+      # 再起動までの時間で決まり、ワーカー単体の系列からは健全な長周期
+      # ワーカーの初回待ちと区別できません。
+      # （tests/scheduler_never_ran.test.yml に、鳴らないことを固定して
+      # あります。捉える形に作り直すときは、そこも書き換えてください。）
+      #
+      # ★**譲り続けるインスタンスでは鳴らしません（2026-10-14 訂正）。**
+      # `tick.Exclusive` は窓を取れなかった側で `runs_total` を増やしません
+      # （走っていないのに健全に見えるため）。api は detection より 5 秒
+      # あとに tick するので、共有している仕事では毎回譲る側になり、
+      # registered=1 のまま `runs_total` の系列が永久に現れません。
+      # 譲った回数は `edr_scheduler_yields_total` に別に数えているので、
+      # それも無いときだけを「一度も回っていない」とします。
+      # EDRSchedulerSilentTooLong を `last_tick` に向けたのと同じ理由です。
+      - alert: EDRSchedulerRegisteredButNeverRan
+        expr: |
+          (
+            edr_scheduler_registered == 1
+            unless on (job, instance, scheduler) edr_scheduler_runs_total
+            unless on (job, instance, scheduler) edr_scheduler_yields_total
+          )
+          and on (job, instance, scheduler)
+          (
+            (edr_scheduler_interval_seconds * 2)
+              < on (job, instance) group_left ()
+            (time() - process_start_time_seconds)
+          )
+        for: 30m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "スケジューラ '{{ $labels.scheduler }}' が登録後に一度も回っていません"
+          description: >
+            goroutine は起きているのに、プロセスの稼働が周期の 2 倍を過ぎてもまだ 1 度も tick が来ていません。
+            **設定で止めたワーカーはここに出ません** —— 登録は設定のゲートより後で行うためです。
+            **このアラートでは捉えられない形があります:** 周期が再起動の間隔より長いワーカーは、配備のたびにタイマーが振り出しに戻って永久に回りませんが、稼働が周期の 2 倍に届かないので鳴りません。
+            再配備の間隔が長周期ワーカーの周期より短い環境では、それらの初回実行を別に確かめてください。
+
+      - alert: EDRBehavioralBaselineNotReady
+        # detection の行動ベースラインはプロセスのメモリにだけあり、再起動で空になる。
+        # 作り直しが終わるまで未知プロセスの検知は 1 件も判定しない
+        # （2026-11-05 の検証 EC2、4 台で 13 分 40 秒）。それより長く空のままなら鳴らす。
+        # 「判定せずに通したプロセス」が増えていることを条件にするので、端末が
+        # 1 台も無い新規の環境では鳴らない。
+        expr: |
+          (
+            edr_behavioral_baseline_agents{job="edr-detection"} == 0
+            and on (job, instance)
+            increase(edr_behavioral_process_checks_without_baseline_total{job="edr-detection"}[30m]) > 0
+          )
+          and on (job, instance)
+          (time() - process_start_time_seconds{job="edr-detection"}) > 3600
+        for: 15m
+        labels:
+          severity: warning
+          team: detection
+        annotations:
+          summary: "行動ベースラインが空のまま、未知プロセスの検知が止まっています"
+          description: >
+            detection（{{ $labels.instance }}）は起動から 1 時間以上たっても行動ベースラインを 1 台分も持っておらず、
+            届いたプロセス開始イベントを判定せずに通しています。ログの「行動ベースライン構築完了」が出ているか、
+            「ベースラインを構築できませんでした」「設定を読めないため」が出ていないかを見てください。
+
+      - alert: EDRSchedulerStalled
+        # runs >= 3 を要求するのは、**平均が意味を持つまで待つ**ためです。
+        # 24 時間周期のワーカーは起動時に 1 回走ってから丸一日待つので、
+        # 2 回目までの平均は「起動からの数分」になり、必ず誤爆します。
+        #
+        # ★**last_run ではなく last_tick で測ります（2026-09-24 訂正）。**
+        # 詳細は下の EDRSchedulerSilentTooLong の注記。譲った側の last_run は
+        # 凍るので、ここも同じ形で誤爆していました。
+        #
+        # ★**閾値に下限（120 秒）を置きます（2026-11-09 追加）。**
+        #
+        # 自己較正の閾値は「平均周期の 3 倍」なので、**scrape 間隔より速い
+        # ワーカーでは閾値が scrape 間隔を下回ります。** そうなると
+        # `time() - last_tick` の大半が「次の scrape を待っている時間」に
+        # なり、ワーカーが正常でも超えます。
+        #
+        # 実測 (2026-11-09、検証EC2。scrape_interval = 15s):
+        #
+        #	fileburst_flush   走行 21,418 回 / 平均 1.00 秒 / 閾値 3.00 秒
+        #	                  最終 tick 8.4 秒前（うち大半は scrape の遅れ）
+        #	                  → 式を満たす。7 日のうち 0.5 時間 firing
+        #
+        # 77 本のうち閾値が 15 秒を下回るのはこの 1 本だけだが、**速い
+        # ワーカーを足すたびに増える**。`clamp_min(…, 120)` を入れると
+        # 実測で該当 0 件になり、止まった 1 秒ワーカーなら 2 分で鳴る
+        # （検出力は落ちない）。
+        #
+        # **鳴りっぱなしの警報は、本物が来たときに区別が付きません。**
+        # 同じ理屈で下の EDRSchedulerSilentTooLong は 26 時間→8 日に直した。
+        expr: |
+          (
+            (time() - edr_scheduler_last_tick_timestamp_seconds)
+            >
+            clamp_min(3 * (
+              (time() - process_start_time_seconds)
+              / on(job, instance) group_right() edr_scheduler_runs_total
+            ), 120)
+          )
+          and edr_scheduler_runs_total >= 3
+        for: 15m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "スケジューラ '{{ $labels.scheduler }}' が止まっています"
+          description: >
+            平均周期の 3 倍（{{ $value | humanizeDuration }}）回っていません。
+            **止まったワーカーが書いた指標は最後の値のまま固まります** ——
+            その値が健全なら、以後は永久に緑に見えます。
+
+      # ★**上のルールが効かない範囲を埋めます。**
+      #
+      # `runs >= 3` を満たすまでは自己較正が使えません（実測: 起動 1.7 時間後
+      # で 67 中 36 本だけ）。遅いワーカーほどこの窓が長く、24 時間周期なら
+      # 3 日かかります。**その間に止まると、どちらのルールも沈黙します。**
+      #
+      # ★**閾値は 8 日です。26 時間ではありません（2026-09-20 訂正）。**
+      #
+      # 当初「いちばん遅いワーカーでも周期は 24 時間」として 26 時間に
+      # しました。**実測が足りていませんでした** —— `internal/scheduler/`
+      # の `time.NewTicker` の引数だけを数え、**呼び出し側から変数で
+      # 渡される周期を見ていません**でした:
+      #
+      #	yaraSyncInterval  = 7 * 24 * time.Hour   (api/wire_noncore.go)
+      #	sigmaSyncInterval = 7 * 24 * time.Hour   (api/wire_noncore.go)
+      #
+      # 結果、**健全な 2 本が 94 時間鳴り続けました**（実測 2026-09-20、
+      # 検証EC2）。鳴っている警報を無視する習慣がつくので、沈黙より悪い
+      # 状態です。ワーカーに渡る周期を全部数え直し、最長 7 日 + 1 日の
+      # 余裕で 8 日としています。
+      #
+      # `increase()` ではなく最終実行時刻で測ります ——
+      # `increase(runs[26h]) == 0` は、起動直後の 24 時間周期ワーカー
+      # 3 本に**実際に誤爆しました**（1 回走ったきりで窓内の増分が 0）。
+      #
+      # **速いワーカーは上の EDRSchedulerStalled が覆います**（平均周期の
+      # 3 倍）。こちらは「どの周期であってもおかしい」の最後の砦に徹します。
+      # ★**譲ったインスタンスで永久に鳴っていました（2026-09-24 訂正）。**
+      #
+      # `tick.Exclusive` は「同じ窓を二度走らない」ために、窓を取れなかった
+      # インスタンスでは**何もしません**（migration 487 / `scheduler_leases`）。
+      # 正しい動作ですが、譲った側では `last_run` が「最後に勝った時刻」で
+      # 凍ります。3 インスタンス構成では毎周期 2 つが譲り、api は detection より
+      # 5 秒あとに tick するので**同じ仕事で毎回譲る側に固定されます**。
+      # 8 日経つとこの警報が鳴り、**その後どれだけクラスタが健全でも消えません。**
+      #
+      # 凍った指標は「止まったワーカー」と同じ姿なので、区別は指標を増やす
+      # しかありません。**「走った」も「譲った」も無いことだけが沈黙です。**
+      # それを 1 本で表すのが `edr_scheduler_last_tick_timestamp_seconds` で、
+      # `tick.Run` と譲った側の両方が押します。
+      #
+      # ★**ここを PromQL で 2 本の新しい方を取る形にはしませんでした。**
+      # 素直に見える
+      #
+      #	max without (__name__) (last_run or last_yield)
+      #
+      # は**動きません**。集合演算 `or` の突き合わせは metric 名を除いたラベルで
+      # 行われるので、同じラベルを持つ右辺が落ち、`last_run` の値だけが残ります
+      # （Prometheus v0.54.1 の promql エンジンで実測: 期待 2000 に対し 1000。
+      # 最初この形で書いて、測って気づきました）。**ルールの中で間違えると
+      # 静かに間違う**ので、まとめるのは Go 側でやります。
+      - alert: EDRSchedulerSilentTooLong
+        expr: (time() - edr_scheduler_last_tick_timestamp_seconds) > 8 * 24 * 3600
+        for: 30m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "スケジューラ '{{ $labels.scheduler }}' が 8 日以上回っていません"
+          description: >
+            最後に回ってから {{ $value | humanizeDuration }} 経っています。
+            いちばん遅いワーカーでも周期は 7 日なので、**どの周期であっても
+            これは異常です。**
+
       - alert: EDRSchedulerNeverSucceeded
         expr: |
           edr_scheduler_runs_total > 3
-          unless on (scheduler) edr_scheduler_last_success_timestamp_seconds
+          unless edr_scheduler_last_success_timestamp_seconds
         for: 30m
         labels:
           severity: warning
@@ -271,6 +658,29 @@ groups:
             never once finished its work. A worker in this state is indistinguishable
             from a healthy one by run count alone.
 
+      # 背景 goroutine の入口で回復した panic（internal/safego、台帳 P4-19）。
+      # 回復はプロセスを落とさないためで、**不具合を黙らせるためではない**。
+      # 1 回でも出たらコードの不具合なので、件数の閾値は置かない。
+      #
+      # **`increase` だけでは最初の 1 回を取りこぼす。** 系列は最初の panic で
+      # 作られて即 1 になるので、Prometheus が最初に見る値が 1 で、増分は 0。
+      # だから「15 分前には無かった系列」も拾う（プロセスの再起動で系列が
+      # 消えた後の 1 回目も同じ形になる）。
+      - alert: EDRGoroutinePanicked
+        expr: |
+          increase(edr_goroutine_panics_total[15m]) > 0
+          or
+          (edr_goroutine_panics_total unless edr_goroutine_panics_total offset 15m)
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "背景 goroutine '{{ $labels.goroutine }}' が panic しました（{{ $labels.kind }}）"
+          description: >
+            回復済みです（once はその 1 件を失った、loop は回し直した、
+            loop_giveup は続いたのでプロセスを落とした）。スタックはサービスの
+            ログに「背景 goroutine が panic しました」で出ています。
+
   # ─────────────────────────────────────────────────────────────────────────
   # バックアップ
   #
@@ -281,58 +691,572 @@ groups:
   # この形はこの一連の作業で何度も出ています。部品が全部そろっていて、
   # それらを繋ぐものだけが無い。壊れたバックアップは、要るときにしか
   # 気づけません。
-  - name: edr_backup_alerts
+  # ─── 通知の経路そのもの ─────────────────────────────────────────────────
+  #
+  # ★**「届いていない」を測るのは、今日まで誰もしていませんでした。**
+  #
+  # 2026-09-11 の実測: 稼働 compose に alertmanager の定義が無く、発火した
+  # 通知が **20,402 件すべて捨てられていました**（#1128 / #1132）。
+  #
+  #     prometheus_notifications_dropped_total  20,402
+  #     err="lookup alertmanager on 127.0.0.11:53: server misbehaving"
+  #
+  # この間、Prometheus の画面ではアラートが赤く出ており、
+  # `/api/v1/alertmanagers` も宛先を「登録済み」として返していました。
+  # **どこを見ても正常で、誰にも届いていませんでした。**
+  #
+  # **通知が届かないことを、通知で知らせることはできません。** ここで置く
+  # 2 本も、経路が死んでいれば届きません。それでも置くのは、
+  #
+  #   - Prometheus / Grafana の画面に赤として出る
+  #   - TSDB に記録が残り、「いつから死んでいたか」を後から測れる
+  #
+  # からです。**沈黙そのものを検出するには外側の受け手が要ります**
+  # （デッドマンスイッチ）。それは受け側の決定が要るので別途。
+  # ─── デッドマンスイッチ ─────────────────────────────────────────────────
+  #
+  # ★**常に発火し続けます。これは異常ではありません。**
+  #
+  # #1134 で足した EDRAlertmanagerDown / EDRAlertDeliveryFailing は、
+  # 経路が死んでいれば**それ自身が届きません**。沈黙そのものを異常として
+  # 扱えるのは、外側から見る形だけです。
+  #
+  # このルールは 5 分おきに外部の受け手へ届きます(alertmanager.yml の
+  # `edr-watchdog` route)。**受け手が「来なくなったこと」に気づきます。**
+  # 止まる原因は問いません —— Prometheus が死んでも、Alertmanager が死んでも、
+  # 網が切れても、箱ごと落ちても、拍動は止まります。
+  #
+  # 2026-09-11 の実害: 発火が 20,402 件すべて捨てられていた(#1128 / #1132)。
+  # **この 1 本があれば初日に分かっていました。**
+  # ─── エージェント配布 ───────────────────────────────────────────────────
+  #
+  # ★**「配布が止まっている」を鳴らします（2026-09-11 追加）。**
+  #
+  # 判定 (agentdist.CheckManifest) も WARN も以前からありました。**出ていた
+  # だけで、誰も見ていませんでした** —— docker logs にしか出ないためです。
+  #
+  # 実測: 配布物 13 件すべてがマニフェストと不一致で、**全端末の自動更新が
+  # 止まっていました。** 気づいたのは、たまたま別件で /srv/downloads を見た
+  # ときです。外形は完全に正常でした:
+  #
+  #     release-manifest      200
+  #     release-manifest.sig  200
+  #     advertised=1.4.13  manifest_version=1.4.13   ← 版も一致している
+  #
+  # `/srv/downloads` に `release.json.bak-*` が **6 本**あります。
+  # **同じことが 6 回繰り返されています。** api を差し替えるたびに再署名が
+  # 要るのに、手順が人の記憶にしか無いためです。
+  - name: edr_agent_distribution_alerts
     rules:
-      - alert: EDRBackupStale
-        # 検証に通ったバックアップが48時間ない状態。
-        # gauge は最初の成功まで 0 なので、0 のときは「まだ一度も成功して
-        # いない」であって「1970年から古い」ではありません。分けて出します。
-        expr: |
-          edr_backup_last_success_timestamp_seconds > 0
-          and
-          (time() - edr_backup_last_success_timestamp_seconds) > 172800
+      # ── 画面の版が実体と食い違っている（#1430 の副作用、migration 519） ──
+      #
+      # #1430 で、移行モードの未認証ハートビートが申告した身元を捨てるように
+      # しました（なりすましで端末の行を書き換えられないようにするため）。
+      # その判断は変えませんが、**捨てた結果として版が食い違ったことを
+      # 誰も測っていませんでした。**
+      #
+      # 2026-10-06 の実測: WIN-ENDPOINT-01 は 1.4.25 を稼働していたのに
+      # agents.agent_version は 1.4.21 のまま。api は 90 分で 182 回
+      # 「未認証の要求が申告した身元の値を無視しました」を WARN に出して
+      # いましたが、**WARN は docker logs にしか出ません。**
+      #
+      # ★**これは「版の表示」だけの話ではありません。** 0 でないことは
+      # **端末が認証されていない**ことの指標でもあります（mTLS の gRPC
+      # ハートビートに繋げていない、または移行モードのまま秘密値を提示して
+      # いない）。版の更新・段階配布・リリース後の健全性は、どれも
+      # agent_version を見るので、ここが 0 でない間は**全部が古い値で動きます。**
+      - alert: EDRAgentVersionClaimUnverified
+        expr: edr_agent_version_claim_unverified{job="edr-api"} > 0
+        # 更新の直後は一時的に食い違います（端末が先、こちらが後）。
+        # 認証済みの経路が生きていれば次のハートビートで揃うので、
+        # 30 分続くなら揃う経路がありません。
         for: 30m
-        labels:
-          severity: critical
-          team: platform
-        annotations:
-          summary: "検証に通った DB バックアップが 48 時間ありません"
-          description: >
-            最後に整合性検証を通ったバックアップから
-            {{ $value | humanizeDuration }} が経過しています。pg_dump が
-            exit 0 でも、切り詰められたダンプは成功に数えていません。
-            **壊れたバックアップは、復旧が必要になるまで気づけません。**
-          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrbackupstale"
-
-      - alert: EDRBackupNeverSucceeded
-        # 一度も成功していない状態。上の式は 0 を除いているので、
-        # ここが無いと「バックアップが一度も取れていない」が無音になります。
-        expr: edr_backup_last_success_timestamp_seconds == 0
-        for: 6h
-        labels:
-          severity: critical
-          team: platform
-        annotations:
-          summary: "DB バックアップが一度も成功していません"
-          description: >
-            プロセス開始から一度も、検証に通ったバックアップがありません。
-            古いバックアップがあるのではなく、**ありません。**
-          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrbackupneversucceeded"
-
-      - alert: EDRBackupFailing
-        expr: increase(edr_backup_failures_total[6h]) > 0
-        for: 5m
         labels:
           severity: warning
           team: platform
         annotations:
-          summary: "DB バックアップが失敗しています"
-          description: >
-            直近6時間で {{ $value | humanize }} 回、pg_dump の失敗または
-            整合性検査の不合格がありました。まだ古い成功が残っていても、
-            新しいものは取れていません。
-          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrbackupfailing"
+          summary: "画面の版が実体と食い違っています（{{ $value }} 台）"
+          description: |-
+            {{ $value }} 台の端末が、こちらが持っている版と違う版を申告しています。
+            **その端末は認証済みの経路でハートビートを送れていません。**
+            確かめ方（画面と DB は当てになりません）:
+              * 端末で実体を測る: edr-agent --version と実体の sha256
+              * api のログ: 「未認証の要求が申告した身元の値を無視しました」の件数
+              * 秘密値の提示: agents の rest_token_used_at が NULL のままか
+              * gRPC に繋げているか: 端末から ingestion の 9091 へ到達するか
+            直し方は 2 つのどちらかで、どちらも運用側です:
+              * 端末が mTLS の gRPC ハートビートに繋がるようにする
+              * 移行を終えて秘密値を提示させる（EDR_AGENT_REST_AUTH）
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edragentversionclaimunverified"
 
+      # ── 入力の来ない検知ルール（P1-22） ─────────────────────────────
+      #
+      # pipe_created は 8 か月ゼロで、sev 9・自動隔離のルールが一度も発火しえな
+      # かった。端末側の ETW の見張りは「何も届かない」しか見ないので、
+      # 「届いているのに何も送出しない」はここでしか捕まらない。
+      - alert: EDRGraveRulesWithoutInput
+        expr: edr_detection_rules_without_input_grave{job="edr-api"} > 0
+        # 測定は 6 時間ごと・窓 7 日。1 回の測定で十分だが、配備直後の揺れを避ける。
+        for: 1h
+        labels:
+          severity: warning
+          team: detection
+        annotations:
+          summary: "発火しえない重要ルールが {{ $value }} 本あります（入力のイベント種別が 7 日届いていない）"
+          description: |-
+            severity 8 以上か自動隔離つきの有効な Sigma ルールのうち、
+            {{ $value }} 本は入力になるイベント種別が直近 7 日に 1 件も届いていません。
+            **このルールは発火しえません。** センサーが黙っていても ETW セッションは
+            Running のままなので、画面にも他の警報にも出ません。
+            カテゴリ別は edr_detection_rules_without_input、ルール名は api のログ
+            「入力のイベント種別が届いていない有効ルール」、詳細は
+            curate-analyze -db … -inputs で出ます。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrgraveruleswithoutinput"
+
+      - alert: EDRRulesInputCheckStale
+        # 測れていない（DB が読めない・観測が 0 件）。古い 0 を「全部届いている」と
+        # 読まないため、鮮度で鳴らす。周期は 6 時間なので 2 周期ぶん待つ。
+        expr: |
+          time() - edr_detection_rules_input_check_timestamp_seconds{job="edr-api"} > 13 * 3600
+          or absent(edr_detection_rules_input_check_timestamp_seconds{job="edr-api"})
+        for: 1h
+        labels:
+          severity: warning
+          team: detection
+        annotations:
+          summary: "入力の来ないルールの測定が 13 時間成功していません"
+          description: |-
+            発火しえないルールを数える定期の測定（rules_input_observer）が成功して
+            いません。この間、EDRGraveRulesWithoutInput は**鳴りえません。**
+            api のログ「入力の来ないルールを測れませんでした」を確かめてください。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrrulesinputcheckstale"
+
+      - alert: EDRAgentVariantContentWeak
+        # ★**配れることと、配っているものが名前どおりかは別です。**
+        #
+        # 実測 (2026-10-28): 検証 EC2 は `edr-agent-linux-amd64-ebpf` を
+        # **2 か月**配り続けていましたが、中身は `-tags=ebpf`（観測のみ）で、
+        # 同じディレクトリの通常版と**バイト単位で同一**でした。LSM 強制版は
+        # 一度も載っていません。
+        #
+        # 上の EDRAgentUpdatesNotDeliverable では拾えません。整合は完全に
+        # 取れていて（実体・サイドカー・一覧・署名）、`deliverable` は 1、
+        # `fault{*}` は全 0 でした。**整合している嘘は、整合の検査では
+        # 見つかりません。**
+        #
+        # `absent` には張りません —— 配っていない変種があるのは普通です
+        # （一覧に無いものは端末も要求できません）。`weak` は断定です。
+        expr: edr_agent_variant_content{job="edr-api",state="weak"} == 1
+        # 配備の直後に一時的に立ちます（イメージの複製が載り、人が強制版を
+        # 置き直すまでの窓）。**自然には直りません**が、置き直しと再署名に
+        # 時間がかかるので、1 時間続いてから鳴らします。
+        for: 1h
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "配っている {{ $labels.variant }} 版が、その変種の中身ではありません"
+          description: |-
+            `-{{ $labels.variant }}` を名乗る配布物が、その変種の build タグを
+            持っていません。**名前だけが変種で、配っているのは別の build です。**
+            この変種を要求する端末は、名前どおりの防御を得られないまま動きます。
+            更新そのものは止まりません（だから他の警報は鳴りません）。
+            確かめ方（一覧と署名は当てになりません —— 整合しています）:
+              * 実体のタグを読む: go version -m /srv/downloads/edr-agent-*-{{ $labels.variant }}
+                （go が無ければ strings -a <bin> | grep -aoE -- '-tags=[a-z,]+'）
+              * 通常版と同一か: sha256sum /srv/downloads/edr-agent-linux-amd64*
+              * api のログ: 「変種を名乗る配布物が、その変種の中身を持っていません」
+            直し方（どれも運用側で、順番があります）:
+              * 変種を建てるワークフローを回す（agent-ebpf.yml ほか）
+              * 成果物を配布ディレクトリへ**人が置く** —— イメージは同じ名前に
+                通常版を複製するので、ここを飛ばすと元に戻ります
+              * 配布ディレクトリで再署名する（オフラインの鍵）
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edragentvariantcontentweak"
+
+      # ── 観測そのものが止まったとき ──────────────────────────────────
+      #
+      # **上のルールは、測っている限りでしか役に立ちません。**
+      # `agentdist.Watch` の goroutine が死ぬと `edr_agent_manifest_deliverable`
+      # は最後に書かれた値のまま固まります。健全なときに止まれば **1 のまま
+      # 永久に緑**で、その後に配布が壊れても誰も気づきません。
+      #
+      # **既存のスケジューラ警報では拾えません。**
+      #
+      #   EDRSchedulerRunningWithoutSucceeding  last_run - last_success を見る
+      #   EDRSchedulerNeverSucceeded            成功が一度も無いことを見る
+      #
+      # ワーカーが丸ごと止まると **last_run と last_success が同時に固まる**
+      # ので、前者の差は広がらず、後者は成功が在るので当たりません。どちらも
+      # 沈黙します。「配れている」と「誰も測っていない」が、**すべての警報から
+      # 見て同じ姿**になります —— #1139 が直した欠陥と同じ型が、観測側に
+      # 残っていました。
+      #
+      # 新しい指標は足していません。#1139 が `tick.Run` で包んでいるおかげで、
+      # 回ったこと自体は既に `edr_scheduler_last_run_timestamp_seconds` に
+      # 出ています。**見ていなかっただけです。**
+      - alert: EDRAgentManifestObserverStalled
+        # 間隔は 5 分（agentdist.DefaultObserveInterval）。1800 秒は 6 周ぶんで、
+        # 一時的な遅れでは鳴りません。**scheduler を名指しします** —— 閾値は
+        # ワーカーごとの周期で決まるので、日次のワーカーに同じ数字は使えません。
+        expr: |
+          time() - edr_scheduler_last_run_timestamp_seconds{
+            job="edr-api", scheduler="agent_manifest_observer"
+          } > 1800
+        for: 10m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "エージェント配布の観測が止まっています"
+          description: >
+            配布の検査が最後に回ってから {{ $value | humanizeDuration }} 経って
+            います（周期は 5 分）。**その間 EDRAgentUpdatesNotDeliverable は
+            凍った値を読んでいて、何も言えません。** 配布が健全なまま止まって
+            いれば 1 のまま緑で、その後に壊れても鳴りません。
+
+      # ── 作り直した配布物が署名を待っている ────────────────────────────
+      #
+      # 配れている署名済みの一式があるとき、api を作り直してもそれには触れず、
+      # イメージの配布物は `.staged/<版>/` で署名を待ちます（agentdist.Place）。
+      # 端末は前の版を受け取り続けるので **deliverable は 1 のまま** —— 上の
+      # 2 本はどちらも鳴りません。それが目的ですが、放置すると**作り直した
+      # 中身がいつまでも端末に届きません**。止まってはいないので warning、
+      # 署名は人の手なので 1 日待ちます。
+      #
+      # ★version_not_raised は鳴らしません。版を上げずに main から作り直すと
+      # 毎回その状態になり（中身は新しいコード・版は署名済みのまま）、署名しても
+      # 端末は同じ版を受け取らないので、**やることが無いのに次の版上げまで鳴り
+      # 続けます**（実測 2026-11-06〜09、serving=1.4.38 image_version=1.4.38）。
+      - alert: EDRAgentBuildAwaitingSignature
+        expr: >
+          max by (state) (edr_agent_dist_staged{job="edr-api",state=~"awaiting_signature|awaiting_restart"}) == 1
+        for: 24h
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "作り直したエージェントの配布物が {{ $labels.state }} のまま 24 時間経っています"
+          description: >
+            端末は署名済みの前の版を受け取り続けています（更新は止まっていません）。
+            awaiting_signature なら `.staged/<版>/` に署名し、awaiting_restart なら
+            api を再起動すると配布ディレクトリへ入れ替わります。
+            版と場所は GET /api/v1/admin/agent-distribution の staged に出ます。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edragentbuildawaitingsignature"
+
+
+  # ──────────────────────────────────────────────────────────────────────
+  # エージェント更新の段階配布（migration 505、2026-09-30 追加）
+  # ──────────────────────────────────────────────────────────────────────
+  #
+  # 新しい版は既定でカナリアの端末にだけ配られ、全台へは人が昇格させる。
+  # **人が押す段は、押し忘れと区別がつかない。** ここの 2 本はその 2 つの
+  # 止まり方——「カナリアが 1 台も居ない」「カナリアのまま誰も昇格しない」——を
+  # 鳴らす。材料は update-check のたびに UpdateHandler が出す（端末は 1 時間
+  # ごとに問い合わせるので、api を作り直してから最長 1 時間は系列が無い）。
+  - name: edr_agent_rollout
+    rules:
+      - alert: EDRAgentRolloutNoCanaryHosts
+        expr: >
+          max by (version) (edr_agent_rollout_canary_hosts{job="edr-api",stage="canary"}) == 0
+        for: 30m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "エージェント {{ $labels.version }} がどの端末にも配られていません"
+          description: >
+            版 {{ $labels.version }} はカナリアの段にありますが、カナリアの端末が
+            1 台も指定されていません。**この状態では新しい版は誰にも届かず、
+            端末は「最新です」と言われ続けます。** AGENT_CANARY_HOSTS を設定するか、
+            PUT /api/v1/admin/agent-rollout/canary-hosts で端末を指定してください。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edragentrolloutnocanaryhosts"
+
+      # ── 配信が止まっている（自動判定で止めた場合を含む） ────────────────
+      #
+      # 配信方法が auto のとき、カナリアに健全性アラートが出たら
+      # `agent_rollout_promoter` が段を `halted` にします（migration 520）。
+      # **止めた理由は DB と画面に残りますが、画面を見ていないと気づけません。**
+      # halted のあいだ、どの端末も更新を受け取りません。
+      #
+      # 人が止めた場合も同じ条件で鳴ります。意図して止めているなら、
+      # 直すか silence を張るかは運用の判断です。
+      - alert: EDRAgentRolloutHalted
+        expr: >
+          max by (version) (edr_agent_rollout_stage_since_timestamp_seconds{job="edr-api",stage="halted"}) > 0
+        # 止めた直後の数分で鳴らせても意味がありません（止めた本人が見ています）。
+        # 30 分残っているなら、誰かに伝わるべきです。
+        for: 30m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "エージェント {{ $labels.version }} の配信が止まっています"
+          description: |-
+            この版は誰にも配られていません。自動判定で止まった場合、理由は
+            agent_rollouts.halted_reason に入っています。
+            確かめ方:
+              * 画面: /admin/agent-update の「いま配っている版」に停止理由が出ます
+              * カナリアの健全性: alerts の source='agent_health' を端末ごとに数える
+            広げ直すなら「カナリアから再開」→ 様子を見て「全台へ広げる」。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edragentrollouthalted"
+
+      - alert: EDRAgentVersionSkipped
+        # ★**1 版遅れは正常**（カナリアを浸している間はそうなる）。
+        # **2 版以上は「飛ばされた」ことを意味する** —— 浸す時間（既定 6 時間）
+        # より短い間隔で配ると、前の版が全台へ昇格する前に次の版がカナリアを
+        # 始めるので、非カナリアはその版を一度も受け取らない。
+        #
+        # 実測 (2026-11-16): 1.4.44（04:20Z）と 1.4.45（09:36Z）の間隔が
+        # 5 時間 16 分で、端末 3 台が 1.4.44 を飛ばして 2 版遅れになった。
+        # 1.4.44 の全台昇格（10:20Z）は、もう提示される版ではなかった。
+        expr: max(edr_agent_version_behind_max{job="edr-api"}) >= 2
+        for: 1h
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "端末が {{ $value }} 版遅れています（飛ばされた版があります）"
+          description: >
+            配布の間隔が浸す時間より短いと、前の版が全台へ昇格する前に
+            次の版がカナリアを始め、非カナリアはその版を受け取りません。
+            auto_promote_after_minutes より長い間隔で配るか、
+            POST /api/v1/admin/agent-rollout/promote で先に全台へ広げてください。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edragentversionskipped"
+
+      - alert: EDRAgentVersionBehindTooLong
+        # 浸す時間の既定 6 時間の 2 倍。**1 版遅れでもこの長さを超えたら、
+        # 昇格が艦隊に届いていない**（昇格待ちの警報は 24 時間なので、
+        # こちらが先に鳴る）。
+        expr: max(edr_agent_version_behind_seconds_max{job="edr-api"}) > 12 * 3600
+        for: 15m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "端末の版が {{ $value | humanizeDuration }} 前から古いままです"
+          description: >
+            その版が「いま配っている版」でなくなってからの時間です。
+            昇格ワーカー（agent_rollout_promoter）が動いているか、
+            delivery_mode が auto か、端末が更新を拒んでいないかを見てください。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edragentversionbehindtoolong"
+
+      - alert: EDRAgentVersionUnjudgeable
+        # ★**0 版遅れに数えない。** 版が配布の履歴に無い端末は、手で入れた版か
+        # 履歴より古い版である。遅れ 0 に混ぜると「最新」に見える。
+        # 鳴らないままにすると、遅れの指標が**その端末を数えていないこと**が
+        # 見えない（この repo の「測れていないと健全を混ぜない」）。
+        expr: max(edr_agent_version_unknown_hosts{job="edr-api"}) > 0
+        for: 2h
+        labels:
+          severity: info
+          team: platform
+        annotations:
+          summary: "{{ $value }} 台の版が配布の履歴にありません（遅れを判定できていません）"
+          description: >
+            手で入れた版か、履歴より古い版です。
+            端末の .manual-change を見るか、agent_rollouts の履歴を確かめてください。
+            **この台数は遅れ 0 に数えていません。**
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edragentversionunjudgeable"
+
+      - alert: EDRAgentRolloutAwaitingPromotion
+        # 浸す時間の目安は 6 時間（種別ごとの 0 件は鳴るまで 3〜5 時間かかる）。
+        # 24 時間は「見終わったのに押し忘れている」を拾うための長さ。
+        expr: >
+          time() - max by (version)
+            (edr_agent_rollout_stage_since_timestamp_seconds{job="edr-api",stage="canary"}) > 24 * 3600
+          and on (version)
+          max by (version) (edr_agent_rollout_canary_hosts{job="edr-api",stage="canary"}) > 0
+        for: 5m
+        labels:
+          severity: info
+          team: platform
+        annotations:
+          summary: "エージェント {{ $labels.version }} がカナリアのまま {{ $value | humanizeDuration }} 経っています"
+          description: >
+            カナリアの端末で EDREndpoint* が鳴っていなければ、
+            POST /api/v1/admin/agent-rollout/promote で全台へ広げてください。
+            問題があるなら /halt で止めます。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edragentrolloutawaitingpromotion"
+
+  - name: edr_watchdog
+    rules:
+      - alert: EDRWatchdog
+        # `vector(1)` は常に 1 を返します。条件ではなく**拍動**です。
+        expr: vector(1)
+        # `for` は付けません。起動直後から送り始めます。
+        labels:
+          severity: none
+          team: platform
+        annotations:
+          summary: "これは正常です（通知経路が生きていることの拍動）"
+          description: >
+            このアラートは常に発火しています。**止まったことが異常です。**
+            外部の受け手が、これが届かなくなったことを検出します。
+            人が見るためのものではないので、Slack には流していません。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrwatchdog"
+
+  - name: edr_alerting_path_alerts
+    rules:
+      - alert: EDRAlertmanagerDown
+        # scrape できない = プロセスが居ない、名前が引けない、網が違う。
+        # どれでも結果は同じで、**発火が全部捨てられます。**
+        expr: up{job="alertmanager"} == 0
+        for: 5m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Alertmanager に届いていません"
+          description: >
+            Alertmanager を scrape できません。**この状態では、発火した
+            アラートは 1 件も人に届きません。** Prometheus の画面には赤く
+            出続けるので、画面を見ている人にしか分かりません。
+            コンテナの状態と、prometheus.yml の alerting: が指す名前が
+            解決できるかを見てください。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edralertmanagerdown"
+
+      - alert: EDRAlertDeliveryFailing
+        # Prometheus → Alertmanager の投函が失敗している。**上の up と別**です
+        # —— プロセスは生きていても、網や認証で弾かれることがあります。
+        #
+        # 誤発火の源がありません。この系列は Prometheus 自身が出し、
+        # 「送ろうとして失敗した回数」だけを数えます。**送る物が無ければ
+        # 増えません。**
+        expr: increase(prometheus_notifications_errors_total[15m]) > 0
+        for: 10m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "アラートの投函が失敗しています"
+          description: >
+            直近 15 分で {{ $value }} 回、Alertmanager への投函に失敗して
+            います。**失敗したぶんは捨てられます。再送されません。**
+            2026-09-11 にはこの状態が累計 20,402 件ぶん続いていました。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edralertdeliveryfailing"
+
+      # ★**投函と配送は別の区間です（2026-09-24 追加）。**
+      #
+      # 1 つ上の EDRAlertDeliveryFailing が見ているのは
+      # **Prometheus → Alertmanager**（`prometheus_notifications_errors_total`）。
+      # そこを通っても、**Alertmanager → 受信者**で落ちれば誰にも届きません。
+      # この後段を見るルールが 1 つもありませんでした。
+      #
+      # 材料は最初からありました。docker-compose.monitoring.yml の
+      # alertmanager の entrypoint にこう書いてあります:
+      #
+      #   webhook の送信が失敗し続け、
+      #   alertmanager_notifications_failed_total{integration="webhook"} が
+      #   増えます。**それが「armed ではない」の合図です。**
+      #
+      # 合図は出ていました。検証 EC2 で 2026-09-24 に測ると 13,402 件。
+      # Prometheus にも届いていました（`up{job="alertmanager"}` = 1）。
+      # **読む側が居ないだけでした。**
+      #
+      # ★**integration は slack に絞ります。** webhook と pagerduty は宛先が
+      # 未設定のまま恒久的に失敗しており（`watchdog_url` / `pagerduty_key` が
+      # 0 バイト）、含めるとこの警報は永久に鳴りっぱなしになります。
+      # **鳴りっぱなしの警報は、本物が来たときに区別が付きません。**
+      # 未設定は起動時の警告で出す性質のもので、繰り返し鳴らすものでは
+      # ありません。設定したら、その integration をここに足してください。
+      #
+      # pagerduty は 2026-11-12〜11-26 の試用のあいだだけ配線し、2026-12-01 に
+      # 受け手ごと外しました（台帳 P1-20）。2026-12-02 から critical は Pushover
+      # （オンコールの呼び出し）と Slack の両方に流れます。
+      #
+      # ★**pushover を足しました（2026-12-02）。** 検証 EC2 で鍵を入れ、試験の
+      # critical で pushover 1 通・失敗 0、端末で緊急通知が鳴ることを確かめた後です。
+      # 鍵は買い切りで期限が無いので、試用だった pagerduty と違って足せます。
+      # **鍵を入れない環境では critical のたびにこの警報が鳴ります**（webhook を
+      # 未設定のままにしたときと同じ扱い。未設定の起動時警告と対になる合図です）。
+      # ★pushover が壊れている間は、この警報自身も pushover で失敗し続けます
+      # （critical なので）。メールには届くので黙りはしません。
+      #
+      # ★**email を足しました（2026-12-04、台帳 P1-20）。** Slack をやめ、warning
+      # 以下と critical の 2 本目をメールへ移したため。警報の名前も
+      # EDRSlackDeliveryFailing から EDRReceiverDeliveryFailing に変えました。
+      # メールが落ちている間、この警報は critical なので Pushover で鳴ります
+      # （メールとは独立した出口）。slack は Slack を使う配備のために残します
+      # （Slack を外した配備では試行が 0 件なので鳴りません）。
+      # ★**版が同じまま配布物の中身が入れ替わった（2026-09-25 追加）。**
+      #
+      # 2026-09-24 に実際に起きました。`/srv/downloads/edr-agent-windows-amd64.exe`
+      # が置き換わり、release.json も作り直されたのに、**版は 1.4.14 のまま
+      # 据え置き**。マニフェストと実体は一致し、署名も有効で、
+      # `edr_agent_manifest_deliverable` は 1 のまま。**既存の警報は 1 本も
+      # 鳴りませんでした。**
+      #
+      # 21 分後にそのバイナリは端末へ配られ、SYSTEM 権限で動き始めています。
+      # 置いたのは #1229 の実機確認でした（commit f302ee67 の `Claude-Session:`
+      # で特定。侵入ではない）。ただし特定に 2 日かかっています ——
+      # クラウドのセッションはローカルの transcript 検索に出ないためです
+      # （issue_unknown_binary_reached_endpoint_20260924）。
+      #
+      # ★**正当な手順でも鳴ります。** `docs/ops/更新配信の実機確認手順.md`
+      # （#1229）は `-buildid` だけ変えて同版の別実体を作る手順を載せています
+      # （`-buildid` は中身を変えず sha256 だけ変える）。**鳴らさない方向には
+      # 倒さないこと。** 正当でも配備を伴わない差し替えであることは事実で、
+      # それが特定に 2 日かかった原因です。作業者を確かめて閉じます。
+      #
+      # 気づけた唯一の経路は、ファイル単位の mtime と sha256 を**手で**
+      # 突き合わせたことでした。**同じことがもう一度起きても、同じ偶然が要ります。**
+      #
+      # ★**何を鳴らさないか。** 数えているのは「api のプロセスが動き続けている
+      # 間に中身が変わった」だけです。配備は api の入れ替えを伴うので、
+      # **通常の配備では鳴りません。** 鳴るのは**配備を伴わない差し替え**です。
+      - alert: EDRAgentArtifactsSwappedInPlace
+        expr: increase(edr_agent_manifest_content_changed_total{job="edr-api"}[1h]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "配布物の中身が、版を据え置いたまま入れ替わりました"
+          description: >
+            エージェントの配布ディレクトリで、**広告している版を変えずに実体が
+            入れ替わりました**（直近 1 時間で {{ $value }} 回）。配備を伴わない
+            差し替えです。**署名もマニフェストも整合したまま起こりうるので、
+            他のどの警報も鳴りません。**
+            端末はこの状態のバイナリを取得して実行します（2026-09-24 には
+            21 分後に届いています）。
+            誰が置いたものかを確かめてください。api のログに入れ替わった
+            ファイル名と前後の sha256 が出ます（`配布物の中身が入れ替わりました`）。
+            **実機確認手順の `-buildid` 手順（同版の別実体を置く）でも鳴ります。**
+            その場合は作業者を確認して閉じてください。確認できるまでは
+            正当と見なさないこと。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edragentartifactsswappedinplace"
+
+      # ★2026-12-04 に EDRSlackDeliveryFailing から改名した（台帳 P1-20）。
+      # Slack をやめ、warning 以下の出口がメール（integration="email"）に
+      # なったため。見ている区間（Alertmanager → 受信者）は変わらない。
+      - alert: EDRReceiverDeliveryFailing
+        expr: increase(alertmanager_notifications_failed_total{integration=~"email|slack|webhook|pushover"}[15m]) > 0
+        for: 5m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "アラートが受信者に届いていません（Alertmanager → メール / Slack / デッドマンスイッチ / Pushover）"
+          description: >
+            直近 15 分で {{ $value }} 回、Alertmanager からの送信に失敗して
+            います（{{ $labels.integration }}。警報メール、Slack、デッドマンスイッチの
+            webhook、またはオンコールの Pushover）。
+            **email 側なら、この間に発火した warning は誰にも届いていません**
+            （SMTP の資格情報・宛先・送信上限を確かめること）。
+            **slack 側なら、Slack を使う配備で同じことが起きています。**
+            **webhook 側なら、箱ごと死んだことに外から気づけない状態です。**
+            **pushover 側なら、critical でオンコールが呼ばれていません**
+            （メールには届いています。鍵の失効・Pushover 側の障害を確かめること）。
+            鳴っていないことを「異常がない」と読めません。
+            ★この警報自身も、壊れていると言っている経路を通りえます。
+            critical なので、メールが死んでいても Pushover で鳴ります。
+            ほかの逃げ道: ① 外側のデッドマンスイッチ（EDRWatchdog）、
+            ② GitHub の Heartbeat の notify-path job が毎時、箱の中の
+            配信失敗を読む、③ Prometheus / Alertmanager の画面。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrreceiverdeliveryfailing"
+
+  - name: edr_backup_alerts
+    rules:
       - alert: EDRHashIOCHasNothingToMatch
         # ハッシュ照合に届いたイベントのうち、ハッシュを1つも持って
         # いなかった割合。**「既知マルウェアに当たらなかった」と
@@ -360,3 +1284,150 @@ groups:
             その分だけ動いていません。** 一致0件は「安全」ではなく
             「確かめられていない」です。
           runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrhashiochasnothingtomatch"
+
+  # ──────────────────────────────────────────────────────────────────────
+  # 端末ごとの健全性 — リリース後の後退（2026-09-29 追加）
+  # ──────────────────────────────────────────────────────────────────────
+  #
+  # 1.4.20（2026-09-29 01:14Z）の 1 回のリリースで後退が 2 件出て、**どちらも
+  # サーバの外形は正常で、人が端末に入るまで誰も気づかなかった。**
+  #
+  #   RHEL 機   ウォッチドッグの居ない agent が更新の準備後に正常終了し、
+  #             Restart=on-failure の unit では起こされず 3 時間途絶えた。
+  #   Windows   ファイル監視が全停止（RDCW が ERROR_NOACCESS で無言 return）。
+  #             **端末はオンラインのまま**だった。
+  #
+  # AgentOffline / EDRAgentsOffline は fleet 全体の台数で、どの端末かを持たない。
+  # 実測では RHEL 機の停止中に鳴ったが、同じ版で agent_id が変わった別の端末の
+  # 旧 ID が offline で残ったため、**RHEL 機の復旧後も鳴りっぱなし**になった。
+  # 以後に別の端末が落ちても、値が 1 増えるだけで新しい通知にはならない。
+  #
+  # ここのルールは端末（ホスト名）ごとに鳴る。ホスト名にしたのは agent_id が
+  # 更新で変わることがあるから（上の実例）。材料は
+  # scheduler.EndpointHealthExporter が events_hourly から作る。判定の単体試験は
+  # deploy/prometheus/tests/endpoint-health.test.yml（scripts/check-prometheus-rule-tests.sh）。
+  - name: edr_endpoint_health
+    rules:
+      - alert: EDREndpointHeartbeatLost
+        # 10 分黙ったら。for と合わせて約 15 分で鳴る（RHEL 機なら 01:37Z）。
+        #
+        # 7 日以上黙ったホストは材料から外れ、このアラートも解ける。永久に
+        # 鳴るアラートは読まれなくなる（AgentOffline が今そうなっている）。
+        expr: >
+          time() - max by (hostname, os_type, version, watchdog)
+            (edr_endpoint_last_seen_timestamp_seconds{job="edr-api"}) > 600
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "端末 {{ $labels.hostname }} から {{ $value | humanizeDuration }} 受信がありません"
+          description: >
+            {{ $labels.hostname }}（{{ $labels.os_type }}、版 {{ $labels.version }}、
+            ウォッチドッグの報告 {{ $labels.watchdog }}）から、ハートビートが
+            {{ $value | humanizeDuration }} 届いていません。
+            **watchdog="false" なら、更新の準備後に agent が正常終了して誰にも
+            起こされていない型をまず疑ってください**（.update-pending が残って
+            いて agent が居ない）。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrendpointheartbeatlost"
+
+      - alert: EDREndpointEventTypeSilent
+        # 端末は生きているのに、ある種別だけが 0 件になった。
+        #
+        # 基準は「過去 7 日の同じ 3 時間の**最小値**」。どの日もこれだけは
+        # あった種別だけが対象になる。中央値にしなかったのは実測で誤検知が
+        # 多すぎたから（検証EC2 の 9 日分を 1 時間刻みで遡って数えた: 中央値
+        # 64 時点、最小値 1 時点。1.4.20 の file 停止 2 台はどちらも拾う）。
+        #
+        # max_over_time(...[3d]) は、後退が 1 日続いて最小値が 0 に落ちた後も
+        # **リリース前の基準を覚えておく**ため。無いと翌日に黙って解ける。
+        #
+        # events_hourly は 1 時間遅れまでしか実体化されないので、後退から
+        # 鳴るまで 3〜5 時間かかる（1.4.20 なら 06:30Z 前後）。
+        expr: >
+          max_over_time(edr_endpoint_events_baseline_min{job="edr-api"}[3d]) >= 30
+            and on (hostname, event_type)
+          edr_endpoint_events_recent{job="edr-api"} == 0
+            and on (hostname)
+          (time() - edr_endpoint_last_seen_timestamp_seconds{job="edr-api"}) < 600
+        for: 15m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "{{ $labels.hostname }} の {{ $labels.event_type }} イベントが 0 件です"
+          description: >
+            {{ $labels.hostname }} は受信が続いている（オンライン）のに、直近
+            3 時間の {{ $labels.event_type }} が 0 件です。過去 7 日は、同じ時間帯に
+            どの日も {{ $value | humanize }} 件以上ありました。
+            **端末の外形は正常なまま、そのセンサだけが止まっている形です**
+            （1.4.20 の Windows ファイル監視がこれでした）。直近に配った版と、
+            端末のログのその種別の統計行を見てください。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrendpointeventtypesilent"
+
+      - alert: EDREndpointEventTypeDropped
+        # 0 ではないが、どの日の最小値の 1 割にも届かない。基準が 300 件
+        # （100 件/時）以上の種別に限る —— 小さい数の 1 割は偶然で割れる。
+        expr: >
+          max_over_time(edr_endpoint_events_baseline_min{job="edr-api"}[3d]) >= 300
+            and on (hostname, event_type)
+          edr_endpoint_events_recent{job="edr-api"} > 0
+            and on (hostname, event_type)
+          edr_endpoint_events_recent{job="edr-api"}
+            < 0.1 * max_over_time(edr_endpoint_events_baseline_min{job="edr-api"}[3d])
+            and on (hostname)
+          (time() - edr_endpoint_last_seen_timestamp_seconds{job="edr-api"}) < 600
+        for: 15m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "{{ $labels.hostname }} の {{ $labels.event_type }} イベントが大きく減っています"
+          description: >
+            {{ $labels.hostname }} の直近 3 時間の {{ $labels.event_type }} が、
+            過去 7 日の同じ時間帯の最小値（{{ $value | humanize }} 件）の 1 割に
+            届いていません。センサの一部だけが止まった、または取りこぼしている
+            可能性があります。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrendpointeventtypedropped"
+
+      - alert: EDREndpointHealthInputMissing
+        # 上の 3 本の材料が無い。**材料が無いと、上の 3 本は「異常なし」と
+        # 同じ顔で黙る**（issue_alerts_silent_no_exporter: そうなっていた
+        # アラートが 7 本あった）。
+        #
+        # 出ていないのは次のどれか: api が古い（書き手がいない）、読み取りが
+        # 失敗している（失敗時は系列を消す設計）、直近 3 日にイベントが
+        # 1 件も集計されていない。端末が 1 台も居ない新規の設置では鳴らさない。
+        expr: >
+          absent(edr_endpoint_health_window_end_timestamp_seconds{job="edr-api"})
+            and on ()
+          edr_active_agents{job="edr-api"} > 0
+        for: 30m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "端末ごとの健全性の材料が出ていません"
+          description: >
+            端末は居るのに、edr_endpoint_* が api から出ていません。この間、
+            EDREndpointHeartbeatLost / EventTypeSilent / EventTypeDropped は
+            **判定できずに黙っています。**
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrendpointhealthinputmissing"
+
+      - alert: EDREndpointHealthInputStale
+        # events_hourly の refresh が止まると、件数は古い窓のまま「正常」に
+        # 見え続ける。普段の遅れは最大 2 時間 15 分ほど（1 時間ごとの refresh が
+        # 1 時間前までを埋める）。
+        expr: >
+          time() - edr_endpoint_health_window_end_timestamp_seconds{job="edr-api"} > 4 * 3600
+        for: 15m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "端末ごとのイベント件数が {{ $value | humanizeDuration }} 前で止まっています"
+          description: >
+            events_hourly の最新の時間帯が {{ $value | humanizeDuration }} 前です。
+            連続集計の refresh が止まっているか、取り込みが全体で止まっています。
+            この間、種別ごとの判定は古い数字を見ています。
+          runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edrendpointhealthinputstale"

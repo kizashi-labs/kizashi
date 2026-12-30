@@ -1,4 +1,5 @@
-{{- $components := list "api" "ingestion" "detection" "frontend" }}
+{{- /* detection は入れない（1 台固定。detection-deployment.yaml の注記）。 */ -}}
+{{- $components := list "api" "ingestion" "frontend" }}
 {{- range $component := $components }}
 {{- $componentValues := index $.Values $component }}
 {{- if $componentValues.autoscaling.enabled }}

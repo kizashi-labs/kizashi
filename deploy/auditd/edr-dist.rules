@@ -1,0 +1,103 @@
+# 配布ディレクトリへの書き込みを、ホスト側で記録する。
+#
+# ## なぜアプリ側の記録だけでは足りないのか
+#
+# api の `agentdist.ContentTracker` は「中身が入れ替わった」ことを audit_logs に
+# 残します。**残せないのは「誰が置いたか」です。** サーバは自分が気づいたことし
+# か書けないので、置いた主体は分かりません。
+#
+# 2026-09-24、配布物 1 件が差し替えられました。サイドカーと release.json も一緒
+# に更新され、版も据え置きだったので、既存の監視はすべて整合と読みました
+# （正しい判定です）。**置いた主体の特定に 2 日かかりました。** 最終的に分かった
+# のは、配布物からではなく git のコミットからです。
+#
+# ## 何が出るか（実測 2026-09-26、この EC2 で両方やって確かめた）
+#
+# **ホストで人が叩いた場合**（ssh + sudo）:
+#
+#   comm="touch" exe="/usr/bin/touch" auid=1000 AUID="ubuntu" ses=133253 uid=0
+#
+# **コンテナ内から書いた場合**（api の /downloads マウント経由）:
+#
+#   comm="touch" exe="/bin/busybox" auid=4294967295 ses=4294967295 uid=0
+#   PATH の name= は **コンテナ側のパス** /downloads/... になる
+#
+# つまり `auid` で切り分けられます:
+#
+#   auid が付いている (≠4294967295)  ホストのログインセッション。AUID が利用者、
+#                                    ses がセッション。**誰が叩いたか分かります**
+#   auid=4294967295                  ログインセッションが無い。デーモンかコンテナ。
+#                                    exe と name= のパスでどちらか分かります
+#
+# **「どの Claude セッションか」までは出ません。** そこは git のコミット
+# （`Claude-Session:`）と時間窓の突き合わせです —— `docs/ops/監視ランブック.md`。
+#
+# **署名する側はここでは見えません。** 秘密鍵は検証 EC2 に無く（実測 2026-09-26:
+# `find / -name priv.pem` が 0 件。あるのは `pub.pem` だけ）、Windows の開発機の
+# リポジトリ直下にあります。署名の痕跡が残らない問題は、このルールでは 1 ミリも
+# 改善しません —— `releasegen --by` を必須にする話です（#1225 が土台）。
+#
+# ## 入れ方
+#
+# **auditd は既定で入っていません**（実測 2026-09-26: 検証 EC2 に `auditctl` が
+# 無かった）。**検証 EC2 には 2026-09-26 に導入済みで、ルールも載っています。**
+# 他のホストでは入れるところから始めます。
+#
+# ログは 8MB x 5 で ROTATE（既定）、`admin_space_left_action = SUSPEND` なので
+# ディスクを食い潰す経路はありません（記録が止まるだけでホストは落ちません）。
+#
+#   sudo apt-get install -y auditd
+#   sudo cp deploy/auditd/edr-dist.rules /etc/audit/rules.d/edr-dist.rules
+#   sudo augenrules --load
+#   sudo auditctl -l | grep edr_dist        # 載っていることを確認する
+#   sudo install -D -m 0644 deploy/auditd/50-edr-audit.conf /etc/systemd/journald.conf.d/50-edr-audit.conf
+#   sudo auditctl -s | grep enabled          # ★enabled 1 であること（下記）
+#
+# ★**ルールが載っていても、カーネル監査が切れていれば何も記録されません。**
+# journald の `Audit=` は既定 off で、journald が起動するたびに監査を切ります。
+# 実測 (2026-10-16〜11-17、検証 EC2): unattended-upgrades の systemd 更新で journald が
+# 再起動し、同じ秒に `CONFIG_CHANGE op=set audit_enabled=0`。auditd は active、
+# `auditctl -l` にもルールが載ったままで、**この見張りは 32 日間 1 件も記録して
+# いませんでした**（その間の配布物の書き込みは、書き手の裏付けが無い）。
+# `50-edr-audit.conf`（Audit=yes）を置き、毎時の確認は deploy/drift-check/ が
+# `scripts/audit-textfile.sh` で行います（切れると EDRKernelAuditDisabled が鳴る）。
+#
+# **`auditctl -l` で確認するところまでやること。** rules.d に置いただけでは
+# 効きません（`augenrules --load` を忘れると、ファイルはあるのに記録されない
+# —— この repo で繰り返している「置いたのに効いていない」と同じ形です）。
+#
+# 効いていることの確認は、実際に書いてみるのが確実です:
+#
+#   sudo touch /srv/downloads/.audit-probe && sudo rm /srv/downloads/.audit-probe
+#   sleep 3                                              # ★auditd の書き込みは非同期
+#   sudo ausearch -k edr_dist -if /var/log/audit/audit.log -ts recent | grep -c SYSCALL
+#
+# **`sleep` を入れること。** 書いた直後に読むと 0 件になります —— 実測でそれを
+# 「効いていない」と読み違えました。**0 件は「効いていない」の証拠になりません。**
+#
+# ## 読み方
+#
+# ★**`-if` でログを明示しないと、`ausearch` は何も返しません。**
+# 実測 2026-09-26: 生ログに 17 件あるのに `ausearch -k edr_dist` は
+# `<no matches>`、`-if /var/log/audit/audit.log` を付けると 17 件。
+# **`auditd.conf` の `log_file` は正しく設定されています**（原因は別）。
+# 探して出なかったことを「記録が無い」と読まないこと。
+#
+#   sudo ausearch -k edr_dist -if /var/log/audit/audit.log -ts today -i
+#   sudo ausearch -k edr_dist -if /var/log/audit/audit.log -ts 09/24/2026 17:00:00 -te 09/24/2026 19:30:00 -i
+#
+# 迷ったら生ログを直接見るのが確実です:
+#
+#   sudo grep edr_dist /var/log/audit/audit.log | tail -20
+#
+# 時刻は**ローカル時刻**で解釈されます。git のコミットと突き合わせるときは UTC に
+# 直すこと（クラウドのセッションのコミットは UTC 表示です）。
+#
+# ## 量
+#
+# 配布物の入れ替えは 1 日に数回です。`-p wa` は書き込みと属性変更だけを拾うので、
+# 読み取り（端末のダウンロード）は記録しません —— そちらは Caddy のログにあり、
+# ここで拾うと 1 日数万行になります。
+
+# 配布ディレクトリそのもの。書き込みと属性変更。
+-w /srv/downloads -p wa -k edr_dist

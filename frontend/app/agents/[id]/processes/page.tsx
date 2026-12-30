@@ -2,8 +2,10 @@
 
 import { useState } from 'react'
 import Link from 'next/link'
+import { useParams } from 'next/navigation'
 import { useQuery } from '@tanstack/react-query'
 import { apiFetch } from '@/lib/api'
+import { inEdition } from '@/lib/edition'
 import {
   Activity,
   Shield,
@@ -25,25 +27,32 @@ interface AgentDetail {
   status: string
 }
 
+// GET /api/v1/events の 1 件（server/internal/api/handlers/events_handler.go の List）。
+// **項目名は event_type / raw_data / timestamp。** 以前は type / raw_event /
+// created_at を読んでいて、行が出ても名前・時刻が空になる形だった。
 interface ProcessEvent {
   id: string
   agent_id: string
-  type: string
-  severity?: number
-  message?: string
-  raw_event?: string
-  created_at: string
+  event_type: string
+  raw_data?: unknown
+  timestamp: string
 }
 
+// event_type=process の raw_data（端末が送る形。実測 2026-11-23:
+// pid ppid action username image_path command_line process_name）。
 interface ParsedProcess {
   pid?: number
+  ppid?: number
   name?: string
   process_name?: string
+  image_path?: string
   command_line?: string
-  parent_pid?: number
-  parent_name?: string
-  user?: string
-  action?: string
+  username?: string
+  action?: string // create | terminate
+}
+
+interface AlertListResponse {
+  total?: number
 }
 
 interface ProcessRule {
@@ -58,6 +67,9 @@ interface ProcessRulesResponse {
 }
 
 // ─── ユーティリティ ───────────────────────────────────────────────────────────
+
+// 起動と終了が同じ種別に入るので、起動を十分に拾えるよう多めに引く（API の上限は 500）。
+const EVENT_FETCH_LIMIT = 200
 
 function formatTime(s: string) {
   if (!s) return '—'
@@ -75,7 +87,10 @@ function truncate(s: string | undefined | null, n: number): string {
   return s.length <= n ? s : s.slice(0, n) + '…'
 }
 
-function parseProc(raw?: string): ParsedProcess {
+// raw_data は API から JSON のまま届く（json.RawMessage）。文字列で来る形も受ける。
+function parseProc(raw: unknown): ParsedProcess {
+  if (raw && typeof raw === 'object') return raw as ParsedProcess
+  if (typeof raw !== 'string') return {}
   try {
     return JSON.parse(raw || '{}')
   } catch {
@@ -84,17 +99,31 @@ function parseProc(raw?: string): ParsedProcess {
 }
 
 function getProcessName(proc: ParsedProcess): string {
-  return proc.name || proc.process_name || '—'
+  const named = proc.name || proc.process_name
+  if (named) return named
+  const base = proc.image_path?.split(/[\\/]/).pop()
+  return base || '—'
 }
 
 // ─── アクションバッジ ─────────────────────────────────────────────────────────
 
+// ルールの action は alert | block | alert_and_block
+// （process_block_handler.go の検証）。以前は blocked / alert しか知らず、
+// **遮断ルール（block）が「ALLOWED」と表示されていた。** 知らない値は
+// 許可に読み替えず、そのまま出す。
 function ActionBadge({ action }: { action?: string }) {
   const a = action?.toLowerCase()
-  if (a === 'blocked') {
+  if (a === 'block' || a === 'blocked') {
     return (
       <span className="px-2 py-0.5 rounded-sm text-xs font-medium bg-red-900/50 text-red-300 border border-red-700/40">
-        BLOCKED
+        BLOCK
+      </span>
+    )
+  }
+  if (a === 'alert_and_block') {
+    return (
+      <span className="px-2 py-0.5 rounded-sm text-xs font-medium bg-red-900/50 text-red-300 border border-red-700/40">
+        ALERT + BLOCK
       </span>
     )
   }
@@ -106,8 +135,8 @@ function ActionBadge({ action }: { action?: string }) {
     )
   }
   return (
-    <span className="px-2 py-0.5 rounded-sm text-xs font-medium bg-green-900/40 text-green-300 border border-green-700/40">
-      ALLOWED
+    <span className="px-2 py-0.5 rounded-sm text-xs font-medium bg-gray-800 text-gray-400 border border-gray-700">
+      {action?.toUpperCase() || '—'}
     </span>
   )
 }
@@ -135,8 +164,8 @@ function RuleSeverityBadge({ severity }: { severity: string }) {
 
 // ─── メインページ ─────────────────────────────────────────────────────────────
 
-export default function ProcessesPage({ params }: { params: { id: string } }) {
-  const agentId = params.id
+export default function ProcessesPage() {
+  const agentId = useParams<{ id: string }>().id
   const [search, setSearch] = useState('')
   const [autoRefresh, setAutoRefresh] = useState(true)
 
@@ -147,7 +176,13 @@ export default function ProcessesPage({ params }: { params: { id: string } }) {
     refetchInterval: 30_000,
   })
 
-  // プロセスイベント
+  // プロセスの起動
+  //
+  // **種別は process（action=create）。** 以前は type=process_create で引いて
+  // いたが、その種別は events に 1 件も無い（実測 2026-11-23: 全端末・直近
+  // 7 日で 0 件、ENDPOINT-01 の process は 24 時間で 3,716 件）。画面は常に
+  // 「プロセスイベントなし」を出していた。終了（terminate）も同じ種別に入るので、
+  // 多めに引いてから起動だけを残す。
   const {
     data: eventsData,
     isLoading: eventsLoading,
@@ -158,7 +193,7 @@ export default function ProcessesPage({ params }: { params: { id: string } }) {
     queryKey: ['agent-process-events', agentId],
     queryFn: () =>
       apiFetch<{ data: ProcessEvent[] }>(
-        `/api/v1/events?agent_id=${agentId}&type=process_create&limit=100&sort=desc`
+        `/api/v1/events?agent_id=${agentId}&type=process&limit=${EVENT_FETCH_LIMIT}`
       ),
     refetchInterval: autoRefresh ? 10_000 : false,
   })
@@ -167,28 +202,36 @@ export default function ProcessesPage({ params }: { params: { id: string } }) {
   const { data: rulesData, isLoading: rulesLoading } = useQuery<ProcessRulesResponse>({
     queryKey: ['agent-process-rules', agentId],
     queryFn: () =>
-      apiFetch<ProcessRulesResponse>(`/api/v1/process-rules/agent/${agentId}`),
+      // 端末向けの /process-rules/agent/:id は端末の秘密値（X-Agent-Token）で
+      // 照合するので、画面から叩くと 401 → /login になる。画面用はこちら（JWT）。
+      apiFetch<ProcessRulesResponse>(`/api/v1/process-rules/for-agent/${agentId}`),
     refetchInterval: autoRefresh ? 10_000 : false,
+    enabled: inEdition('process_rules'),
   })
 
-  const events = eventsData?.data ?? []
+  // この端末の未対応アラート
+  //
+  // 以前はプロセスイベントの action が alert のものを数えていたが、action は
+  // create / terminate しか取らないので**作りの上で常に 0** だった。
+  // 同じ理由で「ブロック」の数も常に 0 で、遮断だけを数えられる確かな情報源が
+  // 無いので出さない（0 を出すと「遮断は起きていない」と読める）。
+  const { data: alertsData, isError: alertsError } = useQuery<AlertListResponse>({
+    queryKey: ['agent-open-alerts', agentId],
+    queryFn: () =>
+      apiFetch<AlertListResponse>(`/api/v1/alerts?agent_id=${agentId}&status=open&per_page=1`),
+    refetchInterval: autoRefresh ? 30_000 : false,
+  })
+
+  const events = (eventsData?.data ?? []).filter(
+    (ev) => parseProc(ev.raw_data).action?.toLowerCase() === 'create'
+  )
   const rules = rulesData?.rules ?? []
-
-  // 統計
-  const blockedCount = events.filter((ev) => {
-    const proc = parseProc(ev.raw_event)
-    return proc.action?.toLowerCase() === 'blocked'
-  }).length
-
-  const alertCount = events.filter((ev) => {
-    const proc = parseProc(ev.raw_event)
-    return proc.action?.toLowerCase() === 'alert'
-  }).length
+  const openAlerts = alertsError ? null : alertsData?.total
 
   // 検索フィルタ
   const filteredEvents = events.filter((ev) => {
     if (!search.trim()) return true
-    const proc = parseProc(ev.raw_event)
+    const proc = parseProc(ev.raw_data)
     const name = getProcessName(proc).toLowerCase()
     const cmd = (proc.command_line ?? '').toLowerCase()
     const q = search.toLowerCase()
@@ -242,26 +285,17 @@ export default function ProcessesPage({ params }: { params: { id: string } }) {
         </div>
 
         {/* ── 統計バー ── */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          {/* 合計 */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          {/* 起動 */}
           <div className="bg-gray-800 rounded-lg border border-gray-700 p-4 flex items-center gap-3">
             <div className="w-9 h-9 rounded-lg bg-blue-900/40 flex items-center justify-center shrink-0">
               <Activity className="w-4 h-4 text-blue-400" />
             </div>
             <div>
-              <p className="text-gray-400 text-xs">合計プロセス</p>
-              <p className="text-white text-xl font-bold">{events.length}</p>
-            </div>
-          </div>
-
-          {/* ブロック */}
-          <div className="bg-gray-800 rounded-lg border border-red-900/30 p-4 flex items-center gap-3">
-            <div className="w-9 h-9 rounded-lg bg-red-900/40 flex items-center justify-center shrink-0">
-              <Shield className="w-4 h-4 text-red-400" />
-            </div>
-            <div>
-              <p className="text-gray-400 text-xs">ブロック</p>
-              <p className="text-red-400 text-xl font-bold">{blockedCount}</p>
+              <p className="text-gray-400 text-xs">
+                直近の起動（最新 {EVENT_FETCH_LIMIT} 件のイベントから）
+              </p>
+              <p className="text-white text-xl font-bold">{eventsError ? '—' : events.length}</p>
             </div>
           </div>
 
@@ -271,8 +305,10 @@ export default function ProcessesPage({ params }: { params: { id: string } }) {
               <AlertTriangle className="w-4 h-4 text-orange-400" />
             </div>
             <div>
-              <p className="text-gray-400 text-xs">アラート</p>
-              <p className="text-orange-400 text-xl font-bold">{alertCount}</p>
+              <p className="text-gray-400 text-xs">未対応のアラート（この端末）</p>
+              <p className="text-orange-400 text-xl font-bold">
+                {openAlerts == null ? '—' : openAlerts}
+              </p>
             </div>
           </div>
         </div>
@@ -283,7 +319,7 @@ export default function ProcessesPage({ params }: { params: { id: string } }) {
           <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4 border-b border-gray-700">
             <div className="flex items-center gap-2">
               <Terminal className="w-4 h-4 text-gray-400" />
-              <span className="text-white text-sm font-semibold">プロセスイベント</span>
+              <span className="text-white text-sm font-semibold">プロセスの起動</span>
             </div>
             <div className="relative">
               <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-gray-500" />
@@ -308,7 +344,7 @@ export default function ProcessesPage({ params }: { params: { id: string } }) {
             </div>
           ) : filteredEvents.length === 0 ? (
             <div className="py-8 text-center text-gray-500 text-sm">
-              {search ? '検索結果なし' : 'プロセスイベントなし'}
+              {search ? '検索結果なし' : 'プロセスの起動なし'}
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -319,32 +355,22 @@ export default function ProcessesPage({ params }: { params: { id: string } }) {
                     <th className="px-4 py-2.5 text-left font-medium whitespace-nowrap">PID</th>
                     <th className="px-4 py-2.5 text-left font-medium whitespace-nowrap">プロセス名</th>
                     <th className="px-4 py-2.5 text-left font-medium whitespace-nowrap">コマンドライン</th>
-                    <th className="px-4 py-2.5 text-left font-medium whitespace-nowrap">親プロセス</th>
+                    <th className="px-4 py-2.5 text-left font-medium whitespace-nowrap">親 PID</th>
                     <th className="px-4 py-2.5 text-left font-medium whitespace-nowrap">ユーザー</th>
-                    <th className="px-4 py-2.5 text-left font-medium whitespace-nowrap">アクション</th>
                   </tr>
                 </thead>
                 <tbody>
                   {filteredEvents.map((ev) => {
-                    const proc = parseProc(ev.raw_event)
-                    const isBlocked = proc.action?.toLowerCase() === 'blocked'
+                    const proc = parseProc(ev.raw_data)
                     const procName = getProcessName(proc)
-                    const parentLabel =
-                      proc.parent_name && proc.parent_pid
-                        ? `${proc.parent_name} (${proc.parent_pid})`
-                        : proc.parent_name ?? (proc.parent_pid ? String(proc.parent_pid) : '—')
 
                     return (
                       <tr
                         key={ev.id}
-                        className={`border-b border-gray-700 last:border-0 transition-colors ${
-                          isBlocked
-                            ? 'bg-red-950/30 hover:bg-red-950/50'
-                            : 'bg-gray-900 hover:bg-gray-800/70'
-                        }`}
+                        className="border-b border-gray-700 last:border-0 transition-colors bg-gray-900 hover:bg-gray-800/70"
                       >
                         <td className="px-4 py-2.5 text-gray-400 whitespace-nowrap text-xs">
-                          {formatTime(ev.created_at)}
+                          {formatTime(ev.timestamp)}
                         </td>
                         <td className="px-4 py-2.5 text-gray-300 font-mono text-xs whitespace-nowrap">
                           {proc.pid ?? '—'}
@@ -357,14 +383,11 @@ export default function ProcessesPage({ params }: { params: { id: string } }) {
                             {truncate(proc.command_line, 50)}
                           </span>
                         </td>
-                        <td className="px-4 py-2.5 text-gray-400 text-xs whitespace-nowrap">
-                          {parentLabel}
+                        <td className="px-4 py-2.5 text-gray-400 font-mono text-xs whitespace-nowrap">
+                          {proc.ppid ?? '—'}
                         </td>
                         <td className="px-4 py-2.5 text-gray-300 text-xs whitespace-nowrap">
-                          {proc.user ?? '—'}
-                        </td>
-                        <td className="px-4 py-2.5">
-                          <ActionBadge action={proc.action} />
+                          {proc.username || '—'}
                         </td>
                       </tr>
                     )
@@ -376,7 +399,7 @@ export default function ProcessesPage({ params }: { params: { id: string } }) {
         </div>
 
         {/* ── ブロックルール ── */}
-        <div className="bg-gray-800 rounded-xl border border-gray-700 overflow-hidden">
+        {inEdition('process_rules') && <div className="bg-gray-800 rounded-xl border border-gray-700 overflow-hidden">
           <div className="flex items-center gap-2 px-5 py-4 border-b border-gray-700">
             <Shield className="w-4 h-4 text-red-400" />
             <span className="text-white text-sm font-semibold">ブロックルール</span>
@@ -435,7 +458,7 @@ export default function ProcessesPage({ params }: { params: { id: string } }) {
               </table>
             </div>
           )}
-        </div>
+        </div>}
 
       </div>
     </div>

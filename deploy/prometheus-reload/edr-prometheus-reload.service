@@ -1,0 +1,47 @@
+# ホストに在る設定を Prometheus が読んでいなければ読み直させ、結果を node-exporter の
+# textfile に書く。edr-prometheus-reload.timer が 1 時間ごとに起こす。
+# 警報は edr-infra-alerts.yml の edr_prom_reload。
+#
+# ★**これは人が手で打っていたものを置き換える。** `scripts/config-drift.sh` は
+# 2026-11-12 からこのずれを**報告している**。報告だけなので、読み直させる人が
+# 居なかった。12-03〜12-09 の 7 日間の `[config]` の NG を数えると:
+#
+#	74 件  設定ファイルが、Prometheus が最後に読み込んだ後に変わっています  ← 圧倒的多数
+#	 7 件  作業ツリーが main から 23 コミット遅れ…
+#	 5 件  同様（遅れの数が違うだけ）
+#
+# ★**常時鳴っている警報は、新しいことが起きても何も言わない。** この 74 件のあいだ
+# `EDRDeployedStateDrift`（`kizashi_drift_ok == 0`, for 6h）は 12-03 00:00Z から
+# firing し続け、メールも出ていた（累計 261 件・失敗 0）。12-09 01:06Z に #2347 の
+# 未読込が加わっても、**ok も problems も警報も動かなかった**（同じ check の中で
+# 別の問題に入れ替わっただけ）。出どころを消すのがこのユニットの目的である。
+#
+# ★**reload では直らない場合は打たない。** 中身がホストと違う（古い inode を掴んで
+# いる）ときは再起動が要るので、`restart_required` を出して何もしない。直近の読み込みが
+# 失敗しているときも、もう一度打てば同じところで落ちるので打たない。判断は本体にある。
+#
+# 持ち主・作業ツリー・出力先は install.sh が drop-in（…service.d/repo.conf）に書く。
+[Unit]
+Description=Prometheus に置かれた設定を読み直させる
+# ずれの検査と**同時に起きたとき**だけ、あちらを先に通す（あちらが NG を journal に
+# 残してから直る順になる）。あちらは OnUnitActiveSec=1h で固定の分を持たず毎時 2 分
+# ずつずれるので、**時刻では順番を作れない**（timer 側の注記）。`After=` は同時起動の
+# 順序だけを決めるもので、間隔を空けるものではない。走っていなければ何も待たない。
+After=edr-drift-check.service
+Documentation=file:///usr/local/lib/edr/prometheus-reload.sh
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+Environment=EDR_PROM_RELOAD_OUT=/var/lib/edr-drift/edr_prom_reload.prom
+# 実機確認の印があったときは 3 で抜ける。失敗ではないので systemd には成功として
+# 見せる（見送りは kizashi_prom_reload_skipped の側で出し、警報が拾う）。
+# 「直せない」（1）は失敗として残す —— 人が再起動するか、ログを読む必要がある。
+SuccessExitStatus=3
+ExecStart=/bin/bash /usr/local/lib/edr/prometheus-reload.sh apply edr-prometheus-reload.timer
+UMask=0022
+NoNewPrivileges=yes
+PrivateTmp=yes
+# 打つのは POST 1 本と、据わるまで最大 10 秒の待ち。余裕を見て 3 分。
+TimeoutStartSec=3min

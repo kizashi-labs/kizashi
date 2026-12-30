@@ -76,6 +76,24 @@ $WatchdogExe = Join-Path $BinDir 'edr-watchdog.exe'
 # new binary flags itself as tampered.
 $SidecarFile = Join-Path (Split-Path $ConfigFile -Parent) 'agent.sha256'
 $TmpDir      = Join-Path $env:TEMP "edr-update-$(Get-Random)"
+# Staged-update leftovers the agent's self-updater keeps next to agent.toml.
+# They are moved aside (never deleted) whenever the binaries are swapped:
+#   - the watchdog applies .update-pending at startup WITHOUT checking the
+#     version, so a stale one overwrites the binary this script just installed
+#     with the old staged edr-agent.new.exe;
+#   - a stale .update-attempts makes the updater refuse the next real update.
+#     On 2026-10-01 a manual swap left both behind and the endpoint logged
+#     "3 attempts, giving up" every hour for four days.
+# Same names the server installer drops; agent/internal/installbinary/
+# staged_files_test.go keeps the lists in sync.
+$DataDir           = Split-Path $ConfigFile -Parent
+$StagedUpdateFiles = @('.update-pending', '.update-attempts', 'edr-agent.new.exe',
+                       '.watchdog-update-pending', '.watchdog-update-attempts', 'edr-watchdog.new.exe')
+# Only the agent's own: used when the binary is already current and the
+# watchdog is not being replaced.
+$AgentStagedFiles  = @('.update-pending', '.update-attempts', 'edr-agent.new.exe')
+$script:AsideDir   = $null
+$script:MovedAside = New-Object System.Collections.Generic.List[string]
 
 # ─── Console helpers ─────────────────────────────────────────────────────────
 function Write-Section([string]$msg) { Write-Host "`n==> $msg" -ForegroundColor Cyan -BackgroundColor Black }
@@ -168,6 +186,45 @@ function Invoke-VerifiedDownload {
     Write-Step "Checksum verified: $($actualHash.Substring(0,16))..."
 }
 
+# ─── Staged-update leftovers ─────────────────────────────────────────────────
+# Move-StagedAside moves each name present in $DataDir into
+# $DataDir\update-<UTC time>\ (same directory tree: a rename, never a copy).
+# Throws on failure so the caller's catch can roll back.
+function Move-StagedAside([string[]]$Names) {
+    foreach ($name in $Names) {
+        $src = Join-Path $DataDir $name
+        if (-not (Test-Path -LiteralPath $src)) { continue }
+        if (-not $script:AsideDir) {
+            $base = Join-Path $DataDir ("update-" + (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ'))
+            $dir = $base
+            $n = 2
+            # Never mix into (or overwrite) an earlier run's directory.
+            while (Test-Path -LiteralPath $dir) {
+                if ($n -gt 100) { Write-Fail "No free name for $base" }
+                $dir = "$base-$n"
+                $n++
+            }
+            New-Item -ItemType Directory -Path $dir | Out-Null
+            $script:AsideDir = $dir
+        }
+        Move-Item -LiteralPath $src -Destination (Join-Path $script:AsideDir $name)
+        $script:MovedAside.Add($name)
+        Write-Step "Set aside: $name -> $($script:AsideDir)"
+    }
+}
+
+# Restore-Staged puts back what Move-StagedAside moved (rollback returns the
+# endpoint to exactly the state it was in).
+function Restore-Staged {
+    foreach ($name in $script:MovedAside) {
+        try {
+            Move-Item -LiteralPath (Join-Path $script:AsideDir $name) -Destination (Join-Path $DataDir $name) -Force
+        }
+        catch { Write-Warn "Could not restore $name from $($script:AsideDir): $_" }
+    }
+    $script:MovedAside.Clear()
+}
+
 # ─── Main ────────────────────────────────────────────────────────────────────
 function Invoke-Update {
     Write-Host ''
@@ -201,8 +258,21 @@ function Invoke-Update {
     # idempotent and avoids a needless service restart.
     if ((Test-Path $AgentExe) -and
         ((Get-FileHash $AgentExe -Algorithm SHA256).Hash -eq (Get-FileHash $tmpAgent -Algorithm SHA256).Hash)) {
-        Write-Info 'Agent binary is already up to date — nothing to do.'
+        # The binary is current, but an earlier manual swap may have left the
+        # staged update and a stale sidecar behind (the 2026-10-01 case).
+        # Repair those; nothing needs a restart (the sidecar is read at startup).
+        Write-Section 'Agent binary is already up to date -- checking leftovers'
         Remove-Item $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        Move-StagedAside $AgentStagedFiles
+        if (Test-Path $SidecarFile) {
+            $current = (Get-FileHash $AgentExe -Algorithm SHA256).Hash.ToLower()
+            if ((Get-Content -LiteralPath $SidecarFile -Raw).Trim() -ne $current) {
+                [System.IO.File]::WriteAllText($SidecarFile, $current)
+                Write-Step "Repaired integrity sidecar: $SidecarFile"
+            }
+        }
+        Write-Info 'Agent binary is already up to date -- no swap needed.'
+        if ($script:AsideDir) { Write-Host "  Set aside: $($script:AsideDir)" }
         return
     }
 
@@ -238,6 +308,8 @@ function Invoke-Update {
             Write-Step "Refreshed integrity sidecar: $SidecarFile"
         }
 
+        Move-StagedAside $StagedUpdateFiles
+
         Write-Section 'Starting service'
         Start-Service -Name $ServiceName
 
@@ -261,6 +333,7 @@ function Invoke-Update {
         if (Test-Path $backupAgent)    { Copy-Item $backupAgent    $AgentExe    -Force }
         if (Test-Path $backupWatchdog) { Copy-Item $backupWatchdog $WatchdogExe -Force }
         if (Test-Path $backupSidecar)  { Copy-Item $backupSidecar  $SidecarFile -Force }
+        Restore-Staged
         Start-Service -Name $ServiceName -ErrorAction SilentlyContinue
         Write-Fail 'Rolled back to previous binaries. Investigate before retrying.'
     }
@@ -277,6 +350,7 @@ function Invoke-Update {
     Write-Host "  Server:   $ServerUrl"
     Write-Host "  Agent:    $AgentExe"
     Write-Host "  Service:  $ServiceName"
+    if ($script:AsideDir) { Write-Host "  Set aside: $($script:AsideDir)" }
     Write-Host ''
     Write-Host ("  Verify:   Get-Content '{0}\logs\agent.log' -Tail 30" -f $InstallDir)
     Write-Host ''

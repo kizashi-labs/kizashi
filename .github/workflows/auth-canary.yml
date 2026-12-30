@@ -1,0 +1,151 @@
+name: Auth Canary (T1110 の入口を定期的に鳴らす)
+
+# **失敗ログオンが 0 件なのは「守れている」からではない。誰も試していないからである。**
+#
+# 2026-11-13 の実測: 検証環境の auth イベントは 168 時間で 1,124 件、うち失敗は
+# **0 件**だった。UEBA の利用者異常も総当たり検知 (T1110) も、入力が無ければ何も
+# 言わない。そこで Windows の PoC 端末で意図的に 4625 を起こすと、**15 件すべてが
+# 1〜3 秒でサーバに届き、T1110 の検知が 3 系統とも発火した** —— 経路は健全で、
+# ただ一度も試されていなかった。
+#
+# 一度きりの手作業では、次に壊れたときも同じだけ気づけない。だから週 1 回鳴らす。
+# 台帳 P4-27 の「どう直すか 3」。
+#
+# ## 何をするか
+#
+#   1. Windows の PoC 端末で、**存在しない専用アカウント**に 12 回の失敗ログオンを起こす
+#   2. 検証 EC2 で「auth が届いたか」と「T1110 の警報が出たか」を**別々に**確かめる
+#      （終了コードを分けている。4 = 届いていない、5 = 届いたが検知が出ない）
+#
+# ## わざと避けていること
+#
+# - **実アカウントを使わない。** 存在しないアカウントはロックアウトし得ない。
+#   端末側のスクリプトは、その名前の利用者が実在したら何もせずに断る（exit 3）
+# - **計測専用の端末（MEASURE_WINDOWS_INSTANCE_ID = ENDPOINT-02）では鳴らさない。**
+#   検知率の数字に自分のノイズを混ぜない（docs/ATT&CK検知率測定計画.md §3.1.1）。
+#   宛先は別のリポジトリ変数 CANARY_WINDOWS_INSTANCE_ID で、同じ値なら赤で止まる
+# - **アカウント名が目印になっている**（edr-authcanary）。侵害の調査でも検知率の
+#   集計でも、見張りのノイズと本物の総当たりを名前で分けられる
+# - サーバ同居の検証ホストでは鳴らさない。T1110 の警報は sev=7 で自動隔離
+#   （AUTO_ISOLATE_MIN_SEVERITY=9）の線には触れないが、端末側で鳴らせばサーバの
+#   箱に触る必要がそもそも無い
+
+on:
+  schedule:
+    # 毎週木曜 01:00 UTC(= 10:00 JST)。月=attack-scorecard、火=caldera-nightly、
+    # 水=attack-live-measure とずらして、突合の窓が重ならないようにする。
+    - cron: '0 1 * * 4'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  auth-canary:
+    name: Fail logons on the PoC endpoint, then verify arrival and detection
+    runs-on: ubuntu-latest
+    # 時間の見積もり: checkout 〜30s / 端末側の生成（12 回 × 0.3s ＋ 照会）〜60s /
+    # サーバ側の確認は最大 120s 待つ ＋ SSM の往復 〜60s。合計 〜5 分。
+    timeout-minutes: 15
+    concurrency:
+      # 同じ端末で 2 本同時に鳴らすと、どちらの起点から数えたのか分からなくなる。
+      group: auth-canary-endpoint
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write # GitHub OIDC → AWS（SSM で端末と検証ホストに送る）
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Check settings
+        id: creds
+        env:
+          AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          DEPLOY_INSTANCE_ID: ${{ vars.DEPLOY_INSTANCE_ID }}
+          CANARY_WINDOWS_INSTANCE_ID: ${{ vars.CANARY_WINDOWS_INSTANCE_ID }}
+        run: |
+          if [[ -n "${AWS_DEPLOY_ROLE_ARN}" && -n "${DEPLOY_INSTANCE_ID}" && -n "${CANARY_WINDOWS_INSTANCE_ID}" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            # **スキップを静かに通さない。** 「仕組みだけあって一度も動いていない」が
+            # この経路の既往症である（attack-live-measure は secrets 未設定のまま
+            # 数か月走っていなかった）。設定すべき名前をはっきり出す。
+            {
+              echo "### Auth Canary はスキップしました（設定が無い）"
+              echo ""
+              echo "必要なリポジトリ変数:"
+              echo ""
+              echo '- `AWS_DEPLOY_ROLE_ARN` … GitHub OIDC で引き受ける AWS ロール'
+              echo '- `DEPLOY_INSTANCE_ID` … 検証 EC2（届いたかを確かめる側）'
+              echo '- `CANARY_WINDOWS_INSTANCE_ID` … Windows の **PoC** 端末。計測専用の端末（`MEASURE_WINDOWS_INSTANCE_ID`）とは別にすること'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Configure AWS credentials (OIDC)
+        if: steps.creds.outputs.enabled == 'true'
+        # 固定は他のワークフローと同じ版に合わせる（ci.yml の「Actions are pinned
+        # to commit SHAs」がタグ指定を赤にする）。
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'ap-northeast-1' }}
+
+      - name: 宛先を確かめる（計測専用の端末では鳴らさない）
+        if: steps.creds.outputs.enabled == 'true'
+        env:
+          CANARY_WINDOWS_INSTANCE_ID: ${{ vars.CANARY_WINDOWS_INSTANCE_ID }}
+          MEASURE_WINDOWS_INSTANCE_ID: ${{ vars.MEASURE_WINDOWS_INSTANCE_ID }}
+        run: |
+          if [[ -n "${MEASURE_WINDOWS_INSTANCE_ID}" && "${CANARY_WINDOWS_INSTANCE_ID}" == "${MEASURE_WINDOWS_INSTANCE_ID}" ]]; then
+            echo "::error::CANARY_WINDOWS_INSTANCE_ID が計測専用の端末と同じです。検知率の数字に見張りのノイズが入ります"
+            exit 1
+          fi
+          NAME=$(aws ssm describe-instance-information \
+                   --filters "Key=InstanceIds,Values=${CANARY_WINDOWS_INSTANCE_ID}" \
+                   --query 'InstanceInformationList[0].ComputerName' --output text) \
+            || { echo "::error::${CANARY_WINDOWS_INSTANCE_ID} の端末名を SSM から引けませんでした"; exit 1; }
+          echo "見張りの宛先: ${CANARY_WINDOWS_INSTANCE_ID} = ${NAME}"
+
+      - name: 失敗ログオンを起こす（存在しない専用アカウント）
+        id: generate
+        if: steps.creds.outputs.enabled == 'true'
+        env:
+          CANARY_WINDOWS_INSTANCE_ID: ${{ vars.CANARY_WINDOWS_INSTANCE_ID }}
+          SSM_COMMENT: auth-canary ${{ github.run_id }} 失敗ログオンを起こす
+        run: |
+          set -o pipefail
+          bash deploy/scripts/ssm-run-ps.sh "${CANARY_WINDOWS_INSTANCE_ID}" \
+            deploy/validation/auth-canary-endpoint.ps1 600 | tee /tmp/canary.out
+          ACCOUNT=$(grep -oE 'CANARY_ACCOUNT=[^[:space:]]+' /tmp/canary.out | tail -1 | cut -d= -f2)
+          SINCE=$(grep -oE 'CANARY_START_UTC=[^[:space:]]+' /tmp/canary.out | tail -1 | cut -d= -f2)
+          # 端末名も受け取る。検査側はこれで警報を絞るので、無ければ測らない
+          # （テナント全体で数えると別の端末の T1110 を成果として数えてしまう）。
+          HOST=$(grep -oE 'CANARY_HOST=[^[:space:]]+' /tmp/canary.out | tail -1 | cut -d= -f2)
+          if [[ -z "$ACCOUNT" || -z "$SINCE" || -z "$HOST" ]]; then
+            echo "::error::端末からアカウント名・起点・端末名を受け取れませんでした"
+            exit 1
+          fi
+          echo "account=$ACCOUNT" >> "$GITHUB_OUTPUT"
+          echo "since=$SINCE" >> "$GITHUB_OUTPUT"
+          echo "host=$HOST" >> "$GITHUB_OUTPUT"
+
+      - name: 届いたか・検知が出たかを確かめる
+        if: steps.creds.outputs.enabled == 'true'
+        env:
+          DEPLOY_INSTANCE_ID: ${{ vars.DEPLOY_INSTANCE_ID }}
+          SSM_COMMENT: auth-canary ${{ github.run_id }} 到達と検知を確かめる
+        run: |
+          # ssm-run.sh はスクリプト 1 本を送るだけで、引数も環境変数も運ばない。
+          # 値の行を前置きして 1 本に合成する（検査スクリプト側が CANARY_* を読む）。
+          {
+            echo "CANARY_ACCOUNT=${{ steps.generate.outputs.account }}"
+            echo "CANARY_SINCE=${{ steps.generate.outputs.since }}"
+            echo "CANARY_HOST=${{ steps.generate.outputs.host }}"
+            echo "CANARY_WAIT=120"
+            cat deploy/validation/auth-canary-verify.sh
+          } > /tmp/auth-canary-verify-composed.sh
+          # ワークフローの取り消し・時間切れを端末側へ伝えるため exec で入口になる
+          # （deploy/scripts/ssm-run.sh の注記）。
+          exec bash deploy/scripts/ssm-run.sh "${DEPLOY_INSTANCE_ID}" \
+            /tmp/auth-canary-verify-composed.sh 420

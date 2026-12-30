@@ -56,16 +56,13 @@ func (c *WindowsTLSSensor) Start(ctx context.Context, agentID string, sender col
 	}
 	c.socket = sock
 
-	// SIO_RCVALL requires the socket be bound to a local interface address first. Best
-	// effort: without it we still capture, just not necessarily outbound segments.
-	if lip, err := primaryLocalIPv4(); err == nil {
-		if err := windows.Bind(sock, &windows.SockaddrInet4{Addr: lip}); err == nil {
-			in := uint32(1)
-			var ret uint32
-			if err := windows.WSAIoctl(sock, sioRCVALL, (*byte)(unsafe.Pointer(&in)), 4, nil, 0, &ret, nil, 0); err != nil {
-				slog.Debug("SIO_RCVALL 有効化に失敗（inbound のみ捕捉）", "error", err)
-			}
-		}
+	// ★**bind できなければ始めない。** 以前のコメントは「bind しなくても捕捉できる」
+	// としていたが、Windows の recvfrom は bind していないソケットに WSAEINVAL を
+	// 即座に返す。黙って先へ進むと、何も捕捉しないまま受信ループが空回りする
+	// （DNS の生ソケットが実際にそうなっていた。2026-10-20）。
+	if err := bindPromiscuous(sock); err != nil {
+		_ = windows.Closesocket(sock)
+		return fmt.Errorf("raw TCP socket を受信できる状態にできません（TLS 指紋は捕捉されません）: %w", err)
 	}
 
 	go c.readPackets(ctx, agentID, sender)
@@ -75,6 +72,7 @@ func (c *WindowsTLSSensor) Start(ctx context.Context, agentID string, sender col
 func (c *WindowsTLSSensor) readPackets(ctx context.Context, agentID string, sender collector.EventSender) {
 	defer windows.Closesocket(c.socket)
 	buf := make([]byte, 65535)
+	backoff := newRecvBackoff("tls_raw_socket")
 	for {
 		select {
 		case <-ctx.Done():
@@ -83,11 +81,12 @@ func (c *WindowsTLSSensor) readPackets(ctx context.Context, agentID string, send
 		}
 		n, _, err := windows.Recvfrom(c.socket, buf, 0)
 		if err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || !backoff.failed(ctx, err) {
 				return
 			}
 			continue
 		}
+		backoff.ok()
 		tp, ok := netparse.ClientHelloFromIPv4TCP(buf[:n])
 		if !ok {
 			continue
@@ -112,6 +111,27 @@ func (c *WindowsTLSSensor) Stop() error {
 	}
 	if c.socket != 0 {
 		return windows.Closesocket(c.socket)
+	}
+	return nil
+}
+
+// bindPromiscuous は生ソケットを主要な IPv4 アドレスに bind し、SIO_RCVALL で
+// 外向きのパケットも受け取れるようにする。bind できなければエラー（受信できない
+// ソケットで受信ループを回さない）。SIO_RCVALL の失敗は Warn —— 内向きは
+// 受け取れるので止めはしないが、外向きの問い合わせ・ClientHello は見えない。
+func bindPromiscuous(sock windows.Handle) error {
+	lip, err := primaryLocalIPv4()
+	if err != nil {
+		return fmt.Errorf("bind するアドレスがありません: %w", err)
+	}
+	if err := windows.Bind(sock, &windows.SockaddrInet4{Addr: lip}); err != nil {
+		return fmt.Errorf("bind %d.%d.%d.%d: %w", lip[0], lip[1], lip[2], lip[3], err)
+	}
+	in := uint32(1)
+	var ret uint32
+	if err := windows.WSAIoctl(sock, sioRCVALL, (*byte)(unsafe.Pointer(&in)), 4, nil, 0, &ret, nil, 0); err != nil {
+		slog.Warn("SIO_RCVALL を有効にできません。内向きのパケットしか見えません（外向きの DNS 問い合わせ・ClientHello は捕捉されません）",
+			"error", err)
 	}
 	return nil
 }

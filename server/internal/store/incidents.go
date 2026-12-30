@@ -6,6 +6,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/edr-platform/server/internal/alertstatus"
+	"github.com/edr-platform/server/internal/metrics"
 )
 
 // Incident groups related alerts into a tracked security incident.
@@ -64,21 +67,33 @@ func (s *IncidentStore) Pool() *pgxpool.Pool {
 // 絞り込みが効かないことは、画面では「該当なし」または「全部出た」と
 // 同じ姿になります。**どちらも、絞り込みが壊れていることの合図には
 // 見えません。**
-func incidentListWhere(status string) (string, []interface{}) {
+func incidentListWhere(status, search string) (string, []interface{}) {
 	where := "WHERE 1=1"
 	args := []interface{}{}
 	if status == "active" {
 		// "active" = 対応が必要なステータス（解決済み・クローズ済みを除く）
-		where += " AND i.status IN ('open','investigating','contained')"
+		where += " AND i.status NOT IN (" + alertstatus.IncidentClosedSQL + ")"
 	} else if status != "" {
 		where += fmt.Sprintf(" AND i.status = $%d", len(args)+1)
 		args = append(args, status)
 	}
+	if search != "" {
+		// 検索パレットが `?search=` を送っていたが、以前は読まず、どの語でも
+		// 新しい順の先頭を返していた（見直し B2）。
+		where += fmt.Sprintf(" AND (i.title ILIKE $%d OR i.description ILIKE $%d)", len(args)+1, len(args)+1)
+		args = append(args, "%"+search+"%")
+	}
 	return where, args
 }
 
+// List returns incidents, newest first.
 func (s *IncidentStore) List(ctx context.Context, status string, limit, offset int) ([]*Incident, int, error) {
-	where, args := incidentListWhere(status)
+	return s.ListMatching(ctx, status, "", limit, offset)
+}
+
+// ListMatching は List に、題名・説明の部分一致（search、空なら絞らない）を足したもの。
+func (s *IncidentStore) ListMatching(ctx context.Context, status, search string, limit, offset int) ([]*Incident, int, error) {
+	where, args := incidentListWhere(status, search)
 	argIdx := len(args) + 1
 
 	var total int
@@ -106,7 +121,7 @@ func (s *IncidentStore) List(ctx context.Context, status string, limit, offset i
 		LEFT JOIN incident_alerts ia ON ia.incident_id = i.id
 		`+where+fmt.Sprintf(`
 		GROUP BY i.id, ua.full_name, ua.email, uc.full_name, uc.email
-		ORDER BY i.created_at DESC
+		ORDER BY i.created_at DESC, i.id
 		LIMIT $%d OFFSET $%d`, argIdx, argIdx+1),
 		args...,
 	)
@@ -177,39 +192,86 @@ func (s *IncidentStore) Get(ctx context.Context, id string) (*Incident, error) {
 	return inc, nil
 }
 
-// Insert creates a new incident.
+// Insert creates a new incident in the ctx's tenant (the column DEFAULT).
 func (s *IncidentStore) Insert(ctx context.Context, inc *Incident) (string, error) {
+	return s.InsertInTenant(ctx, inc, "")
+}
+
+// InsertInTenant creates a new incident in the given tenant ("" = the column
+// DEFAULT, i.e. what Insert does).
+//
+// テナントを名乗らない書き手（detection の相関）が、束ねた端末のテナントに作る
+// ための口（段階 0。alert_tenant.go）。Insert のままだと列の DEFAULT が 'system' を
+// 既定テナントに読み替え、端末のテナントに入ったアラートが既定テナントの
+// インシデントに紐付く。
+func (s *IncidentStore) InsertInTenant(ctx context.Context, inc *Incident, tenantID string) (string, error) {
 	var id string
+	// 閉じた状態で作るなら、その時点を resolved_at に入れる（`incidentResolvedAtOnCreateSQL`）。
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO incidents (title, description, severity, status, created_by)
-		VALUES ($1, $2, $3, $4, $5::uuid)
+		INSERT INTO incidents (title, description, severity, status, created_by, tenant_id, resolved_at)
+		VALUES ($1, $2, $3, $4, $5::uuid, `+ExplicitTenantSQL("$6::text")+`, `+incidentResolvedAtOnCreateSQL+`)
 		RETURNING id`,
 		inc.Title, inc.Description, inc.Severity, inc.Status,
-		nilIfEmpty(inc.CreatedBy),
+		nilIfEmpty(inc.CreatedBy), tenantID,
 	).Scan(&id)
+	if err == nil {
+		// edr_incidents_total。失敗したときに数えると、
+		// 「作られた数」ではなく「試した数」になる。
+		metrics.IncidentsCreated.WithLabelValues(metrics.SeverityLabel(inc.Severity)).Inc()
+	}
 	return id, err
 }
 
+// incidentResolvedAtOnCreateSQL は、INSERT で status（$4）が閉じた側なら
+// 作った時点を resolved_at に入れる式。
+//
+// **`POST /incidents` は status を受け取り、閉じた状態でも作れる。** 以前は
+// resolved_at の列を持たず、そうして作ったインシデントは「閉じているのに
+// いつ終わったかが空」になり、MTTR の集計（`resolved_at IS NOT NULL`）から
+// 黙って落ちていた。
+const incidentResolvedAtOnCreateSQL = `CASE WHEN $4::text IN (` + alertstatus.IncidentClosedSQL + `) THEN NOW() END`
+
 // Update updates incident fields.
+//
+// resolved_at は status（$4）で決める:
+//
+//	閉じた側へ（または閉じたまま）   最初に閉じた時刻を保つ。まだ無ければ今
+//	開いた側へ（開き直し）           消す
+//
+// ★**以前は閉じた側なら毎回 `NOW()` で上書きしていた。** この関数は担当者の
+// 付け替え（`IncidentHandler.Assign`）からも今の status のまま呼ばれるので、
+// 閉じたインシデントの担当を替えるだけで「解決した時刻」が今に動いた。
+// 逆に開き直しでは前の resolved_at が残り、開いているのに解決時刻を持つ
+// インシデントが MTTR に数えられていた。
 func (s *IncidentStore) Update(ctx context.Context, id, title, description, status string, severity int, assignedTo *string) error {
-	var resolvedAt interface{}
-	if status == "resolved" || status == "closed" {
-		resolvedAt = time.Now()
-	}
 	_, err := s.pool.Exec(ctx, `
 		UPDATE incidents
 		SET title=$2, description=$3, status=$4, severity=$5,
 		    assigned_to=$6::uuid, updated_at=NOW(),
-		    resolved_at=COALESCE($7, resolved_at)
+		    resolved_at = CASE WHEN $4::text IN (`+alertstatus.IncidentClosedSQL+`)
+		                       THEN COALESCE(resolved_at, NOW())
+		                       ELSE NULL END
 		WHERE id=$1`,
 		id, title, description, status, severity,
-		nilIfEmpty(assignedTo), resolvedAt,
+		nilIfEmpty(assignedTo),
 	)
 	return err
 }
 
-// Delete removes an incident and its alert links.
-func (s *IncidentStore) Delete(ctx context.Context, id string) error {
+// Delete removes an incident of tenantID and its alert links.
+//
+// **紐付けを外すのと消すのは 1 つの変更で、どちらもテナントで絞ります。**
+// correlation_groups はテナント列も RLS も持たず、以前は
+// `WHERE incident_id = $1` だけで外していました。他テナントの UUID を
+// 渡すと、incidents の DELETE は RLS で 0 行（404）なのに、相手の
+// 相関グループの紐付けだけが外れて残りました。
+func (s *IncidentStore) Delete(ctx context.Context, id, tenantID string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	// Nullify references in tables without ON DELETE CASCADE before deleting.
 	//
 	// **捨てられませんでした。** `correlation_groups.incident_id` には
@@ -217,19 +279,24 @@ func (s *IncidentStore) Delete(ctx context.Context, id string) error {
 	// いるので、ここが書けなければ**次の DELETE が外部キー違反で落ちます**
 	// —— 利用者に届くのは 23503 の生のメッセージで、「相関グループの
 	// 紐付けを外せなかった」ことは分かりません。先に答えます。
-	if _, err := s.pool.Exec(ctx,
-		"UPDATE correlation_groups SET incident_id = NULL WHERE incident_id = $1", id); err != nil {
+	//
+	// グループ自身はテナントを持たないので、親（incidents）のテナントで絞る。
+	if _, err := tx.Exec(ctx, `
+		UPDATE correlation_groups SET incident_id = NULL
+		 WHERE incident_id = (SELECT id FROM incidents WHERE id = $1::uuid AND tenant_id = $2::uuid)`,
+		id, tenantID); err != nil {
 		return fmt.Errorf("相関グループの紐付けを外せませんでした: %w", err)
 	}
 
-	result, err := s.pool.Exec(ctx, "DELETE FROM incidents WHERE id = $1", id)
+	result, err := tx.Exec(ctx,
+		"DELETE FROM incidents WHERE id = $1::uuid AND tenant_id = $2::uuid", id, tenantID)
 	if err != nil {
 		return err
 	}
 	if result.RowsAffected() == 0 {
 		return fmt.Errorf("not found")
 	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 // ListAlerts returns alerts linked to an incident.

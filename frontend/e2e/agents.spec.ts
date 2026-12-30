@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test'
 import { loginAsAdmin, clearSession } from './helpers/auth'
+import { visibleWithin } from './helpers'
 
 // ─── Agent / device management ────────────────────────────────────────────────
 //
@@ -49,7 +50,7 @@ test.describe('Agent management', () => {
       .locator('a[href*="/endpoints/"]')
       .filter({ hasNot: page.locator('[href$="/endpoints"]') })
       .first()
-    const hasDetailLink = await detailLink.isVisible({ timeout: 5000 }).catch(() => false)
+    const hasDetailLink = await visibleWithin(detailLink, 5000)
 
     if (hasDetailLink) {
       const href = await detailLink.getAttribute('href')
@@ -87,7 +88,7 @@ test.describe('Agent management', () => {
     const searchInput = page
       .locator('input[placeholder*="ホスト名"], input[placeholder*="検索"], input[type="search"]')
       .first()
-    const hasSearch = await searchInput.isVisible({ timeout: 5000 }).catch(() => false)
+    const hasSearch = await visibleWithin(searchInput, 5000)
 
     if (hasSearch) {
       await searchInput.fill('DESKTOP')
@@ -113,7 +114,7 @@ test.describe('Agent management', () => {
       .locator('select')
       .filter({ hasText: /OS|windows|linux/i })
       .first()
-    const hasOsSelect = await osSelect.isVisible({ timeout: 3000 }).catch(() => false)
+    const hasOsSelect = await visibleWithin(osSelect, 3000)
 
     if (hasOsSelect) {
       await osSelect.selectOption('windows')

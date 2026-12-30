@@ -24,6 +24,19 @@ name: Agent eBPF Build (Linux prevention/tamper)
 # budget is restored and the intended trigger is back. The weekly schedule is
 # NOT kept alongside it — a cron that fires on an already-current tree only
 # spends runner minutes rebuilding bpftool from source.
+# ── 2026-12-15 から、ここは「焼けること」を確かめるだけで、配らない ──────────
+#
+# 以前はここで焼いた物を main の downloads/ にコミットし、リリースの組み立て
+# （scripts/release/prepare-remote.sh）はそれを取り出して配っていた。いまは
+# prepare が同じ SHA から scripts/release/build-forced.sh で焼く。理由は 2 つ:
+#
+#   1. main のコミットが太る（強制版 2 本で 2 週間 84 コミット。リポジトリ 5.2 GB）
+#   2. このジョブはホストのランナーでしか動かないので、Actions の予算が切れている
+#      間は強制版が焼かれず、**次の版を組めなかった**（2026-12-14〜。1.4.59 が最後）
+#
+# ★**焼く手順は build-forced.sh と同じにしてある。片方だけ変えないこと。**
+#   配る物を焼くのはあちら。ここが落ちたら、あちらも落ちる。
+
 on:
   workflow_dispatch: {}
 
@@ -41,26 +54,32 @@ concurrency:
 jobs:
   build-ebpf:
     name: Build edr-agent-linux-amd64-ebpf
-    runs-on: ubuntu-latest
+    # ★ubuntu-latest にしない。このジョブは eBPF を**ランナーの clang/libbpf と
+    # ランナー自身のカーネルの BTF（vmlinux.h）**で生成する。ubuntu-latest は
+    # 2026-10-19 から Ubuntu 26 に移るので、そのままだとコードを 1 行も変えずに
+    # 配る eBPF の中身が変わる。上げるときは別の PR で、生成物の差分と実機ロードを
+    # 確かめてから。
+    # ★**退避は専用の変数で、既定は変えない。** `CI_RUNNER` に乗せると、
+    # 重いランナー（`mem_limit: 3g`、1 本ずつ）へ**20 分のジョブが黙って流れ込み**、
+    # いま滞留を解こうとしている #1657 / #1659 の問題を悪化させる（実測:
+    # 24 時間で 135 件/日 積み残り、最長 230 分待ち）。
+    #
+    # `CI_RUNNER_EBPF` を設定するまで挙動は 1 文字も変わらない。設定するときは
+    # **ランナー image を建て直すこと**（clang と bpftool は image に入っている。
+    # ジョブ側では sudo が無いので入れられない）。手順は
+    # `deploy/ci-runner/README.md` の「eBPF のビルドを退避させる」。
+    #
+    # 乗せる label は運用側が選ぶ。BTF が要るので、**カーネルの BTF が読める
+    # ホスト**であることが条件（下の段が読めなければ名指しで落ちる）。
+    runs-on: ${{ vars.CI_RUNNER_EBPF || 'ubuntu-24.04' }}
     timeout-minutes: 20
     permissions:
-      contents: write # to commit the binary to downloads/
+      contents: read # 2026-12-15 から配らない（コミットしない）
     steps:
-      # The weekly schedule is a temporary measure taken while the Actions
-      # budget was exhausted (see the header). Reverting it is a manual step
-      # with nothing to enforce it, so the workflow says so itself — every
-      # scheduled run, in the place someone is already looking. The warning
-      # disappears when the trigger is restored, because it only fires on
-      # `schedule`.
-      - name: Reminder — this workflow is on its temporary weekly schedule
-        if: github.event_name == 'schedule'
-        run: |
-          echo "::warning title=一時措置が残っています::agent-ebpf.yml は Actions 予算枯渇のため週次で動作しています（本来は main への agent/proto 変更ごと）。予算が回復済みなら、ヘッダの手順で schedule を push トリガに戻してください。防御版バイナリの陳腐化が最大7日まで許容されている状態です。"
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: agent/go.mod
           cache-dependency-path: agent/go.sum
@@ -68,23 +87,47 @@ jobs:
       - name: Install eBPF toolchain (clang + bpftool from source)
         timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang llvm libbpf-dev libelf-dev zlib1g-dev pkg-config gcc make git
-          # The apt `bpftool` package has no install candidate on the runner's
-          # very-new Azure kernel (the wrapper demands a per-kernel linux-tools
-          # build that doesn't exist). Build the kernel-independent bpftool from
-          # source instead — only used to dump the runner's BTF to vmlinux.h.
-          test -r /sys/kernel/btf/vmlinux || { echo "runner kernel has no BTF (/sys/kernel/btf/vmlinux)"; exit 1; }
-          git clone --depth 1 --recurse-submodules https://github.com/libbpf/bpftool.git /tmp/bpftool
-          make -C /tmp/bpftool/src
-          echo "BPFTOOL=/tmp/bpftool/src/bpftool" >> "$GITHUB_ENV"
+          # ★**セルフホストでは入れない。入れられない。** ランナーは
+          # `USER runner`（uid 1001）で動き、**sudo が入っていない**（入れると
+          # ジョブが root を取れる）。道具は image に焼いてある
+          # （`deploy/ci-runner/Dockerfile` の eBPF の層）。
+          #
+          # 判別は `RUNNER_ENVIRONMENT`（`github-hosted` / `self-hosted`）。
+          # 分からないときは GitHub ホストとして扱う —— 道具が無ければ次の段で
+          # `clang: not found` で落ちるので、黙って進むことはない。
+          test -r /sys/kernel/btf/vmlinux || { echo "::error::このランナーのカーネルに BTF がありません (/sys/kernel/btf/vmlinux)。vmlinux.h を作れないので eBPF は生成できません"; exit 1; }
+
+          if [ "${RUNNER_ENVIRONMENT:-github-hosted}" = "self-hosted" ]; then
+            echo "セルフホスト: image の道具を使います（apt は走らせません）"
+            command -v clang >/dev/null || { echo "::error::image に clang がありません。deploy/ci-runner/Dockerfile を建て直してください（README.md の「eBPF のビルドを退避させる」）"; exit 1; }
+            command -v bpftool >/dev/null || { echo "::error::image に bpftool がありません。同上"; exit 1; }
+            echo "BPFTOOL=$(command -v bpftool)" >> "$GITHUB_ENV"
+          else
+            sudo apt-get update
+            # `libssl-dev` は bpftool の既定枝が署名機能（src/sign.c）を持つように
+            # なって必要になった。**ここでは無くても通る**（GitHub ホストの image が
+            # OpenSSL の開発ヘッダを持っているため）が、暗黙の依存にしておくと
+            # image が変わった日に落ちる。セルフホストの薄い image では実際に
+            # 落ちた（2026-10-28、deploy/ci-runner/Dockerfile のコメント）。
+            sudo apt-get install -y clang llvm libbpf-dev libelf-dev zlib1g-dev pkg-config libssl-dev gcc make git
+            # The apt `bpftool` package has no install candidate on the runner's
+            # very-new Azure kernel (the wrapper demands a per-kernel linux-tools
+            # build that doesn't exist). Build the kernel-independent bpftool from
+            # source instead — only used to dump the runner's BTF to vmlinux.h.
+            git clone --depth 1 --recurse-submodules https://github.com/libbpf/bpftool.git /tmp/bpftool
+            make -C /tmp/bpftool/src
+            echo "BPFTOOL=/tmp/bpftool/src/bpftool" >> "$GITHUB_ENV"
+          fi
           clang --version | head -1
-          /tmp/bpftool/src/bpftool version
+          "$(command -v bpftool || echo /tmp/bpftool/src/bpftool)" version
 
       - name: Generate vmlinux.h + prevention/tamper bpf objects
         working-directory: agent
         run: |
-          sudo "$BPFTOOL" btf dump file /sys/kernel/btf/vmlinux format c > ebpf/vmlinux.h
+          # ★**sudo は要らない。** `/sys/kernel/btf/vmlinux` は `-r--r--r--`
+          # （誰でも読める）ことを実測で確認した。sudo を残すと、入っていない
+          # セルフホストのランナーでここだけ落ちる。
+          "$BPFTOOL" btf dump file /sys/kernel/btf/vmlinux format c > ebpf/vmlinux.h
           wc -l ebpf/vmlinux.h
           # ProcessMonitor objects are committed; only Prevention + Tamper need
           # generation (matches the proven EC2 recipe).
@@ -138,48 +181,57 @@ jobs:
           GOARCH: amd64
           CGO_ENABLED: "0"
         run: |
-          go build -tags "ebpf prevention" -ldflags="-s -w" \
+          # ★**版を焼き込む。** ここで `-X main.version` を渡さなかったので、
+          # 出荷していた強制版は版を名乗れず、2 つの実害が出ていた（実測
+          # 2026-10-27）:
+          #
+          #   1. 端末が `0.1.0`（agent/cmd/agent/main.go の既定値）を報告する。
+          #      api は自分のビルド版を提示するので、update-check は**毎回同じ
+          #      ファイルを提示し続ける**（ダウンロードと再起動のくり返し）
+          #   2. `server/internal/agentdist` の保存判定が版を比較できず、
+          #      「配っている防御版が版落ちなら譲る」分岐が**実物では一度も
+          #      通らない**。どれだけ古い強制版でも永久に保存される
+          #
+          # 版の出どころは `server/VERSION`。api のイメージも、`--build-arg` が
+          # 無いときはこのファイルへ落ちるので（server/Dockerfile）、両者が
+          # 同じ土台の semver になり、比較が成り立つ。
+          VERSION="$(tr -d '[:space:]' < ../server/VERSION)"
+          [ -n "$VERSION" ] || { echo "::error::server/VERSION が空です"; exit 1; }
+          echo "焼き込む版: $VERSION"
+          go build -tags "ebpf prevention" -ldflags="-s -w -X main.version=${VERSION}" \
             -o edr-agent-linux-amd64-ebpf ./cmd/agent/...
           ls -la edr-agent-linux-amd64-ebpf
+          # 焼けたことを確かめる。**`-X` は存在しないシンボルへ渡しても黙って
+          # 通る**ので、読み返すまで分からない（watchdog で実際に踏んでいる）。
+          # `go version -m` は buildinfo を読むだけで**実行しない** ——
+          # 強制版をランナーで起動させずに確かめられる。agentdist の保存判定も
+          # 同じ buildinfo を読む。
+          info="$(go version -m edr-agent-linux-amd64-ebpf)"
+          case "$info" in
+            *"-X main.version=${VERSION}"*) echo "版が焼けています: ${VERSION}" ;;
+            *) echo "::error::版が焼けていません。agentdist の保存判定が版を比較できなくなります"
+               echo "$info"
+               exit 1 ;;
+          esac
 
+      # ★**落ちても job を止めない。** artifact は人が落とすための便宜にすぎない
+      # （2026-12-15 からは配る経路でもない。配る物は prepare が焼く）。
+      # 以下は、当時ここが下の `downloads/` へのコミット（出荷）を塞いだ記録:
+      #
+      # 実測 2026-10-28（run#172、セルフホストで初めて実走したとき）:
+      #
+      #	版が焼けています: 1.4.34                      ← ビルドは全段成功
+      #	##[error]Failed to CreateArtifact:
+      #	  Artifact storage quota has been hit.        ← アカウントの保存枠
+      #	Commit binary to downloads/   skipped        ← **出荷だけが落ちた**
+      #
+      # 予算ブロックと同じ、課金側の上限。リポジトリでは直せず、回復は 6〜12 時間
+      # 後の再計算を待つしかない。**その間ずっと強制版が配れないのは釣り合わない。**
+      # ビルドが落ちたときは前の段で止まるので、ここを継続にしても
+      # 「壊れた物を配る」ことにはならない。
       - name: Upload artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: agent-linux-amd64-ebpf
           path: agent/edr-agent-linux-amd64-ebpf
-
-      - name: Commit binary to downloads/
-        if: github.ref == 'refs/heads/main'
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          # ci.yml's binary-commit job (and any merge) may push to main concurrently.
-          # Re-apply onto the new tip rather than `pull --rebase`: this is a binary,
-          # so a same-file race — another run of this workflow — is a conflict rebase
-          # cannot resolve, and it would leave the loop stuck mid-rebase with every
-          # later attempt failing worse. "Last build wins" is the semantics we want.
-          # The downloaded artifact lives outside downloads/ and is untracked, so a
-          # reset doesn't destroy it and we can simply re-copy each attempt.
-          #
-          # **downloads/ は .gitignore に入っているので、クローン直後には
-          # 存在しません。** 下の cp は `bash -e` の下で即座に失敗し、
-          # このワークフローは 4 回走って 4 回ともここで落ちていました
-          # （ビルド自体は毎回成功していて、最後の1手だけが通っていない）。
-          # `git reset --hard` を挟む再試行でも消えるので、ループの中で作ります。
-          for i in 1 2 3 4 5; do
-            mkdir -p downloads
-            cp agent/edr-agent-linux-amd64-ebpf downloads/edr-agent-linux-amd64-ebpf
-            sha256sum downloads/edr-agent-linux-amd64-ebpf | awk '{print $1}' > downloads/edr-agent-linux-amd64-ebpf.sha256
-            git add -f downloads/edr-agent-linux-amd64-ebpf downloads/edr-agent-linux-amd64-ebpf.sha256
-            if git diff --staged --quiet; then
-              echo "no change"; exit 0
-            fi
-            git commit -m "ci: update edr-agent-linux-amd64-ebpf (prevention/tamper) [skip ci]"
-            if git push; then echo "pushed on attempt $i"; exit 0; fi
-            echo "push rejected — re-applying onto the updated main (attempt $i)"
-            git fetch origin main
-            git reset --hard origin/main
-            sleep 3
-          done
-          echo "push failed after retries"; exit 1

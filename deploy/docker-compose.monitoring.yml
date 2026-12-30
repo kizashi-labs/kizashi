@@ -1,6 +1,21 @@
 # EDR Platform — Monitoring Stack
 # Provides Prometheus (metrics collection + alerting) and Grafana (dashboards).
 #
+# ★ホストへの公開は既定で 127.0.0.1 だけです（2026-11-12）。
+#
+# 以前は prometheus 9090 / alertmanager 9093 / grafana 3001 を **0.0.0.0** に
+# 出していました。本流の `docker-compose.yml` は同じ 3 つを 127.0.0.1 に限って
+# いるのに（#1349）、こちらは取り残されていました —— 公開口を見張る検査が
+# **表に並べた 2 本しか開いていなかった**ためです（台帳 P1-21）。
+#
+# 実測 (2026-11-12, 検証EC2): 動いている 3 つ（edr-prometheus /
+# edr-alertmanager / edr-grafana）は compose project が app と同じ
+# `edr-platform` で、束縛は 127.0.0.1 でした。**つまりこのファイルは
+# 検証環境では使われていません** —— 閉じても画面は落ちません。
+#
+# 逆プロキシを置かない構成でだけ MONITORING_BIND=0.0.0.0 にしてください
+# （守りがファイアウォール 1 枚になります）。Grafana は既定の資格情報を
+# 持つので、外に出すなら先に変えること。
 # Usage:
 #   docker compose -f docker-compose.prod.yml -f docker-compose.monitoring.yml up -d
 #
@@ -11,30 +26,46 @@
 #   Grafana:    http://localhost:3001  (admin / change-me-in-env)
 #   Prometheus: http://localhost:9090
 
+# コンテナのログの上限（1 コンテナあたり 100MB × 3 本 = 300MB）。理由は
+# docker-compose.yml の同じ欄。サービスを足すときは logging も書くこと。
+x-logging: &capped-logging
+  driver: json-file
+  options:
+    max-size: "100m"
+    max-file: "3"
+
 services:
 
   # ─── Prometheus ──────────────────────────────────────────────────────────
   prometheus:
+    logging: *capped-logging
     image: prom/prometheus:v2.51.0
     restart: unless-stopped
     command:
-      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--config.file=/etc/prometheus/config/prometheus.yml"
       - "--storage.tsdb.path=/prometheus"
       - "--storage.tsdb.retention.time=30d"
       - "--storage.tsdb.retention.size=10GB"
       - "--web.enable-lifecycle"
       - "--web.enable-admin-api"
     ports:
-      - "9090:9090"
+      - "${MONITORING_BIND:-127.0.0.1}:9090:9090"
     volumes:
       # Main scrape / global config
-      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      # Pre-computed recording rules
-      - ./prometheus/rules/edr-recording-rules.yml:/etc/prometheus/rules/edr-recording-rules.yml:ro
-      # Alert rules (new, structured file)
-      - ./prometheus/rules/edr-alerts.yml:/etc/prometheus/rules/edr-alerts.yml:ro
-      # Legacy alerts file kept for backwards compatibility
-      - ./prometheus_alerts.yml:/etc/prometheus/alerts.yml:ro
+      # ★設定本体も**ディレクトリごと**配る（P4-25）。以前は
+      # `./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro` の単一ファイル
+      # mount で、`git checkout` がファイルを置き換えるとコンテナは古い実体を
+      # 掴んだままになり、`/-/reload` では直らなかった（実測 2026-11-12、検証EC2）。
+      - ./prometheus/config:/etc/prometheus/config:ro
+      # ★**ルールはディレクトリごと配る。1 ファイルずつ配らない。**
+      # Docker はファイルを inode で結びつけるので、単一ファイルの mount は
+      # `git checkout` でファイルが置き換わるとコンテナに届かなくなる
+      # （実測 2026-11-09、検証EC2: コンテナが 2026-09-15 の実体を 55 日間
+      # 掴み続け、#1562 が足した EDRIngestionPlaintext が 20 日間
+      # 読み込まれていなかった）。ディレクトリ mount は追随する。
+      # 新しいルールファイルを置くだけで配られるので、ここを足す必要も無い
+      # （prometheus.yml の rule_files に 1 行足すこと）。
+      - ./prometheus/rules:/etc/prometheus/rules:ro
       # Persistent TSDB storage
       - prometheus_data:/prometheus
     networks:
@@ -61,9 +92,10 @@ services:
   # 別です。**
   #
   # 宛先はリポジトリに置きません。環境変数を起動時にファイルへ落とし、
-  # 設定側は api_url_file / routing_key_file で読みます（Alertmanager は
+  # 設定側は api_url_file / url_file で読みます（Alertmanager は
   # 設定ファイル内で環境変数を展開しないため）。
   alertmanager:
+    logging: *capped-logging
     image: prom/alertmanager:v0.27.0
     restart: unless-stopped
     # 秘密を tmpfs に書いてから起動します。イメージのディスクには残りません。
@@ -72,30 +104,64 @@ services:
       - -c
       - |
         set -e
-        mkdir -p /etc/alertmanager/secrets
-        if [ -z "$${ALERT_SLACK_WEBHOOK_URL}" ]; then
-          echo "ALERT_SLACK_WEBHOOK_URL が未設定です。" \
-               "この状態で起動すると、アラートはどこにも行きません。" >&2
-          exit 1
-        fi
-        printf '%s' "$${ALERT_SLACK_WEBHOOK_URL}" > /etc/alertmanager/secrets/slack_webhook_url
-        printf '%s' "$${ALERT_PAGERDUTY_KEY}" > /etc/alertmanager/secrets/pagerduty_key
-        chmod 600 /etc/alertmanager/secrets/*
+        # 秘密を書き出し、雛形（alertmanager.yml）から起動に使う写しを描き出す。
+        # 宛先の有無の判定と起動ログの警告は render.sh が持つ（台帳 P1-20、
+        # 2026-12-04）。**メールも Slack も未設定なら exit 1** —— warning 以下が
+        # どこにも届かないまま起動するより、落ちて見える方がよい。
+        # Slack だけが空なら、Slack の受け手を外して起動する（ログで言う）。
+        sh /etc/alertmanager/config/render.sh \
+          /etc/alertmanager/config/alertmanager.yml \
+          /etc/alertmanager/secrets \
+          /etc/alertmanager/secrets/alertmanager.yml
+        # ★読むのは写し。雛形を変えたら restart、.env を変えたら作り直し（up -d）。
         exec /bin/alertmanager \
-          --config.file=/etc/alertmanager/alertmanager.yml \
+          --config.file=/etc/alertmanager/secrets/alertmanager.yml \
           --storage.path=/alertmanager \
           --web.external-url=$${ALERT_EXTERNAL_URL:-http://localhost:9093}
     environment:
+      # 警報メール（既定の受け手）。SMTP_* は api と同じ値を使う。
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-}
+      ALERT_EMAIL_FROM: ${ALERT_EMAIL_FROM:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      # 任意。空なら Slack の受け手を外して起動する。
       ALERT_SLACK_WEBHOOK_URL: ${ALERT_SLACK_WEBHOOK_URL:-}
-      ALERT_PAGERDUTY_KEY: ${ALERT_PAGERDUTY_KEY:-}
+      ALERT_WATCHDOG_URL: ${ALERT_WATCHDOG_URL:-}
+      ALERT_PUSHOVER_USER_KEY: ${ALERT_PUSHOVER_USER_KEY:-}
+      ALERT_PUSHOVER_TOKEN: ${ALERT_PUSHOVER_TOKEN:-}
       ALERT_EXTERNAL_URL: ${ALERT_EXTERNAL_URL:-http://localhost:9093}
     ports:
-      - "9093:9093"
+      - "${MONITORING_BIND:-127.0.0.1}:9093:9093"
     volumes:
-      - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      # ★設定は**ディレクトリごと**配る（P4-25）。以前は alertmanager.yml の単一ファイル
+      # mount で、`git checkout` がファイルを置き換えるとコンテナは古い実体を掴んだまま
+      # になった（prometheus.yml は 2026-11-12 に検証EC2 で実際にずれた。#1992）。
+      # 秘密は /etc/alertmanager/secrets（tmpfs）に書くので、設定は別の
+      # /etc/alertmanager/config に置く。
+      - ./alertmanager:/etc/alertmanager/config:ro
       - alertmanager_data:/alertmanager
     tmpfs:
-      - /etc/alertmanager/secrets:mode=700
+      # ★**uid を指定しないと書けません（2026-09-11 実測）。**
+      #
+      # prom/alertmanager は `nobody` (uid 65534) で動きます。tmpfs は
+      # 既定で root 所有なので、`mode=700` だけだと entrypoint が秘密を
+      # 書けず、**起動を延々と繰り返します**:
+      #
+      #     /bin/sh: can't create /etc/alertmanager/secrets/slack_webhook_url:
+      #     Permission denied
+      #     Status: Restarting (1)
+      #
+      # **この定義は、これまで一度も起動できていませんでした。**
+      # CI の check-alertmanager.sh は設定を本物の Alertmanager に読ませて
+      # 「届くこと」まで確かめていますが、**コンテナとして起動することは
+      # 誰も試していませんでした。** 設定が正しいことと、それを読む
+      # プロセスが立ち上がることは別です。
+      - /etc/alertmanager/secrets:mode=700,uid=65534,gid=65534
     networks:
       - monitoring
     healthcheck:
@@ -114,10 +180,11 @@ services:
 
   # ─── Grafana ─────────────────────────────────────────────────────────────
   grafana:
+    logging: *capped-logging
     image: grafana/grafana:10.4.2
     restart: unless-stopped
     ports:
-      - "3001:3000"
+      - "${MONITORING_BIND:-127.0.0.1}:3001:3000"
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-me}
@@ -160,13 +227,76 @@ services:
       com.edr.component: "monitoring"
       com.edr.service: "grafana"
 
+  # ─── Postgres Exporter (up{job="postgres"} / pg_*) ───────────────────────
+  #
+  # PostgresDown / PostgresHighConnections の材料。**「データベースが落ちた」
+  # という最も基本的な警報が、これが居ないあいだ発火できませんでした。**
+  postgres-exporter:
+    logging: *capped-logging
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.15.0
+    restart: unless-stopped
+    environment:
+      # パスワードは DSN に埋めない（理由は docker-compose.yml の同じ箇所の注記）。
+      DATA_SOURCE_URI: "postgres:5432/edrplatform?sslmode=disable"
+      DATA_SOURCE_USER: edr
+      DATA_SOURCE_PASS: ${POSTGRES_PASSWORD}
+    networks:
+      - monitoring
+      - internal
+    expose:
+      - "9187"
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    labels:
+      com.edr.component: "monitoring"
+      com.edr.service: "postgres-exporter"
+
+  # ─── NATS Exporter (JetStream consumer lag) ──────────────────────────────
+  #
+  # NATS の :8222 が返すのは JSON（/varz /connz /jsz）で、Prometheus 形式では
+  # ありません（実測: /varz は 200、/metrics は **404**）。prometheus.yml の
+  # job 'nats' はこの exporter を向いています。
+  #
+  # **`-jsz=all` は省けません。** これが無いと jetstream_* が出ず、
+  # EDRNATSQueueDepth が見る jetstream_consumer_num_pending が存在しません。
+  nats-exporter:
+    logging: *capped-logging
+    image: natsio/prometheus-nats-exporter:0.15.0
+    restart: unless-stopped
+    command: ["-varz", "-connz", "-jsz=all", "-port", "7777", "http://nats:8222"]
+    networks:
+      - monitoring
+      - internal
+    expose:
+      - "7777"
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    labels:
+      com.edr.component: "monitoring"
+      com.edr.service: "nats-exporter"
+
   # ─── Node Exporter (host metrics: CPU, memory, disk, network) ────────────
+  #
+  # **配備されてはいましたが、prometheus.yml に job 'node' が無いので誰も
+  # 読んでいませんでした。** EDRDiskSpaceLow はこの系列を見る唯一の規則で、
+  # 2026-09-05 に job を足すまで永久に沈黙していました。
   node-exporter:
+    logging: *capped-logging
     image: prom/node-exporter:v1.7.0
+    # root 以外で動かす（イメージの既定も nobody だが、ここで固定する）。ホストの / を
+    # 読み取り専用で載せるので、root で動くと CA の秘密鍵（0600）まで読める。
+    # internal/casigner の TestComposeOnlyAPIHoldsTheCAKey がこの行を見ている。
+    user: "65534:65534"
     restart: unless-stopped
     command:
       - "--path.rootfs=/host"
       - "--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)"
+      # 反映状態のずれの検査（deploy/drift-check/）の textfile。docker-compose.yml と同じ。
+      - "--collector.textfile.directory=/host/var/lib/edr-drift"
     pid: host
     volumes:
       - /:/host:ro,rslave

@@ -13,15 +13,26 @@ import (
 
 // APIKey represents a programmatic API key for a user.
 type APIKey struct {
-	ID         string     `json:"id"`
-	UserID     string     `json:"user_id"`
-	Name       string     `json:"name"`
-	KeyPrefix  string     `json:"key_prefix"`
+	ID        string `json:"id"`
+	UserID    string `json:"user_id"`
+	Name      string `json:"name"`
+	KeyPrefix string `json:"key_prefix"`
+	// ★画面は `prefix` を読みます（`settings/api-keys`。鍵の頭 8 文字を
+	// 「xxxxxxxx...」と出す）。列名のまま返していたので**空欄**でした。
+	// 両方出します —— 片方だけにすると読む側で壊れます。
+	Prefix     string     `json:"prefix"`
 	Scopes     []string   `json:"scopes"`
 	LastUsedAt *time.Time `json:"last_used_at"`
-	ExpiresAt  *time.Time `json:"expires_at"`
-	Revoked    bool       `json:"revoked"`
-	CreatedAt  time.Time  `json:"created_at"`
+	// 画面は `last_used`。無ければ「未使用」と出すので、**null と
+	// 未設定を同じに扱えます**。
+	LastUsed  *time.Time `json:"last_used"`
+	ExpiresAt *time.Time `json:"expires_at"`
+	Revoked   bool       `json:"revoked"`
+	// OwnerRole は鍵の持ち主の**いまの**役割（認証のたびに users から引く）。
+	// 鍵を作った後で閲覧者に下げられた人の write の鍵が書き続けないように、
+	// 認証で照らし合わせる。返さない。
+	OwnerRole string    `json:"-"`
+	CreatedAt time.Time `json:"created_at"`
 	// TenantID is the tenant the key's owner belongs to.
 	//
 	// `api_keys` にテナントの列はありません。鍵は利用者に紐づき、利用者は
@@ -95,11 +106,14 @@ func (s *APIKeyStore) FindByKey(ctx context.Context, rawKey string) (*APIKey, er
 	err := s.pool.QueryRow(ctx, `
 		SELECT k.id, k.user_id, k.name, k.key_prefix, k.scopes,
 		       k.last_used_at, k.expires_at, k.revoked, k.created_at,
-		       u.tenant_id::text
+		       u.tenant_id::text, COALESCE(u.role, '')
 		FROM api_keys k
 		LEFT JOIN users u ON u.id = k.user_id
 		WHERE k.key_hash = $1
 		  AND NOT k.revoked
+		  -- 持ち主が無効にされた（論理削除を含む）鍵は通さない。以前は利用者を
+		  -- 無効にしても鍵だけは使え続け、管理者が他人の鍵を取り消す口も無かった。
+		  AND COALESCE(u.is_active, false)
 		  AND (k.expires_at IS NULL OR k.expires_at > NOW())`,
 		keyHash,
 	).Scan(
@@ -113,6 +127,7 @@ func (s *APIKeyStore) FindByKey(ctx context.Context, rawKey string) (*APIKey, er
 		&k.Revoked,
 		&k.CreatedAt,
 		&tenant,
+		&k.OwnerRole,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("APIキーが見つかりません: %w", err)

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/edr-platform/server/internal/safego"
 	"github.com/edr-platform/server/internal/wsbus"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -51,10 +52,11 @@ var upgrader = websocket.Upgrader{
 
 // wsClientAdapter wraps a gorilla WebSocket connection to satisfy wsbus.Client.
 type wsClientAdapter struct {
-	conn   *websocket.Conn
-	ch     chan []byte
-	userID string
-	role   string
+	conn     *websocket.Conn
+	ch       chan []byte
+	userID   string
+	role     string
+	tenantID string
 }
 
 func (c *wsClientAdapter) Send(data []byte) {
@@ -67,6 +69,9 @@ func (c *wsClientAdapter) Send(data []byte) {
 
 func (c *wsClientAdapter) Role() string { return c.role }
 
+// TenantID は接続者のテナント。wsbus はこれと同じテナントの中身だけを送る。
+func (c *wsClientAdapter) TenantID() string { return c.tenantID }
+
 // WebSocketHandler handles WebSocket upgrade and connection lifecycle.
 type WebSocketHandler struct{}
 
@@ -78,6 +83,15 @@ func NewWebSocketHandler() *WebSocketHandler {
 // Handle upgrades the connection and manages the WebSocket lifecycle.
 // GET /api/v1/ws
 func (h *WebSocketHandler) Handle(c *gin.Context) {
+	// 接続者のテナント。**分からない接続は受けない** —— 空を「全テナント」とも
+	// 「既定テナント」とも読み替えない（技術見直し B9。以前は wsbus が全
+	// クライアントへ全テナントの new_alert を送っていた）。昇格の前に断る。
+	tenantIDStr := c.GetString("tenant_id")
+	if tenantIDStr == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "テナントを特定できないため、リアルタイム配信に接続できません"})
+		return
+	}
+
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
 		slog.Warn("websocket upgrade failed", "err", err)
@@ -86,15 +100,16 @@ func (h *WebSocketHandler) Handle(c *gin.Context) {
 
 	// Extract user info from JWT context (set by auth middleware)
 	userID, _ := c.Get("user_id")
-	role, _ := c.Get("role")
+	role, _ := c.Get("user_role") // 認証が入れる鍵。"role" は誰も入れない
 	userIDStr, _ := userID.(string)
 	roleStr, _ := role.(string)
 
 	client := &wsClientAdapter{
-		conn:   conn,
-		ch:     make(chan []byte, 256),
-		userID: userIDStr,
-		role:   roleStr,
+		conn:     conn,
+		ch:       make(chan []byte, 256),
+		userID:   userIDStr,
+		role:     roleStr,
+		tenantID: tenantIDStr,
 	}
 
 	hub := wsbus.Global()
@@ -116,7 +131,7 @@ func (h *WebSocketHandler) Handle(c *gin.Context) {
 	conn.WriteMessage(websocket.TextMessage, welcome) //nolint:errcheck
 
 	// Writer goroutine
-	go func() {
+	safego.Go("handlers.WebSocketHandler.Handle", func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -137,7 +152,7 @@ func (h *WebSocketHandler) Handle(c *gin.Context) {
 				}
 			}
 		}
-	}()
+	})
 
 	// Reader loop (keep-alive + handle client messages)
 	conn.SetReadLimit(512)

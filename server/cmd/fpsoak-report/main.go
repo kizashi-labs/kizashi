@@ -35,6 +35,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -79,7 +80,7 @@ func main() {
 		strict       = flag.Bool("strict", false, "窓の終端でまだ検知が遅延している場合に失敗する")
 		label        = flag.Bool("label", false, "対象アラートを status='false_positive' でDBに書き戻す")
 		baselinePath = flag.String("baseline", "", "比較するベースラインCSV")
-		baselineTol  = flag.Float64("baseline-tol", 0, "全体の誤検知率に対する許容増分 (件/1000ホスト/日)")
+		baselineTol  = flag.Float64("baseline-tol", 0, "検知コンテンツ由来の誤検知率に対する許容増分 (件/1000ホスト/日)。実行総量ではない")
 		ruleTol      = flag.Float64("rule-tol", 0, "個別ルールに対する許容増分。総量より小さく取る (0 = -baseline-tol と同じ)")
 		newRuleFloor = flag.Float64("new-rule-floor", 0, "この値未満のルールはゲート判定から除外する")
 		budget       = flag.Float64("budget", 0, "全体誤検知率の上限 (0 = 無効)")
@@ -106,7 +107,22 @@ func main() {
 		manifest.Seed, manifest.Speed)
 
 	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, *dbURL)
+	// **名乗らないと events が 0 行になります。** `events` は
+	// migration 469 でテナントを絞るビューになりました。RLS と違って
+	// **ビューはスーパーユーザも素通りさせません** —— `DATABASE_URL` の
+	// 所有者ロールで繋いでも、`app.tenant_id` を置かなければ 1 件も
+	// 返りません。ソーク採点はテナントを跨いで数えるので 'system' を
+	// 名乗ります。`pgxpool.New` は `store.Connect` の仕掛けを持たないので、
+	// 接続ごとに自分で置きます。
+	cfg, err := pgxpool.ParseConfig(*dbURL)
+	if err != nil {
+		log.Fatalf("DSN を解釈できません: %v", err)
+	}
+	cfg.AfterConnect = func(ctx context.Context, c *pgx.Conn) error {
+		_, err := c.Exec(ctx, "SELECT set_config('app.tenant_id', 'system', false)")
+		return err
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		log.Fatalf("DB接続に失敗しました: %v", err)
 	}
@@ -318,6 +334,35 @@ func annotate(format string, args ...interface{}) {
 	fmt.Printf("::error title=FPソーク退行::%s\n", strings.ReplaceAll(msg, "\n", " "))
 }
 
+// harnessPerHost reports the rig's alert toll per simulated host.
+//
+// The rig raises at most one offline plus one health alert per host when the soak
+// ends, so this figure sits at or below 2 by construction. A value above 2 means
+// agents stopped reporting DURING the run, not at the end — which is a telemetry
+// problem, not a detection one. It is printed rather than gated because
+// -max-event-loss already measures that condition directly, from the events
+// themselves rather than inferred from alert counts.
+func harnessPerHost(sc Scorecard) float64 {
+	if sc.AgentCount == 0 {
+		return 0
+	}
+	return float64(sc.HarnessAlerts) / float64(sc.AgentCount)
+}
+
+// detectionRuleCount counts the rule rows the gate actually compares.
+//
+// sc.Rules holds every row including the rig's one-per-host entries, so it is
+// the wrong denominator for a figure quoted alongside DetectionAlerts.
+func detectionRuleCount(sc Scorecard) int {
+	n := 0
+	for _, r := range sc.Rules {
+		if !r.Harness {
+			n++
+		}
+	}
+	return n
+}
+
 // gate applies the budget and baseline checks, returning the process exit code.
 func gate(sc Scorecard, baselinePath string, totalTol, ruleTol, floor, budget float64) int {
 	failed := false
@@ -333,14 +378,31 @@ func gate(sc Scorecard, baselinePath string, totalTol, ruleTol, floor, budget fl
 			log.Fatalf("%v", err)
 		}
 		regressions := CompareBaseline(sc, baseline, totalTol, ruleTol, floor)
+		// Both figures are printed whichever way the gate goes, and the compared
+		// one is named. The run total is the number an operator recognises from
+		// the scorecard, so quoting only the detection figure would look like the
+		// soak had changed its numbers; quoting only the total would hide what
+		// the verdict was actually taken on.
+		// ★ 判定は quantise() した値で行われる。生値を出すと、許容 0 のとき
+		// 「100797.98 → 100799.37 (許容 +0.00)」と印字した直後に ✅ 退行なし、
+		// という読めない並びになる。印字も同じ精度に揃える。
+		qb, qc := quantise(baseline), quantise(sc)
+		log.Printf("比較対象は検知コンテンツ由来: baseline %.2f → 今回 %.2f (許容 +%.2f)"+
+			" ／ 実行総量は baseline %.2f → 今回 %.2f, うちハーネス由来 %d 件 (%.1f 件/ホスト)",
+			qb.DetectionRate, qc.DetectionRate, totalTol,
+			qb.Rate, qc.Rate, sc.HarnessAlerts, harnessPerHost(sc))
 		if len(regressions) == 0 {
 			log.Printf("✅ ベースライン比較: 退行なし (baseline %.2f → 今回 %.2f)",
-				baseline.Rate, sc.Rate)
+				qb.DetectionRate, qc.DetectionRate)
 		} else {
 			// Lead with the headline so the first annotation carries the totals
 			// even when a long tail of per-rule regressions follows.
-			annotate("誤検知 %d件 = %.2f 件/1000ホスト/日 (%d ルール) — baseline %.2f から退行",
-				sc.TotalAlerts, sc.Rate, len(sc.Rules), baseline.Rate)
+			// ルール数も検知コンテンツ由来で数える。len(sc.Rules) はハーネス行
+			// （1 台 1 行）を含むので、件数は検知由来・ルール数は全体、という
+			// 母集団の食い違いがこの 1 行の中で起きる。**この PR が直している
+			// 形そのもの**なので、同じ行で繰り返さない。
+			annotate("検知コンテンツ由来の誤検知 %d件 = %.2f 件/1000ホスト/日 (%d ルール) — baseline %.2f から退行",
+				sc.DetectionAlerts, sc.DetectionRate, detectionRuleCount(sc), baseline.DetectionRate)
 			for _, r := range regressions {
 				annotate("%s", r.Message)
 			}
@@ -647,6 +709,23 @@ func readBaselineFile(path string) (Scorecard, error) {
 	sc, err := ReadCSV(f)
 	if err != nil {
 		return Scorecard{}, fmt.Errorf("ベースライン %s: %w", path, err)
+	}
+
+	// host_days はいまや判定に効く。
+	//
+	// 総量チェックが DetectionRate を比べるようになって、この値の性質が変わった。
+	// 以前の比較対象 Rate は CSV に保存された列をそのまま読んでいたので、TOTAL 行の
+	// host_days が欠けても表示が狂うだけだった。いまは DetectionRate を host_days から
+	// 導くので、欠けると perThousandHostDays が 0 を返し、**どの実行も「0 → 今回」の
+	// 退行に見える。** 静かに通る向きではなく静かに落ちる向きの故障だが、原因が
+	// ベースラインの書式だと分かる手がかりがどこにも出ない。
+	//
+	// 読んだ直後に落とす。ゲートが何を比べているのか分からないまま赤を出すより、
+	// 比べられないと言って止まる方がよい。
+	if sc.HostDays <= 0 {
+		return Scorecard{}, fmt.Errorf(
+			"ベースライン %s: TOTAL 行に host_days= がありません。"+
+				"検知コンテンツ由来のレートはこの値から導くので、欠けていると比較になりません", path)
 	}
 	return sc, nil
 }

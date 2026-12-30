@@ -8,6 +8,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/edr-platform/server/internal/alertstatus"
 )
 
 // DashboardStatsHandler provides time-series and aggregated statistics for the dashboard.
@@ -122,40 +124,68 @@ func (h *DashboardStatsHandler) TopEndpoints(c *gin.Context) {
 }
 
 // DetectionRate handles GET /api/v1/dashboard/detection-rate
-// Returns: { total_alerts_7d, resolved_7d, resolution_rate, avg_resolution_hours, open_critical }
+// Returns: { total_alerts_7d, resolved_7d, auto_closed_7d, resolution_rate,
+// auto_closed_rate, avg_resolution_hours, open_critical }
+//
+// 解決は内訳で返す。**解決率（resolution_rate）は人が解決した割合**で、仕組みが
+// 閉じたもの（auto_resolved。端末の復帰で閉じたオフライン・放置で閉じたもの）は
+// auto_closed_7d / auto_closed_rate に分けて返す。重複排除で統合したもの
+// （merged_into。作られてすぐ resolved になる写し）は母数からも外す ——
+// 以前は status = 'resolved' だけで数えていたので、統合が「人がすぐ解決した」
+// ことになり、重複の多いルールほど解決率と平均解決時間が良く見えていた。
 func (h *DashboardStatsHandler) DetectionRate(c *gin.Context) {
 	type DetectionStats struct {
 		TotalAlerts7d      int     `json:"total_alerts_7d"`
 		Resolved7d         int     `json:"resolved_7d"`
+		AutoClosed7d       int     `json:"auto_closed_7d"`
 		ResolutionRate     float64 `json:"resolution_rate"`
+		AutoClosedRate     float64 `json:"auto_closed_rate"`
 		AvgResolutionHours float64 `json:"avg_resolution_hours"`
 		OpenCritical       int     `json:"open_critical"`
+	}
+
+	tenantID, ok := TenantOrAbort(c)
+	if !ok {
+		return
 	}
 
 	var stats DetectionStats
 
 	row := h.pool.QueryRow(c.Request.Context(), `
+		WITH a AS (
+			SELECT status, severity, created_at, updated_at,
+			       status IN (`+alertstatus.HumanResolvedSQL+`) AND merged_into IS NULL AS human
+			FROM alerts
+			WHERE tenant_id = $1::uuid
+			  AND created_at > NOW() - INTERVAL '7 days'
+			  AND merged_into IS NULL
+		)
 		SELECT
 			COUNT(*) AS total_alerts_7d,
-			COUNT(*) FILTER (WHERE status = 'resolved') AS resolved_7d,
+			COUNT(*) FILTER (WHERE human) AS resolved_7d,
+			COUNT(*) FILTER (WHERE status = 'auto_resolved') AS auto_closed_7d,
 			CASE WHEN COUNT(*) = 0 THEN 0
-			     ELSE ROUND(COUNT(*) FILTER (WHERE status = 'resolved')::numeric / COUNT(*) * 100, 2)
+			     ELSE ROUND(COUNT(*) FILTER (WHERE human)::numeric / COUNT(*) * 100, 2)
 			END AS resolution_rate,
+			CASE WHEN COUNT(*) = 0 THEN 0
+			     ELSE ROUND(COUNT(*) FILTER (WHERE status = 'auto_resolved')::numeric / COUNT(*) * 100, 2)
+			END AS auto_closed_rate,
 			COALESCE(
 				AVG(
 					EXTRACT(EPOCH FROM (updated_at - created_at)) / 3600.0
-				) FILTER (WHERE status = 'resolved' AND updated_at > created_at),
+				) FILTER (WHERE human AND updated_at > created_at),
 				0
 			) AS avg_resolution_hours,
-			COUNT(*) FILTER (WHERE status <> 'resolved' AND severity >= 9) AS open_critical
-		FROM alerts
-		WHERE created_at > NOW() - INTERVAL '7 days'
-	`)
+			COUNT(*) FILTER (WHERE status NOT IN (`+alertstatus.ClosedSQL+`) AND severity >= 9) AS open_critical
+		FROM a
+	`, tenantID)
 
 	if err := row.Scan(
 		&stats.TotalAlerts7d,
 		&stats.Resolved7d,
+		&stats.AutoClosed7d,
 		&stats.ResolutionRate,
+		&stats.AutoClosedRate,
 		&stats.AvgResolutionHours,
 		&stats.OpenCritical,
 	); err != nil {
@@ -194,8 +224,8 @@ func (h *DashboardStatsHandler) Summary(c *gin.Context) {
 		dst  *int
 	}{
 		{"オンラインのエージェント数", `SELECT COUNT(*) FROM agents WHERE status = 'online'`, &stats.AgentsOnline},
-		{"未対応のアラート数", `SELECT COUNT(*) FROM alerts WHERE status NOT IN ('resolved', 'dismissed')`, &stats.OpenAlerts},
-		{"未解決のインシデント数", `SELECT COUNT(*) FROM incidents WHERE status NOT IN ('resolved', 'closed')`, &stats.OpenIncidents},
+		{"未対応のアラート数", `SELECT COUNT(*) FROM alerts WHERE status NOT IN (` + alertstatus.ClosedSQL + `)`, &stats.OpenAlerts},
+		{"未解決のインシデント数", `SELECT COUNT(*) FROM incidents WHERE status NOT IN (` + alertstatus.IncidentClosedSQL + `)`, &stats.OpenIncidents},
 		{"24時間以内の重大アラート数", `SELECT COUNT(*) FROM alerts WHERE severity >= 9 AND created_at > NOW() - INTERVAL '24 hours'`, &stats.CriticalAlerts24h},
 	} {
 		if err := h.pool.QueryRow(c.Request.Context(), q.sql).Scan(q.dst); err != nil {

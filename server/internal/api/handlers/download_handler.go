@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/edr-platform/server/internal/updater"
 	"github.com/gin-gonic/gin"
 )
 
@@ -26,16 +27,22 @@ func NewDownloadHandler(binDir string) *DownloadHandler {
 // allowedVariants are the build variants that may be requested. A variant names
 // a differently-compiled build of the same version, not a different version:
 //
-//	""      default build (telemetry only)
-//	"ebpf"  edr-agent-linux-amd64-ebpf — eBPF/LSM exec prevention, tamper
-//	        protection and credential-access auditing compiled in
-//	"esf"   edr-agent-darwin-<arch>-esf — Apple Endpoint Security Framework
-//	        collector (and AUTH_EXEC prevention with the approved entitlement)
+//	""            default build (telemetry only)
+//	"ebpf"        edr-agent-linux-amd64-ebpf — eBPF/LSM exec prevention, tamper
+//	              protection and credential-access auditing compiled in
+//	"prevention"  edr-agent-windows-amd64-prevention.exe — the same three
+//	              capabilities via the KizashiPrevention kernel driver.
+//	              **ドライバがロードされていなければ既定ビルドと同じ挙動**に
+//	              なる（現状ロードできるのは testsigning ホストのみ。本番署名は
+//	              調達待ち）。届いた端末でそれが分かるよう、ハートビートの
+//	              protection.Reason に "driver not loaded" が載る。
+//	"esf"         edr-agent-darwin-<arch>-esf — Apple Endpoint Security Framework
+//	              collector (and AUTH_EXEC prevention with the approved entitlement)
 //
 // It is an allowlist rather than a sanitised passthrough because the value
 // lands in a filename; anything outside this set is rejected before it can
 // reach the filesystem.
-var allowedVariants = map[string]bool{"": true, "ebpf": true, "esf": true}
+var allowedVariants = map[string]bool{"": true, "ebpf": true, "prevention": true, "esf": true}
 
 // binaryFilename returns the filename and full path for the requested binary.
 // binary is "agent" or "watchdog"; platform is "linux"/"windows"/"darwin"; arch
@@ -186,4 +193,39 @@ func computeOrReadSHA256(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ─── 署名付きリリースマニフェスト ────────────────────────────────────────
+//
+// エージェントは更新前に release.json と release.json.sig を取得し、ベンダ公開鍵で
+// 署名を検証してから、その一覧の SHA-256 とバイナリを突き合わせる。サーバは
+// **署名しない**——秘密鍵はここには無く、`cmd/releasegen` がオフラインで付ける
+// （台帳 P1-9 / docs/ops/リリース署名手順.md）。
+//
+// ファイル名は固定なので、ここに経路が混ざる余地は無い。
+
+// GET /api/v1/agents/release-manifest
+// GET /api/v1/agents/release-manifest.sig
+func (h *DownloadHandler) GetReleaseManifest(c *gin.Context) {
+	h.serveReleaseFile(c, updater.ReleaseManifestName, "application/json")
+}
+
+func (h *DownloadHandler) GetReleaseManifestSignature(c *gin.Context) {
+	h.serveReleaseFile(c, updater.ReleaseManifestSigName, "text/plain; charset=utf-8")
+}
+
+func (h *DownloadHandler) serveReleaseFile(c *gin.Context, name, contentType string) {
+	path := filepath.Join(h.binDir, name)
+	if _, err := os.Stat(path); err != nil {
+		// 404 の意味は「この配布元は署名付き配布に対応していない、または署名前」。
+		// エージェントはこれを見て更新を中止する（チェックサムへは退避しない）。
+		c.JSON(http.StatusNotFound, gin.H{
+			"error": "release manifest not available",
+			"hint":  "cmd/releasegen で release.json を生成し、オフラインの鍵で署名してください",
+		})
+		return
+	}
+	c.Header("Cache-Control", "no-cache")
+	c.File(path)
+	c.Header("Content-Type", contentType)
 }

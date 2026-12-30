@@ -75,7 +75,8 @@ describe('取得失敗の画面表示', () => {
     const converted = fetching.filter(p => /<(Page)?DataUnavailable\b/.test(readFileSync(p, 'utf8')))
     const unconverted = fetching.length - converted.length
 
-    expect(ratchetProblem(unconverted, UNCONVERTED_PAGE_CEILING)).toBeNull()
+    const problem = ratchetProblem(unconverted, UNCONVERTED_PAGE_CEILING)
+    expect(problem, problem ?? '').toBeNull()
   })
 
   // ラチェットの判定そのもの。実測が上限とちょうど一致している通常状態では

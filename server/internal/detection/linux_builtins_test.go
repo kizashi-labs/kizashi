@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/edr-platform/server/internal/srcscan"
 )
 
 // TestLinuxBuiltins verifies the Linux detection-content additions (④ Linux
@@ -268,7 +270,7 @@ func TestT1552_003_RuleInventory(t *testing.T) {
 		t.Fatalf("migration 430 が読めない: %v", err)
 	}
 	for title := range wantDisabled {
-		if !strings.Contains(string(mig), "WHERE name = '"+title+"';") {
+		if !strings.Contains(srcscan.Code(mig), "WHERE name = '"+title+"';") {
 			t.Errorf("migration 430 が %q を無効化していない——"+
 				"統合したつもりで 2 本目が生きたままになっている", title)
 		}

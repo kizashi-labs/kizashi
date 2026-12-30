@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/edr-platform/server/internal/agentstatus"
 )
 
 // AssetCriticalityScorer periodically derives a 0-100 criticality score for each
@@ -75,21 +77,42 @@ func (s *AssetCriticalityScorer) calculate(ctx context.Context) {
 	// Gather per-agent signals in one pass. Alert severity is on the 1-10 scale
 	// (critical >= 9); vulnerability severity is a text label.
 	rows, err := s.pool.Query(ctx, `
+		-- ★**alerts と vulnerabilities を同じ FROM に LEFT JOIN しないこと。**
+		-- 両方とも端末に対して多なので同じ agent_id で掛け合わさり、端末ごとに
+		-- 「アラート数 × 脆弱性数」の行が出る。件数は相手の行数ぶん水増しされ、
+		-- 遅さは桁で変わる（検証 EC2 の実測: 掛け算のまま 120 秒で打ち切り、
+		-- 分けて集計すると 107ms。実数は 1 台で 682,078 × 664 = 4.5 億行）。
+		WITH alert_counts AS (
+			-- 'closed' は incidents の語彙で、alerts.status の CHECK
+			-- (open|investigating|resolved|false_positive|auto_resolved) には無い。
+			-- 除外したかったのは自動クローズ分なので 'auto_resolved'。以前の綴りでは
+			-- この枝が一度も一致せず、自動解決済みのクリティカルアラートが
+			-- 資産重要度スコアを押し上げ続けていた。
+			SELECT agent_id, COUNT(*) AS crit_alerts
+			FROM alerts
+			WHERE severity >= 9
+			  AND status NOT IN ('resolved','false_positive','auto_resolved')
+			GROUP BY agent_id
+		), vuln_counts AS (
+			SELECT agent_id,
+			       COUNT(*) FILTER (WHERE severity = 'critical') AS crit_vulns,
+			       COUNT(*) FILTER (WHERE severity = 'high')     AS high_vulns
+			FROM vulnerabilities
+			WHERE status = 'open'
+			GROUP BY agent_id
+		)
 		SELECT a.id::text,
 		       COALESCE(a.tags, '{}'),
-		       -- 'closed' は incidents の語彙で、alerts.status の CHECK
-		       -- (open|investigating|resolved|false_positive|auto_resolved) には無い。
-		       -- 除外したかったのは自動クローズ分なので 'auto_resolved'。以前の綴りでは
-		       -- この枝が一度も一致せず、自動解決済みのクリティカルアラートが
-		       -- 資産重要度スコアを押し上げ続けていた。
-		       COUNT(al.id) FILTER (WHERE al.severity >= 9
-		           AND al.status NOT IN ('resolved','false_positive','auto_resolved')) AS crit_alerts,
-		       COUNT(v.id)  FILTER (WHERE v.severity = 'critical' AND v.status = 'open') AS crit_vulns,
-		       COUNT(v.id)  FILTER (WHERE v.severity = 'high'     AND v.status = 'open') AS high_vulns
+		       COALESCE(ac.crit_alerts,0) AS crit_alerts,
+		       COALESCE(vc.crit_vulns,0)  AS crit_vulns,
+		       COALESCE(vc.high_vulns,0)  AS high_vulns
 		FROM agents a
-		LEFT JOIN alerts al          ON al.agent_id = a.id
-		LEFT JOIN vulnerabilities v  ON v.agent_id = a.id
-		GROUP BY a.id, a.tags`)
+		LEFT JOIN alert_counts ac ON ac.agent_id = a.id
+		LEFT JOIN vuln_counts  vc ON vc.agent_id = a.id
+		-- ★退役端末の重要度を**書き込まない**。ここは計算して
+		-- asset_criticality_scores に残す側なので、絞らないと退役端末の
+		-- 行が表に残り、あとから読む画面がそれを拾う。
+		WHERE a.`+agentstatus.NotGoneSQL)
 	if err != nil {
 		fail(ctx, err, "資産重要度スコア: エージェント集計に失敗")
 		return

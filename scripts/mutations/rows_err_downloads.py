@@ -42,6 +42,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from mutate import Harness  # noqa: E402
+from _anchors import raise_ceiling  # noqa: E402
 
 AE = 'server/internal/api/handlers/audit_export_handler.go'
 AS = 'server/internal/api/handlers/audit_sign_handler.go'
@@ -116,10 +117,15 @@ CASES = [
      '報告しているかを見ずに continue を外す（**元の状態。174 箇所が数から消えます**）'),
     (A, '\t\tif s.discarded {\n\t\t\tdiscards[key] = true\n\t\t}', '\t\tif false {\n\t\t\tdiscards[key] = true\n\t\t}',
      '捨てている関数も「報告している」に数える'),
-    (A, '\tanswerContinueCeiling = 75', '\tanswerContinueCeiling = 1000',
-     'continue の上限を実測から引き離す'),
-    (A, '\tconst continueOutsideRowsErr = 88', '\tconst continueOutsideRowsErr = 1000',
-     '外に出た continue の数を実測から引き離す'),
+    # 錨は値ではなく変数名（raise_ceiling が現在値を木から読む）。
+    # **値をリテラルで書く形は、上限が動くたびに静かに壊れる。**
+    # 実際ここは 2026-09-12 に壊れた —— 内部脅威検知に行走査を 2 本足して
+    # 74 → 76 / 87 → 89 に動かしたとき、この 2 件が当たらなくなった。
+    # 同じ注意は server_answer.py の冒頭に既に書いてあり、ここが直し漏れ。
+    raise_ceiling(A, 'answerContinueCeiling', 1000)
+    + ('continue の上限を実測から引き離す',),
+    raise_ceiling(A, 'continueOutsideRowsErr', 1000)
+    + ('外に出た continue の数を実測から引き離す',),
 ]
 
 # ── 146 箇所を「そのハンドラ自身の答え方」に揃えた分 ─────────────────

@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/edr-platform/server/internal/srcscan"
 )
 
 // Migration 379 drops ioc_type, enabled and threat_level, and threat_level is
@@ -38,7 +40,7 @@ func TestMigration379CarriesThreatLevelAcross(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read migration: %v", err)
 	}
-	migration := string(sqlBytes)
+	migration := srcscan.Code(sqlBytes)
 	if !strings.Contains(migration, "threat_level") {
 		t.Fatal("migration 379 no longer mentions threat_level — this test is checking nothing")
 	}

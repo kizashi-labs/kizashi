@@ -150,6 +150,8 @@ type Gatekeeper struct {
 
 	// unattendedEnabled mirrors AUTO_RESPONSE_ENABLED. 手動隔離には効かない。
 	unattendedEnabled bool
+	// unattendedSwitch は運用者のスイッチ。切る方向にだけ効く（Config 参照）。
+	unattendedSwitch func() (bool, bool)
 
 	// exempt mirrors AUTO_ISOLATE_EXEMPT. 手動隔離には効かない。
 	exempt []string
@@ -161,6 +163,21 @@ type Gatekeeper struct {
 type Config struct {
 	// UnattendedEnabled は AUTO_RESPONSE_ENABLED。false なら無人経路の隔離を全て止める。
 	UnattendedEnabled bool
+	// UnattendedSwitch は運用者のスイッチ（settings 表の auto_response_enabled。
+	// 画面の「自動応答」）を読む。nil なら配備の既定（UnattendedEnabled）だけで決まる。
+	//
+	// ★★切る方向にだけ効く。`UnattendedEnabled && (!known || enabled)` で判定する。
+	// 逆（画面から入れ直せる）にしてはいけない —— `AUTO_RESPONSE_ENABLED=false` は
+	// 配備の意思で、**意図して自動隔離を止めてある箱が実在する**
+	// （`docker-compose.demo.yml`、`.github/workflows/fp-soak.yml`、
+	// `deploy/.env.prod.example`）。画面の一押しでそこに自動隔離が戻ると、
+	// デモ環境や誤検知の計測が端末を落とし始める。
+	//
+	// ★返り値の `known` は「読めたか」。読めなかったときに false（＝止める）を
+	// 返してはいけない: DB が一瞬読めないだけで**保護が黙って止まる**。
+	// 読めなければ配備の既定のまま動き、読み手が WARN を出す
+	// （「読めなかった」を「off と言われた」にしない。台帳 P5-40 と同じ規則）。
+	UnattendedSwitch func() (enabled bool, known bool)
 	// Cooldown は同じ端末を再隔離するまでの最短間隔。0 で既定値。
 	Cooldown time.Duration
 	// HourlyBudget は 1 時間あたりに隔離を許す台数。0 で既定値。
@@ -223,6 +240,7 @@ func New(commands CommandSender, actions ActionRecorder, cfg Config) *Gatekeeper
 		actions:           actions,
 		guard:             newGuard(cfg.Cooldown, cfg.HourlyBudget, cfg.DryRun),
 		unattendedEnabled: cfg.UnattendedEnabled,
+		unattendedSwitch:  cfg.UnattendedSwitch,
 		exempt:            cfg.Exempt,
 		hostnameFor:       cfg.HostnameResolver,
 	}
@@ -253,6 +271,15 @@ func (g *Gatekeeper) Isolate(ctx context.Context, req Request) (Result, error) {
 		if !g.unattendedEnabled {
 			return g.suppress(ctx, req, OutcomeDisabled,
 				"AUTO_RESPONSE_ENABLED=false のため無人隔離は行いません"), nil
+		}
+		// ★運用者のスイッチ（settings 表の auto_response_enabled。画面の
+		// 「自動応答」）。配備の既定を**切る方向にだけ**効く —— 詳しくは
+		// Config.UnattendedSwitch。
+		if g.unattendedSwitch != nil {
+			if enabled, known := g.unattendedSwitch(); known && !enabled {
+				return g.suppress(ctx, req, OutcomeDisabled,
+					"設定の auto_response_enabled=false のため無人隔離は行いません（画面の「自動応答」）"), nil
+			}
 		}
 		// 除外は安全弁より前に見る。冷却期間や時間あたり上限は「今は駄目」だが、
 		// 除外は「この端末は対象にしない」であって、枠が空いていても覆らない。

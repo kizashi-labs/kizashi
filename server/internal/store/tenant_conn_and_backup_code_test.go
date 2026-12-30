@@ -11,6 +11,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/edr-platform/server/internal/srcscan"
 )
 
 // **絞り込めない接続を配らないこと、復旧コードが一度しか使えないこと。**
@@ -362,7 +364,7 @@ func TestTouchSessionUsesTheCallersContext(t *testing.T) {
 			"**`ctx` を受け取っているのに使わないと、要求が打ち切られても" +
 			"走り続け、テナントの設定も乗りません**")
 	}
-	if !strings.Contains(string(src), "func (s *LiveResponseStore) TouchSession(ctx context.Context, token string) error") {
+	if !strings.Contains(srcscan.Code(src), "func (s *LiveResponseStore) TouchSession(ctx context.Context, token string) error") {
 		t.Error("`TouchSession` の形が変わっています。**名前や引数が" +
 			"変わったなら、この検査も追ってください**")
 	}

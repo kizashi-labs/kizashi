@@ -61,14 +61,27 @@ func TestOnlyFailedSensorsReportFailed(t *testing.T) {
 	}
 }
 
-// 何も登録されていなければ、これまで通り「未報告」であること。
+// 何も登録されていなければ "ok" を返すこと（"" でも "off" でもない）。
 //
-// **健全な Windows / macOS の端末は、いまも何も登録しません。**
-// ここが "off" に変わると、ポーリング系が元気に動いている端末まで
-// 「何も集めていない」と読めます。
-func TestNothingRegisteredIsStillUnreported(t *testing.T) {
-	if got := aggregate(map[string]SensorState{}); got != "" {
-		t.Errorf("aggregate = %q, want 空", got)
+// **"" だとサーバの failed が永久に残る。** サーバは空を「未報告」として
+// 読み飛ばすので、一度 failed を送った Windows 端末は直っても赤のまま
+// だった（P1-22 項目 6、2026-11-16）。"off" は「何も集めていない」と読める
+// ので使わない。
+func TestNothingRegisteredReportsOK(t *testing.T) {
+	if got := aggregate(map[string]SensorState{}); got != ModeOK {
+		t.Errorf("aggregate = %q, want %q", got, ModeOK)
+	}
+}
+
+// 失敗が消えたら、送る値が failed から ok に戻ること。
+func TestFailedThenForgottenReportsOK(t *testing.T) {
+	Set("memscan", ModeFailed, "x")
+	if got := Aggregate(); got != ModeFailed {
+		t.Fatalf("Aggregate = %q, want %q", got, ModeFailed)
+	}
+	Forget("memscan")
+	if got := Aggregate(); got != ModeOK {
+		t.Errorf("Forget の後 Aggregate = %q, want %q（サーバの赤が消えない）", got, ModeOK)
 	}
 }
 

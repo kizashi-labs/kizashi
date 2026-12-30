@@ -19,13 +19,15 @@ import (
 
 func TestEventTypeString(t *testing.T) {
 	cases := map[v1.EventType]string{
-		v1.EventType_EVENT_TYPE_PROCESS:     "process",
-		v1.EventType_EVENT_TYPE_FILE:        "file",
-		v1.EventType_EVENT_TYPE_NETWORK:     "network",
-		v1.EventType_EVENT_TYPE_DNS:         "dns",
-		v1.EventType_EVENT_TYPE_REGISTRY:    "registry",
-		v1.EventType_EVENT_TYPE_AUTH:        "auth",
-		v1.EventType_EVENT_TYPE_UNSPECIFIED: "",
+		v1.EventType_EVENT_TYPE_PROCESS: "process",
+		v1.EventType_EVENT_TYPE_FILE:    "file",
+		v1.EventType_EVENT_TYPE_NETWORK: "network",
+		// 接続の終わり。network と同じ種別にすると、1 接続 1 件で数える検知が二重に数える。
+		v1.EventType_EVENT_TYPE_NETWORK_CLOSE: "network_close",
+		v1.EventType_EVENT_TYPE_DNS:           "dns",
+		v1.EventType_EVENT_TYPE_REGISTRY:      "registry",
+		v1.EventType_EVENT_TYPE_AUTH:          "auth",
+		v1.EventType_EVENT_TYPE_UNSPECIFIED:   "",
 	}
 	for in, want := range cases {
 		if got := eventTypeString(in); got != want {
@@ -190,6 +192,39 @@ func TestNormalize_NetworkDirection(t *testing.T) {
 	}
 }
 
+// 接続の終わりは始まりと同じ鍵で通信量を運び、state が CLOSED になる。
+// 通信量が載るのはこちらだけ（agent は始まりに 0 を書く）。
+func TestNormalize_NetworkClose(t *testing.T) {
+	evt := &v1.Event{
+		Type: v1.EventType_EVENT_TYPE_NETWORK_CLOSE,
+		Payload: &v1.Event_Network{Network: &v1.NetworkEvent{
+			SrcIp: "10.0.4.192", SrcPort: 51514, DstIp: "52.95.110.1", DstPort: 443,
+			Protocol: "tcp", BytesSent: 1000, BytesRecv: 2500, Pid: 42, ProcessName: "curl",
+			DurationMs: 1500,
+		}},
+	}
+	m := unmarshal(t, normalizeEventData(evt))
+	if m["state"] != "CLOSED" {
+		t.Errorf("state = %v, want CLOSED", m["state"])
+	}
+	if m["bytes_sent"] != float64(1000) || m["bytes_recv"] != float64(2500) {
+		t.Errorf("通信量 = %v / %v, want 1000 / 2500", m["bytes_sent"], m["bytes_recv"])
+	}
+	if m["duration_ms"] != float64(1500) {
+		t.Errorf("duration_ms = %v, want 1500（持ち出し検知が窓へ配分するのに要る）", m["duration_ms"])
+	}
+	if m["dst_ip"] != "52.95.110.1" || m["process_name"] != "curl" {
+		t.Errorf("宛先・プロセスが落ちています: %v", m)
+	}
+	connect := &v1.Event{
+		Type:    v1.EventType_EVENT_TYPE_NETWORK,
+		Payload: &v1.Event_Network{Network: &v1.NetworkEvent{DstIp: "52.95.110.1"}},
+	}
+	if s := unmarshal(t, normalizeEventData(connect))["state"]; s != "ESTABLISHED" {
+		t.Errorf("始まりの state = %v, want ESTABLISHED", s)
+	}
+}
+
 func TestNormalize_DNS(t *testing.T) {
 	evt := &v1.Event{
 		Type:    v1.EventType_EVENT_TYPE_DNS,
@@ -348,6 +383,55 @@ func TestNormalize_ProcessEnv(t *testing.T) {
 	}
 }
 
+// 祖先の系統は、配列と**結合した文字列**の両方で届くこと。
+//
+// Sigma が `AncestorImages|contains` で見るのは結合形で、配列は画面と調査の
+// ためのもの。片方だけだと、**エージェントは載せているのにルールから見えない**
+// （あるいはその逆）という形になる。イベントを覗くと値は入っているので、
+// 原因がルールの外にあると気づきにくい。
+func TestNormalize_ProcessAncestry(t *testing.T) {
+	const ssm = "/var/lib/amazon/ssm/i-0582/document/orchestration/247a/PatchLinux/_script.sh"
+	evt := &v1.Event{
+		Type: v1.EventType_EVENT_TYPE_PROCESS,
+		Payload: &v1.Event_Process{Process: &v1.ProcessEvent{
+			ProcessName:    "curl",
+			ParentImage:    "/bin/sh",
+			AncestorImages: []string{"/bin/sh", "/usr/bin/python3", ssm},
+		}},
+	}
+	m := unmarshal(t, normalizeEventData(evt))
+
+	joined, _ := m["ancestry"].(string)
+	if !strings.Contains(joined, ssm) {
+		t.Errorf("結合形 ancestry に系統が入っていません: %q", joined)
+	}
+	arr, ok := m["ancestor_images"].([]interface{})
+	if !ok || len(arr) != 3 {
+		t.Errorf("配列 ancestor_images が届いていません: %+v", m["ancestor_images"])
+	}
+	// **親だけでは SSM に届かない**というのがこの項目の存在理由。
+	if strings.Contains(m["parent_image"].(string), "/var/lib/amazon/ssm/") {
+		t.Error("親そのものが SSM です。この検査の前提 (3 段上) が崩れています")
+	}
+}
+
+// 系統が空なら書かない。「取れなかった」と「空だった」を混ぜない。
+func TestNormalize_ProcessAncestryAbsent(t *testing.T) {
+	evt := &v1.Event{
+		Type: v1.EventType_EVENT_TYPE_PROCESS,
+		Payload: &v1.Event_Process{Process: &v1.ProcessEvent{
+			ProcessName: "curl",
+		}},
+	}
+	m := unmarshal(t, normalizeEventData(evt))
+	if _, ok := m["ancestry"]; ok {
+		t.Error("系統が空なのに ancestry を書いています")
+	}
+	if _, ok := m["ancestor_images"]; ok {
+		t.Error("系統が空なのに ancestor_images を書いています")
+	}
+}
+
 func TestNormalize_FIMChangeID(t *testing.T) {
 	// FIM events encode their payload in the ID field as "fim_change:<uuid>:<json>".
 	evt := &v1.Event{
@@ -456,5 +540,50 @@ func TestNormalize_AuthEventIDAbsentWhenUnset(t *testing.T) {
 	m := unmarshal(t, normalizeEventData(evt))
 	if _, ok := m["event_id"]; ok {
 		t.Errorf("event_id should be absent when unset, got %v", m["event_id"])
+	}
+}
+
+// 読み込んだ側のプロセスの実体（1.4.52 からの agent）は process_image_path に出す。
+// 空なら鍵ごと出さない —— 空文字で出すと検知側の「Image が無ければ process_name から
+// 組み立てる」が止まり、1.4.51 以前の agent の image_load は Image を失う。
+func TestNormalize_ImageLoadProcessImagePath(t *testing.T) {
+	mk := func(p string) map[string]interface{} {
+		return unmarshal(t, normalizeEventData(&v1.Event{
+			Type: v1.EventType_EVENT_TYPE_IMAGE_LOAD,
+			Payload: &v1.Event_ImageLoad{ImageLoad: &v1.ImageLoadEvent{
+				ImagePath:        "C:/ProgramData/Microsoft/Windows Defender/Platform/4.18.26100.4-0/MpClient.dll",
+				ProcessName:      "MpCmdRun.exe",
+				ProcessImagePath: p,
+			}},
+		}))
+	}
+	const full = "C:/ProgramData/Microsoft/Windows Defender/Platform/4.18.26100.4-0/MpCmdRun.exe"
+	if got := mk(full)["process_image_path"]; got != full {
+		t.Errorf("process_image_path = %v, want %q", got, full)
+	}
+	if _, ok := mk("")["process_image_path"]; ok {
+		t.Error("空の process_image_path を鍵ごと出した（古い agent の Image の組み立てが止まる）")
+	}
+}
+
+// 作業ディレクトリ（P4-38）。値があれば current_directory に載り、空なら**欄ごと
+// 出さない** —— 空文字で出すと Sigma の `CurrentDirectory: null`（欄が無い）に
+// 当たらず、LOLBIN Execution From Abnormal Drive の除外が外れて鳴る。
+func TestNormalize_ProcessCurrentDirectory(t *testing.T) {
+	withDir := &v1.Event{
+		Type: v1.EventType_EVENT_TYPE_PROCESS,
+		Payload: &v1.Event_Process{Process: &v1.ProcessEvent{
+			ProcessName: "rundll32.exe", CurrentDirectory: `E:\`,
+		}},
+	}
+	if got := unmarshal(t, normalizeEventData(withDir))["current_directory"]; got != `E:\` {
+		t.Errorf("current_directory = %v, want E:\\", got)
+	}
+	without := &v1.Event{
+		Type:    v1.EventType_EVENT_TYPE_PROCESS,
+		Payload: &v1.Event_Process{Process: &v1.ProcessEvent{ProcessName: "rundll32.exe"}},
+	}
+	if v, ok := unmarshal(t, normalizeEventData(without))["current_directory"]; ok {
+		t.Errorf("current_directory must be absent when the agent sent none, got %q", v)
 	}
 }

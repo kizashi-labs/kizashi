@@ -61,13 +61,13 @@ public edition, so no monetary reward can be offered.
 **In scope** — anything in this repository: the agent, the server services, the web
 console, the SDKs, the detection rules, and the deployment manifests.
 
+The Linux eBPF LSM hooks are in scope. They ship in the `-ebpf` agent variant, where
+they start in audit (fail-open) mode.
+
 **Out of scope**
 
-- The unverified kernel-level prevention proof of concept (the Windows WDK driver under
-  `agent/driver/windows/prevention/` and the eBPF LSM hooks). These are published as
-  research artifacts, are not wired into production builds, and are known to be
-  unhardened. Reports that they can be bypassed or crashed are expected, not
-  vulnerabilities.
+- The Windows kernel prevention driver under `agent/driver/windows/prevention/`. It is
+  an unverified proof of concept, is not shipped, and is known to be unhardened.
 - Missing hardening in an operator's own deployment (weak `JWT_SECRET`, database
   exposed to the internet, running the console over plain HTTP)
 - Detection evasion. A rule failing to catch a technique is a detection gap — please

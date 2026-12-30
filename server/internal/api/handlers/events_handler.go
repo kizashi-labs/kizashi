@@ -3,14 +3,18 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -68,8 +72,10 @@ func (h *EventHandler) List(c *gin.Context) {
 	agentID := c.Query("agent_id")
 	eventType := c.Query("type")
 	search := c.Query("search")
-	fromStr := c.Query("from")
-	toStr := c.Query("to")
+	from, to, ok := timeRangeParams(c)
+	if !ok {
+		return
+	}
 	limit := perPage
 	offset := (page - 1) * perPage
 
@@ -92,19 +98,15 @@ func (h *EventHandler) List(c *gin.Context) {
 		args = append(args, "%"+search+"%")
 		i++
 	}
-	if fromStr != "" {
-		if t, err := time.Parse(time.RFC3339, fromStr); err == nil {
-			conditions = append(conditions, fmt.Sprintf("time >= $%d", i))
-			args = append(args, t)
-			i++
-		}
+	if from != nil {
+		conditions = append(conditions, fmt.Sprintf("time >= $%d", i))
+		args = append(args, *from)
+		i++
 	}
-	if toStr != "" {
-		if t, err := time.Parse(time.RFC3339, toStr); err == nil {
-			conditions = append(conditions, fmt.Sprintf("time <= $%d", i))
-			args = append(args, t)
-			i++
-		}
+	if to != nil {
+		conditions = append(conditions, fmt.Sprintf("time <= $%d", i))
+		args = append(args, *to)
+		i++
 	}
 
 	where := ""
@@ -174,21 +176,38 @@ func (h *EventHandler) List(c *gin.Context) {
 }
 
 // Get returns a single event by ID.
-// GET /api/v1/events/:id
+// GET /api/v1/events/:id?time=2026-12-21T00:31:22Z
+//
+// time は一覧が返す timestamp。付けないと全期間を探すことになる（eventTimeBounds）。
 func (h *EventHandler) Get(c *gin.Context) {
 	id := c.Param("id")
-	ctx := c.Request.Context()
+	if !isValidUUID(id) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "イベントの ID が正しくありません"})
+		return
+	}
+	from, to, ok := eventTimeBounds(c)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), eventByIDTimeout)
+	defer cancel()
 
 	var agentID, eventType string
 	var rawData []byte
 	var ts time.Time
 
-	err := h.Pool.QueryRow(ctx,
-		"SELECT event_id, agent_id, event_type, raw_data, time FROM events WHERE event_id = $1",
-		id,
+	err := h.Pool.QueryRow(ctx, `
+		SELECT event_id, agent_id, event_type, raw_data, time FROM events
+		WHERE event_id = $1::uuid AND time >= $2 AND time <= $3`,
+		id, from, to,
 	).Scan(&id, &agentID, &eventType, &rawData, &ts)
-	if err != nil {
+	if errors.Is(err, pgx.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "イベントが見つかりません"})
+		return
+	}
+	if err != nil {
+		// 読めなかったことを「見つからない」と答えない。
+		eventByIDFailure(c, ctx, err)
 		return
 	}
 
@@ -196,8 +215,9 @@ func (h *EventHandler) Get(c *gin.Context) {
 		"id":         id,
 		"agent_id":   agentID,
 		"event_type": eventType,
-		"raw_data":   rawData,
-		"timestamp":  ts,
+		// []byte のまま渡すと base64 の文字列になる。一覧と同じ形で返す。
+		"raw_data":  json.RawMessage(rawData),
+		"timestamp": ts,
 	})
 }
 
@@ -315,54 +335,99 @@ func (h *EventHandler) Search(c *gin.Context) {
 	})
 }
 
+// timelineWindow は interval から、バケット幅（PostgreSQL の interval）と
+// 既定で遡る期間を返す。
+//
+// 以前は期間で絞っておらず、events の全 chunk を集計してから
+// `ORDER BY bucket DESC LIMIT 100` で捨てていた。検証 EC2（2026-11-24）では
+// interval=1h が 1 分 33 秒かかり、失敗を 200 の空配列で返していたので、
+// 直近 1 時間に 2 万件あるのに画面は「データなし」だった。
+// 期間は遡るほど遅い。検証 EC2（2026-11-24、EXPLAIN ANALYZE）の実測は
+// 2 時間 74ms / 24 時間 1.8s / 7 日 3.1s / 30 日 42s だったので、最長を 7 日に
+// してある（1d はバケット 7 本）。
+func timelineWindow(interval string) (bucket string, window time.Duration) {
+	switch interval {
+	case "5m":
+		return "5 minutes", 2 * time.Hour
+	case "15m":
+		return "15 minutes", 6 * time.Hour
+	case "6h":
+		return "6 hours", 7 * 24 * time.Hour
+	case "1d":
+		return "1 day", 7 * 24 * time.Hour
+	default: // "1h"
+		return "1 hour", 24 * time.Hour
+	}
+}
+
+// maxTimelineRows はバケット × event_type の行数の上限。期間で絞ってあるので
+// 通常は数百行（30 バケット × 十数種）で、これは保険。
+const maxTimelineRows = 2000
+
 // Timeline returns time-bucketed event counts.
-// GET /api/v1/events/timeline?agent_id=xxx&interval=1h&from=...&to=...
+// GET /api/v1/events/timeline?agent_id=xxx&interval=1h&from=...&to=...&utc_offset_min=540
+//
+// from / to（RFC3339）を省くと、interval ごとの既定の期間（timelineWindow）を
+// 現在から遡る。
 func (h *EventHandler) Timeline(c *gin.Context) {
 	agentID := c.Query("agent_id")
 	interval := c.DefaultQuery("interval", "1h")
+	pgInterval, window := timelineWindow(interval)
+
+	to := time.Now().UTC()
+	if v := c.Query("to"); v != "" {
+		t, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "to は RFC3339 で指定してください"})
+			return
+		}
+		to = t
+	}
+	from := to.Add(-window)
+	if v := c.Query("from"); v != "" {
+		t, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "from は RFC3339 で指定してください"})
+			return
+		}
+		from = t
+	}
+
+	// utc_offset_min は閲覧者の UTC からのずれ（東が正、JST は 540）。
+	// バケットの境目を閲覧者の時刻の正時・0 時にそろえる。省くと UTC の正時で
+	// 切るので、UTC+5:30 のような端数のある地域では、画面が「16 時」と出す
+	// バケットに 16:30 以降の件数が入っていた。
+	utcOffsetMin := 0
+	if v := c.Query("utc_offset_min"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < -14*60 || n > 14*60 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "utc_offset_min は -840〜840 の整数で指定してください"})
+			return
+		}
+		utcOffsetMin = n
+	}
 
 	ctx := c.Request.Context()
 
-	var where string
-	var args []interface{}
-	if agentID != "" {
-		where = "WHERE agent_id = $1"
-		args = append(args, agentID)
+	// 事前集計（events_timeline_hourly、migration 569）を使えるかを決める。
+	// 使えないときは実値だけで窓を丸ごと読む —— 答えは同じで遅いだけ。
+	plan := uebaCAGGPlan{WindowStart: from}
+	if timelineCAGGEligible(pgInterval, utcOffsetMin, c.Query("from") != "" || c.Query("to") != "") {
+		wm, oldest, werr := timelineCAGGWatermark(ctx, h.Pool)
+		if werr != nil {
+			// 読めないことを黙って消さない。遅くなるだけなので実値へ落ちる。
+			slog.Warn("events timeline: 事前集計の端を読めないので実値だけで数えます", "error", werr)
+		} else {
+			plan = uebaMakeCAGGPlan(wm, oldest, true, to, from)
+		}
 	}
 
-	// Map interval string to PostgreSQL interval
-	pgInterval := "1 hour"
-	switch interval {
-	case "5m":
-		pgInterval = "5 minutes"
-	case "15m":
-		pgInterval = "15 minutes"
-	case "1h":
-		pgInterval = "1 hour"
-	case "6h":
-		pgInterval = "6 hours"
-	case "1d":
-		pgInterval = "1 day"
-	}
-
-	query := `
-		SELECT
-			time_bucket($` + fmt.Sprintf("%d", len(args)+1) + `::interval, time) AS bucket,
-			COUNT(*) AS count,
-			event_type
-		FROM events ` + where + `
-		GROUP BY bucket, event_type
-		ORDER BY bucket DESC
-		LIMIT 100`
-
-	args = append(args, pgInterval)
+	query, args := timelineQuery(plan, pgInterval, from, to, utcOffsetMin, agentID)
 	rows, err := h.Pool.Query(ctx, query, args...)
 	if err != nil {
-		// Fallback for non-TimescaleDB environments
-		c.JSON(http.StatusOK, gin.H{
-			"data":     []interface{}{},
-			"interval": interval,
-		})
+		// 以前は 200 の空配列を返していたので、画面は失敗を「データなし」と
+		// 区別できなかった。
+		c.JSON(http.StatusInternalServerError, gin.H{"error": dbErrMsg(err)})
 		return
 	}
 	defer rows.Close()
@@ -373,7 +438,8 @@ func (h *EventHandler) Timeline(c *gin.Context) {
 		var count int64
 		var evType string
 		if err := rows.Scan(&bucket, &count, &evType); err != nil {
-			continue
+			c.JSON(http.StatusInternalServerError, gin.H{"error": dbErrMsg(err)})
+			return
 		}
 		buckets = append(buckets, map[string]interface{}{
 			"bucket":     bucket,
@@ -393,11 +459,13 @@ func (h *EventHandler) Timeline(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"data":     buckets,
 		"interval": interval,
+		"from":     from,
+		"to":       to,
 	})
 }
 
 // ListDNS returns paginated DNS query events.
-// GET /api/v1/events/dns?q=domain&suspicious=true&limit=50&offset=0
+// GET /api/v1/events/dns?q=domain&suspicious=true&agent_id=…&query_type=A&limit=50&offset=0
 func (h *EventHandler) ListDNS(c *gin.Context) {
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
 	offset, _ := strconv.Atoi(c.DefaultQuery("offset", "0"))
@@ -422,6 +490,26 @@ func (h *EventHandler) ListDNS(c *gin.Context) {
 	}
 	if suspicious {
 		conditions = append(conditions, "(raw_data->>'is_suspicious')::boolean = true")
+	}
+	// 端末・問い合わせ種別。DNS 画面は以前からこの 2 つを送っていたが、読んで
+	// いなかったので、絞ったつもりで全端末・全種別が返っていた（見直し B2）。
+	if agentID := c.Query("agent_id"); agentID != "" {
+		if _, err := uuid.Parse(agentID); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "agent_id は UUID で指定してください"})
+			return
+		}
+		conditions = append(conditions, fmt.Sprintf("agent_id = $%d::uuid", i))
+		args = append(args, agentID)
+		i++
+	}
+	if qt := c.Query("query_type"); qt != "" {
+		if len(qt) > 16 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "query_type が長すぎます"})
+			return
+		}
+		conditions = append(conditions, fmt.Sprintf("raw_data->>'query_type' = $%d", i))
+		args = append(args, strings.ToUpper(qt))
+		i++
 	}
 
 	where := "WHERE " + conditions[0]

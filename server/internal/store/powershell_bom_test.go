@@ -45,7 +45,21 @@ func TestPowerShellScriptsWithNonASCIIHaveBOM(t *testing.T) {
 		}
 		if info.IsDir() {
 			switch info.Name() {
-			case ".git", "node_modules", "vendor":
+			// **`.claude` は他のセッションの作業場所です。**
+			//
+			// `.claude/worktrees/<名前>/` に、同じリポジトリの別チェック
+			// アウトが並びます。ここを走査すると、**自分のブランチに無い
+			// ファイルで自分の検査が落ちます** —— 実測 (2026-09-05):
+			//
+			//   .claude/worktrees/xenodochial-swanson-444c4d/scripts/
+			//     add_sigma_rules.ps1 は非ASCII文字を含むのに UTF-8 BOM が…
+			//
+			// 直しようがない赤です。相手のブランチの中身は、こちらの
+			// コミットでは変えられません。CI はクリーンなチェックアウトな
+			// ので出ず、**手元でだけ、無関係な理由で赤くなります。**
+			//
+			// 無視される検査は、やがて消えます。
+			case ".git", ".claude", "node_modules", "vendor":
 				return filepath.SkipDir
 			}
 			return nil

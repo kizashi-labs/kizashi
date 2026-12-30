@@ -19,8 +19,8 @@ mTLS gRPC, evaluates it against Sigma rules, IOC indicators and statistical
 baselines, and shows the resulting alerts in the included web console.
 
 Everything runs on infrastructure you control, and **this edition opens no outbound
-connections at all** unless you configure your own SMTP server or OTLP collector —
-see [Outbound traffic](#outbound-traffic).
+connections by default** — only the ones you configure yourself. See
+[Outbound traffic](#outbound-traffic).
 
 | Component | Stack |
 |---|---|
@@ -48,12 +48,24 @@ cp .env.example .env
 Edit `.env` and set `POSTGRES_PASSWORD`, `JWT_SECRET` (32+ characters) and
 `ADMIN_PASSWORD`. Weak values such as `changeme` are rejected at startup on purpose.
 
+Also set these four, each to a different value. Start every value with a letter and use
+only letters and digits (for example `echo "n$(openssl rand -hex 32)"`):
+`NATS_API_PASSWORD`, `NATS_INGESTION_PASSWORD`, `NATS_DETECTION_PASSWORD`,
+`NATS_CLUSTER_PASSWORD`.
+
 ```bash
 docker compose up -d
 ```
 
-The console is at `http://localhost:3000`. Other ports: API `8080` (REST) / `9090`
-(gRPC), ingestion `9091`, detection `8083`, PostgreSQL `5432`, NATS `4222`.
+The console is at `http://localhost:3000`. Other ports: API `8080` (REST), ingestion
+`9091` (agent gRPC), PostgreSQL `5432`, NATS `4222`.
+
+**Only ingestion `9091` is reachable from other hosts.** Everything else is published on
+`127.0.0.1`. Agents and browsers on other hosts need the API and the console through a
+reverse proxy (443), or `API_BIND=0.0.0.0` / `FRONTEND_BIND=0.0.0.0` in `.env` if you
+rely on a firewall instead. Add your server's name to `INGESTION_TLS_HOSTS` as well.
+
+Upgrading an existing installation: read [CHANGELOG.md](CHANGELOG.md) first.
 
 Database migrations are applied automatically on API startup.
 
@@ -110,15 +122,20 @@ part of the commercial edition.
 Nothing you collect is ever uploaded — no telemetry, no alerts, no file contents,
 no usage analytics. **This edition makes no outbound connections by default.**
 
-The only connections it can open outwards are ones you configure yourself:
+The server only opens connections outwards that you configure yourself. The main ones:
 
 | What | Where to | Enable with |
 |---|---|---|
+| Notifications | the webhook you enter (Slack and others) | notification settings |
+| CVE lookup | `services.nvd.nist.gov` (sends software names) | `NVD_LOOKUP_ENABLED=true` |
+| Exploited-CVE list | `www.cisa.gov` | `KEV_SYNC_ENABLED=true` |
+| Ubuntu / RHEL fix status | `ubuntu.com`, `access.redhat.com` (sends CVE IDs) | `DISTRO_FIX_CHECK_ENABLED=true` |
+| Dark-web monitoring | see `.env.example` | `DARKWEB_MONITOR_ENABLED=true` |
 | Mail (password reset, email MFA) | your SMTP server | `SMTP_HOST` |
 | Tracing | your OTLP collector | `OTEL_EXPORTER_OTLP_ENDPOINT` |
 
-Threat-intel feed subscriptions, CVE lookups, file-reputation services and other
-external enrichment are part of the commercial edition.
+Threat-intel feed subscriptions, the vulnerability console, file-reputation services and
+other external enrichment are part of the commercial edition.
 
 ## Agent
 
@@ -254,6 +271,12 @@ cp .env.example .env
 `.env` に `POSTGRES_PASSWORD` / `JWT_SECRET`（32文字以上）/ `ADMIN_PASSWORD` を設定します。
 `changeme` のような値は起動時に意図的に拒否されます。
 
+次の 4 つも必須です。それぞれ別の値にしてください。英数字だけで、先頭は英字にします
+（例: `echo "n$(openssl rand -hex 32)"`）。
+
+`NATS_API_PASSWORD` / `NATS_INGESTION_PASSWORD` / `NATS_DETECTION_PASSWORD` /
+`NATS_CLUSTER_PASSWORD`
+
 ```bash
 docker compose up -d
 ```
@@ -263,19 +286,31 @@ docker compose up -d
 
 コンソールは `http://localhost:3000`。マイグレーションは API 起動時に自動適用されます。
 
+**ほかのホストから届くのは取り込み口の `9091` だけです。** API（8080）とコンソール（3000）は
+`127.0.0.1` にだけ公開します。ほかのホストの端末やブラウザから使うには、逆プロキシ（443）を
+置くか、ファイアウォールで守ったうえで `.env` に `API_BIND=0.0.0.0` /
+`FRONTEND_BIND=0.0.0.0` を書きます。`INGESTION_TLS_HOSTS` にはサーバの名前を足してください。
+
+**既に動かしている環境を更新するときは、先に [CHANGELOG.md](CHANGELOG.md) を読んでください。**
+
 ## 外部通信
 
 収集したものを送信することはありません（テレメトリ・アラート・ファイル内容・
 利用統計、いずれも送りません）。**この版は既定で外向きの接続を一切開きません。**
 
-開き得るのは、自分で設定した次の 2 つだけです。
+サーバが外へ接続するのは、自分で設定したものだけです。主なもの:
 
 | 内容 | 接続先 | 有効化 |
 |---|---|---|
+| 通知 | 自分で登録した Webhook（Slack など） | 通知の設定 |
+| CVE の照会 | `services.nvd.nist.gov`（ソフトウェア名を送る） | `NVD_LOOKUP_ENABLED=true` |
+| 悪用確認済み CVE の一覧 | `www.cisa.gov` | `KEV_SYNC_ENABLED=true` |
+| Ubuntu・RHEL の修正状況 | `ubuntu.com`・`access.redhat.com`（CVE ID を送る） | `DISTRO_FIX_CHECK_ENABLED=true` |
+| ダークウェブ監視 | `.env.example` を参照 | `DARKWEB_MONITOR_ENABLED=true` |
 | メール（パスワードリセット・メール MFA） | 自組織の SMTP | `SMTP_HOST` |
 | トレーシング | 自組織の OTLP コレクタ | `OTEL_EXPORTER_OTLP_ENDPOINT` |
 
-脅威インテリジェンスフィードの購読、CVE 照会、ファイル評価サービスなどの外部
+脅威インテリジェンスフィードの購読、脆弱性の管理画面、ファイル評価サービスなどの外部
 エンリッチメントは商用版の機能です。
 
 ## エージェントの配布

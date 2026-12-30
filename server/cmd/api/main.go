@@ -7,34 +7,44 @@ import (
 	"fmt"
 	tenantcrypto "github.com/edr-platform/server/internal/crypto"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/edr-platform/server/internal/agentdist"
 	"github.com/edr-platform/server/internal/api"
 	"github.com/edr-platform/server/internal/api/handlers"
 	"github.com/edr-platform/server/internal/auth"
 	"github.com/edr-platform/server/internal/behavioral"
 	"github.com/edr-platform/server/internal/cache"
+	"github.com/edr-platform/server/internal/cert"
 	edrconfig "github.com/edr-platform/server/internal/config"
 	"github.com/edr-platform/server/internal/correlation"
 	"github.com/edr-platform/server/internal/dedup"
 	"github.com/edr-platform/server/internal/detection"
 	"github.com/edr-platform/server/internal/email"
+	"github.com/edr-platform/server/internal/graceful"
 	"github.com/edr-platform/server/internal/isolation"
 	"github.com/edr-platform/server/internal/license"
 	"github.com/edr-platform/server/internal/metrics"
 	"github.com/edr-platform/server/internal/ml"
+	"github.com/edr-platform/server/internal/natsstream"
 	"github.com/edr-platform/server/internal/notification"
 	"github.com/edr-platform/server/internal/remediation"
+	"github.com/edr-platform/server/internal/rulefanout"
 	"github.com/edr-platform/server/internal/rulepack"
+	"github.com/edr-platform/server/internal/safego"
 	"github.com/edr-platform/server/internal/scheduler"
 	"github.com/edr-platform/server/internal/store"
 	"github.com/edr-platform/server/internal/telemetry"
 	"github.com/edr-platform/server/internal/tick"
+	"github.com/edr-platform/server/internal/wsbus"
 	"github.com/nats-io/nats.go"
 )
 
@@ -47,9 +57,20 @@ var (
 	Commit    = "unknown"
 )
 
+// 周期は `Register` と `NewTicker` の両方がこの 1 つを使います。
+const sessionCleanupInterval = 6 * time.Hour
+
 func main() {
+	// k8s / helm の migrate Job と initContainer が使う（migrate_cmd.go）。
+	if name := subcommand(os.Args); name != "" {
+		os.Exit(runSubcommand(name))
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// finalFlush は、ctx が切れたあとに後片付け（終了時の保存）をする背景の
+	// 仕事。main は DB を閉じる前にこれを待つ（graceful.ServeUntilDrained）。
+	var finalFlush sync.WaitGroup
 
 	// このプロセスの ctx は、**背景の仕事だけ**が使います。検知・相関・
 	// 保持削除・集計・通知はテナントを跨ぐので、全テナントを名乗ります。
@@ -123,6 +144,26 @@ func main() {
 	defer db.Close()
 	slog.Info("データベースに接続しました")
 
+	// **テナント分離が実際に効いているかを、起動時に確かめて出す。**
+	//
+	// 451/453/454/455 で方針は fail-closed になっているが、**スーパーユーザは
+	// RLS を無条件で素通りする。** 既定配備の `edr` はスーパーユーザなので、
+	// APP_DATABASE_URL を設定するまで方針は 1 行も効かない（台帳 P1-4 の「残」）。
+	// これまで、そのことはログにも画面にも出ていなかった —— P1-9 と同じ形。
+	// 接続プールの様子を Prometheus へ流す。2026-10-14 まで
+	// edr_db_pool_* の 3 本は宣言だけで、運用文書が案内しているのに
+	// 系列そのものが出ていなかった。
+	store.StartPoolMetrics(ctx, db)
+
+	if st := store.CheckTenantIsolation(ctx, db.Pool()); !st.Enforced() {
+		slog.Warn("テナント分離が効いていません",
+			"reason", st.Reason(), "role", st.Role,
+			"bypasses_rls", st.BypassesRLS, "forced_tables", st.ForcedTables)
+	} else {
+		slog.Info("テナント分離が効いています",
+			"role", st.Role, "forced_tables", st.ForcedTables)
+	}
+
 	// ─── Migrations ───────────────────────────────────────────
 	// Migrations require owner/DDL privileges, so they ALWAYS run via
 	// DATABASE_URL (the edr owner role) — never via the least-privilege
@@ -149,6 +190,11 @@ func main() {
 			}
 		}
 	}
+
+	// 取り込みサービス（migration 560）と検知エンジン（562）の専用 DB ロールに
+	// パスワードを付け、共有ボリュームへ置く。所有者の接続が要るので migration の
+	// 直後に行う。
+	provisionServiceRoles(ctx, dbURL, appDBURL, db)
 
 	// Say out loud, once, which build this is and how far the database schema has
 	// been taken. A deployment ran for days on an image whose migrations stopped 20+
@@ -242,7 +288,7 @@ func main() {
 	}
 
 	// ─── NATS ─────────────────────────────────────────────────
-	nc, err := nats.Connect(natsURL,
+	nc, err := nats.Connect(natsURL, append(natsstream.AuthOptions("api"),
 		nats.ReconnectWait(5*time.Second),
 		nats.MaxReconnects(-1),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
@@ -251,13 +297,41 @@ func main() {
 		nats.ReconnectHandler(func(_ *nats.Conn) {
 			slog.Info("NATSに再接続しました")
 		}),
-	)
+	)...)
 	if err != nil {
 		slog.Error("NATS接続に失敗しました", "error", err)
 		os.Exit(1)
 	}
 	defer nc.Close()
 	slog.Info("NATSに接続しました")
+
+	// ─── NATS JetStream streams ───────────────────────────────
+	// **ストリームを作り・変えるのは api だけ**（deploy/nats/auth.conf）。
+	// ingestion・detection は natsstream.Await で在るのを待つ。作れる資格は
+	// RePublish で commands.> の deny を迂回できるので、2026-12-18（見直し A1）に
+	// 両者から外した。失敗しても止めない（画面まで落とさない）。
+	//
+	// ★失敗したら背景で作れるまで再試行する。作れるのは api だけなので、ここで
+	// 1 回で諦めると、クラスタのリーダー選出の途中などで一度落ちただけで、NATS が
+	// 回復した後も誰もストリームを作らず、detection は api を手で再起動するまで
+	// 再起動を繰り返す（PR #2546 の見直しの指摘。変更前は detection が再起動の
+	// たびに作成を再試行していた）。
+	if err := natsstream.Ensure(context.Background(), nc); err != nil {
+		slog.Error("NATSストリームの作成/更新に失敗しました。背景で再試行します（detection と ingestion は待ちます）", "error", err)
+		safego.Go("api.natsstream.ensureRetry", func() {
+			for attempt := 2; ; attempt++ {
+				time.Sleep(10 * time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				err := natsstream.Ensure(ctx, nc)
+				cancel()
+				if err == nil {
+					slog.Info("NATSストリームを作成/更新しました（再試行で成功）", "attempt", attempt)
+					return
+				}
+				slog.Error("NATSストリームの作成/更新に失敗しました。再試行します", "attempt", attempt, "error", err)
+			}
+		})
+	}
 
 	// ─── 保管時暗号化 ─────────────────────────────────────────
 	//
@@ -342,8 +416,12 @@ func main() {
 		}
 		return a.Hostname
 	}
+	// ★運用者のスイッチ（settings 表 ＝ 画面の「自動応答」）。配備の既定を
+	// 切る方向にだけ効く。書かれていたのに誰も読んでいなかった（P5-41）。
+	autoRespSwitch := isolation.NewCachedSwitch(store.NewSettingsStore(db), 30*time.Second)
 	gatekeeper := isolation.New(commander, responseActionStore, isolation.Config{
 		UnattendedEnabled: autoResponse,
+		UnattendedSwitch:  autoRespSwitch,
 		DryRun:            isoDryRun,
 		Exempt:            isoExempt,
 		HostnameResolver:  exemptResolver,
@@ -354,9 +432,37 @@ func main() {
 	pool := db.Pool()
 
 	// ─── Notification ─────────────────────────────────────────
-	dispatcher := notification.NewDispatcher(baseURL)
+	// **リンク先は利用者がブラウザで開く URL** —— `frontendURL` を渡す。
+	// `baseURL` (EDR_BASE_URL) はエージェント向けのコールバック既定値も
+	// 兼ねているため (LIVE_RESPONSE_CALLBACK_URL の fallback)、API の
+	// アドレスが入っていることがある。そこを起点にすると通知の
+	// 「詳細を見る」が API の /alerts/<id> を指して 404 になる。
+	dispatcher := notification.NewDispatcher(frontendURL)
+	// 通知はアラートのテナントのチャンネルにだけ送る（migration 497）。
+	dispatcher.TenantOf = store.NotificationTenantOf(pool)
+	// アラートのルーティング（/admin/alert-routing）。一致したルールの送り先へ送り、
+	// 一致しない・決められない・届かないときは既定の送り先へ送る（notification/routing.go）。
+	// **api と detection の両方に渡す** —— 片方だけだと、アラートを作った経路で
+	// 送り先が変わる。
+	dispatcher.Router = notification.NewStoreRouter(store.NewAlertRoutingStore(pool))
+	// **送信の結末を記録する先を必ず渡します。**
+	//
+	// `notification_history` に書く関数は前から在りましたが、呼ぶコードが
+	// 無く、画面の通知履歴は送信の成否に関わらず永久に空でした。2026-09-06
+	// に「通知が届いているか」を確かめようとして、サーバ側に手がかりが
+	// 何も無いことが分かりました（成功は slog.Debug、失敗は slog.Warn）。
+	//
+	// **api と detection の両方に渡します。** 片方だけだと、経路によって
+	// 残ったり残らなかったりする —— それは記録が無いのより質が悪い。
+	dispatcher = dispatcher.WithHistory(notification.NewStoreHistoryRecorder(db))
 	notifStore := store.NewNotificationStore(db)
-	channels, _ := notifStore.ListChannels(ctx)
+	// **起動時に読めなかったら、黙って 0 件で続けない**（再読み込み側は
+	// 既にそうしている）。空一覧は「チャンネルが未設定」と同じ姿で、
+	// 設定済みなのに通知が一切出ない状態を作る。
+	channels, chErr := notifStore.ListChannels(ctx)
+	if chErr != nil {
+		slog.Warn("通知チャンネルを読み込めませんでした。**この起動では通知が出ません**", "error", chErr)
+	}
 	notifChannels := make([]notification.ChannelConfig, len(channels))
 	for i, ch := range channels {
 		notifChannels[i] = notification.ChannelConfig{
@@ -366,6 +472,7 @@ func main() {
 			Config:      ch.Config,
 			Enabled:     ch.Enabled,
 			MinSeverity: ch.MinSeverity,
+			TenantID:    ch.TenantID,
 		}
 	}
 	dispatcher.LoadChannels(notifChannels)
@@ -381,8 +488,8 @@ func main() {
 	// api は複数レプリカで動くので、自分が変更を publish した場合も
 	// 含めて NATS 経由で揃える (変更を受けたレプリカだけが新しい設定を
 	// 持つ状態を避ける)。
-	go func() {
-		sub, err := nc.Subscribe("settings.channels.updated", func(_ *nats.Msg) {
+	safego.Go("api.settings-channels-subscriber", func() {
+		sub, err := nc.Subscribe("settings.channels.updated", safego.Callback("api.nats:settings.channels.updated", func(_ *nats.Msg) {
 			chs, err := notifStore.ListChannels(ctx)
 			if err != nil {
 				slog.Warn("通知チャンネルの再読み込みに失敗しました", "error", err)
@@ -393,27 +500,48 @@ func main() {
 				updated[i] = notification.ChannelConfig{
 					ID: ch.ID, Name: ch.Name, Type: ch.Type,
 					Config: ch.Config, Enabled: ch.Enabled, MinSeverity: ch.MinSeverity,
+					TenantID: ch.TenantID,
 				}
 			}
 			dispatcher.LoadChannels(updated)
 			slog.Info("通知チャンネル設定をリロードしました", "count", len(updated))
-		})
+		}))
 		if err != nil {
 			slog.Warn("通知チャンネル更新の購読に失敗しました", "error", err)
 			return
 		}
 		<-ctx.Done()
 		_ = sub.Unsubscribe()
-	}()
+	})
 
 	// ─── WebSocket Hub ────────────────────────────────────────
-	wsHub := notification.NewWebSocketHub(nc)
+	// SSE（/ws/alerts ほか）は接続者のテナントのイベントだけを流す。
+	// イベントのテナントは webhook と同じ引き方（store.EventTenantOf）。
+	wsHub := notification.NewWebSocketHub(nc, store.EventTenantOf(pool))
+	// gorilla の /api/v1/ws（wsbus）も同じく絞る。new_alert は agent_id を載せる。
+	wsbusTenant := store.EventTenantOf(pool)
+	wsbus.Global().SetTenantResolver(func(ctx context.Context, payload []byte) string {
+		return wsbusTenant(ctx, "wsbus", payload)
+	})
 
 	// Wrap alert store for the AIHandler's AlertQueryStore interface
 
 	// ─── Auth security components ─────────────────────────────
-	tokenBlocklist := auth.NewTokenBlocklist()
+	tokenBlocklist := auth.NewTokenBlocklist(pool)
+	// **表から失効情報を読む。** 読まずに受け付け始めると、再起動前に
+	// ログアウトしたトークンが通る。読めなかったことは残す ——
+	// 黙って空のまま始まるのが元の壊れ方だった。
+	if n, err := tokenBlocklist.LoadRevoked(ctx); err != nil {
+		slog.Warn("失効情報を読み込めませんでした。再起動前のログアウトは効きません", "error", err)
+	} else {
+		slog.Info("失効情報を読み込みました", "count", n)
+	}
 	tokenBlocklist.StartCleanup()
+	// **表を正として読み直し続ける。** 起動時にしか読まなかったので、
+	// セッション管理の画面・管理者の強制ログアウト・他の replica のログアウトは、
+	// このプロセスでは次の再起動まで 1 つも効いていなかった
+	// （auth.TokenBlocklist の説明を参照）。
+	tokenBlocklist.StartResync(ctx)
 	userCache := auth.NewUserStatusCache(pool)
 
 	// ─── 対応アクションの期限切れ監視 ─────────────────────────
@@ -430,7 +558,22 @@ func main() {
 				"値", v, "既定", respTimeout)
 		}
 	}
-	go scheduler.NewResponseActionTimeoutWorker(responseActionStore, respTimeout).Run(ctx)
+	// フォレンジックのジョブも同じ見回りで畳む（結果の返らないジョブが pending の
+	// まま残り続けていた）。メモリダンプは時間がかかるので期限は別。
+	var fjTimeout time.Duration
+	if v := getEnv("FORENSICS_JOB_TIMEOUT", ""); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			fjTimeout = d
+		} else {
+			slog.Warn("FORENSICS_JOB_TIMEOUT を解釈できませんでした。既定値を使います",
+				"値", v, "既定", scheduler.DefaultForensicsJobTimeout)
+		}
+	}
+	safego.Loop("scheduler.ResponseActionTimeoutWorker", func() {
+		scheduler.NewResponseActionTimeoutWorker(responseActionStore, respTimeout).
+			WithForensicsJobs(store.NewForensicsJobStore(db.Pool()), fjTimeout).
+			Run(ctx)
+	})
 
 	// ─── Handlers ─────────────────────────────────────────────
 	agentHandler := handlers.NewAgentHandler(agentStore, commander)
@@ -438,6 +581,7 @@ func main() {
 	agentHandler.Isolator = gatekeeper
 	agentHandler.Alerts = alertStore
 	agentHandler.Quarantine = quarantineStore
+	agentHandler.YARAMatches = store.NewYARAStore(pool)
 	agentHandler.Pool = pool
 	alertHandler := handlers.NewAlertHandler(alertStore, agentStore)
 	alertHandler.Pool = pool
@@ -449,24 +593,174 @@ func main() {
 	authHandler.UserCache = userCache
 	settingsHandler := handlers.NewSettingsHandler(pool, dispatcher)
 	settingsHandler.Publisher = nc // signal detection engine on channel config changes
+	settingsHandler.Enrollment = agentStore
 	usersHandler := handlers.NewUsersHandler(userStore)
 	// role_change の監査行（insider_threat_detector の権限昇格検知が読む）
 	usersHandler.Audit = auditStore
 	usersHandler.UserCache = userCache
+	usersHandler.IssueToken = authHandler.IssueToken
+	usersHandler.PlatformTenantID = api.PlatformTenantID()
 
 	// ─── Agent Auto-Update ────────────────────────────────────
-	// latestVersion/URL/checksum can be overridden via environment variables
-	// or loaded from settings. Defaults are empty (no update offered) until
-	// an operator configures a release.
-	updateLatestVersion := getEnv("AGENT_LATEST_VERSION", "")
+	//
+	// **設定しないと効かない安全装置は、設定し忘れと区別がつきません。**
+	//
+	// ここは以前 `getEnv("AGENT_LATEST_VERSION", "")` だけでした。空のとき
+	// `resolveUpdate` は先頭で `latestVersion == ""` を見て、**全エージェントに
+	// 無条件で `{"up_to_date": true}` を返します。** エラーではないので、
+	//
+	//	エージェント  毎回 update-check を叩く（正常）
+	//	サーバ        HTTP 200 で応答する（正常）
+	//	中身          「最新です」
+	//	ログ          何も出ない（更新がある時だけ出る）
+	//
+	// となり、**エージェントは何もせず正常終了します。** 検証EC2 では
+	// Windows が 0.1.0、Linux が main-052c31cd のまま止まっていて、新しい
+	// バイナリが downloads に置かれているのに誰にも案内されていませんでした。
+	// この状態では、エージェント側の修正は端末に永久に届きません。
+	//
+	// api と agent は同じ Dockerfile の同じ VERSION から焼かれる
+	// （server/Dockerfile: `AGENT_VERSION="${VERSION:-$(cat /build/VERSION)}"`）
+	// ので、**api 自身のバージョンが、配布されるエージェントのバージョン**です。
+	// 環境変数が無ければそれを使います。
+	//
+	// `dev`（未刻印）のときは案内しません。開発ビルドを配ると、端末が
+	// 「dev」に更新されて以後どの版とも比較できなくなります。
+	//
+	// ★**配布物の置き方を先に決めます。** 作り直したイメージの配布物が署名待ちに
+	// 回った（配布ディレクトリは前の署名済みの一式のまま）なら、提示する版は
+	// その署名済みの版です。ビルド版を提示すると、提示した版と配る中身がずれて
+	// 全端末の更新が止まります —— 2026-10-05 18:54Z に起きた形です。
+	agentBinDir := getEnv("AGENT_BIN_DIR", "./downloads")
+	// 署名済みルールバンドルの置き場。`edr-cli rules publish` が書いた物を
+	// 運用者がここへ置く。api は置かれた物を検証して配るだけ（台帳 P4-21）。
+	rulesDir := getEnv("EDR_RULES_DIR", "/srv/rules")
+	// **1 つだけ作る。** 配る口・ハートビートの告知・ファンアウトの 3 つが
+	// 同じ実体から版を読むようにします（別々に読むと、名乗る版と配る中身が
+	// ずれます）。
+	agentRulesHandler := handlers.NewAgentRulesHandler(rulesDir)
+
+	// 公開されたルールバンドルを端末へ告げる（設計 3-3-1 の速い方）。
+	//
+	// **これが無くても配布は止まりません** —— ハートビートの定期確認
+	// （30 秒）が取りこぼしの受け皿です。ファンアウトは、公開から端末が
+	// 気づくまでの遅れを詰めるためのものです。
+	safego.Loop("rulefanout.Watcher", func() {
+		(&rulefanout.Watcher{
+			Version:  agentRulesHandler,
+			Agents:   agentStore,
+			Announce: commander,
+		}).Run(ctx)
+	})
+	placement, err := agentdist.Place(agentdist.BakedDir, agentBinDir, Version)
+	if err != nil {
+		// 配布できないだけで、他の機能は動きます。落とさずに大きく残します。
+		slog.Error("配布物の展開に失敗しました。エージェントの配布・更新が古いままになります",
+			"src", agentdist.BakedDir, "dst", agentBinDir, "mode", placement.Mode, "error", err)
+	}
+	updateLatestVersion, updateVersionSource := resolveAgentLatestVersion(
+		getEnv("AGENT_LATEST_VERSION", ""), placement.HeldVersion, Version)
+	if updateLatestVersion == "" {
+		// **黙って無効にしない。** 「案内するものが無い」と「設定し忘れ」を
+		// 見分けられるのは、ここで言っておいたときだけです。
+		slog.Warn("エージェントの自動更新は案内されません。端末は現在の版のまま留まります",
+			"reason", updateVersionSource,
+			"hint", "AGENT_LATEST_VERSION を設定するか、VERSION を刻んでビルドしてください")
+	} else {
+		slog.Info("エージェントの自動更新で案内する版",
+			"version", updateLatestVersion, "source", updateVersionSource)
+	}
+
+	// ─── 段階配布（migration 505） ─────────────────────────────
+	//
+	// 新しい版は既定で「カナリアの端末だけ」に配る。1.4.20 が全端末へ同時に
+	// 届いて後退を 2 件出したため（docs/design/エージェント更新のカナリア配布.md）。
+	// **既定を all にしない** —— 門の置き忘れが 2026-09-29 の状態そのもの。
+	// 全台へ一度に出したい配備だけ AGENT_ROLLOUT_START=all を明示する。
+	rolloutStart := strings.ToLower(strings.TrimSpace(getEnv("AGENT_ROLLOUT_START", store.RolloutCanary)))
+	if rolloutStart != store.RolloutCanary && rolloutStart != store.RolloutAll {
+		slog.Warn("AGENT_ROLLOUT_START は canary か all です。canary として扱います",
+			"value", rolloutStart)
+		rolloutStart = store.RolloutCanary
+	}
+	canaryHosts := store.ParseRolloutHosts(getEnv("AGENT_CANARY_HOSTS", ""))
+	if rolloutStart == store.RolloutCanary && updateLatestVersion != "" {
+		logCanaryHosts(ctx, pool, canaryHosts)
+	}
 
 	// ─── Agent Binary Downloads ───────────────────────────────
-	downloadHandler := handlers.NewDownloadHandler(getEnv("AGENT_BIN_DIR", "./downloads"))
+	//
+	// **配布ディレクトリは永続パスを bind-mount する前提です。** 署名済み
+	// マニフェスト (release.json / .sig) はオフラインの鍵で付けるので配布
+	// ディレクトリに置くしかなく、そこがイメージの中だと再ビルドで消えます
+	// —— 署名しても次のデプロイで自動更新が 404 に戻る、回しようのない運用に
+	// なります。イメージが焼いたバイナリはマウントに隠されない BakedDir に
+	// 置き、ここで配布ディレクトリへ展開します（イメージが作っていない
+	// ファイルには触れません）。
+	//
+	// 展開そのもの（agentdist.Place）は、提示する版を決めるために上の
+	// 「Agent Auto-Update」で済ませています。**配れている署名済みの一式が
+	// あるときは配布ディレクトリに触れず、イメージの配布物は `.staged/<版>/`
+	// で署名を待ちます**（ビルドと配布を分ける。docs/ops/リリース署名手順.md）。
+	seeded := placement.Written
+	// **署名していなければ、エージェントは一台も更新できません。**
+	// これまでその事実は端末側のログにしか出ず、サーバの運用者からは
+	// 「版を上げて配布物も差し替えた（が誰も更新できない）」状態が正常に見えました。
+	// ★**指標にも出します（2026-09-11）。**
+	//
+	// この WARN は以前からありましたが、**docker logs にしか出ないので誰も
+	// 見ていませんでした。** 実測: 配布物 13 件すべてが不一致で、全端末の
+	// 自動更新が止まっていました。外形は完全に正常で（manifest も .sig も 200、
+	// 版も一致）、`/srv/downloads` には `release.json.bak-*` が 6 本 ——
+	// **同じことが繰り返されています。**
+	//
+	// agentdist.Observe は判定に CheckManifest をそのまま使い、結果を
+	// edr_agent_manifest_deliverable に反映します。**新しい判定は作りません。**
+	//
+	// **食い違いがこの起動での展開 (Seed) から来たなら、ERROR でそう言います**
+	// (#1246)。イメージを入れ替えると署名は必ず古くなるので、そのときやる
+	// ことは再署名だけです。
+	st := agentdist.Observe(agentBinDir, updateLatestVersion)
+	if !st.Deliverable() {
+		agentdist.ReportDeliverability(st, agentBinDir, seeded)
+	} else {
+		slog.Info("署名済みリリースマニフェストを確認しました", "version", st.ManifestVersion)
+	}
+
+	// ★**配れることと、配っているものが名前どおりかは別です（2026-10-28）。**
+	//
+	// `edr-agent-linux-amd64-ebpf` を 2 か月配り続けていましたが、中身は
+	// `-tags=ebpf`（観測のみ）で、同じディレクトリの通常版とバイト単位で
+	// 同一でした —— LSM 強制版は一度も載っていません。整合は取れているので
+	// 上の判定は Deliverable、`fault` も全 0 で、**どの監視も鳴りませんでした**。
+	//
+	// ここでは配布を止めません（止めると全端末の更新が止まります）。
+	// 名指しして、直し方を指すだけです。
+	agentdist.ReportVariants(st.Variants, agentBinDir)
+
+	// **起動時に 1 回では足りません。** 配布物は main への push で CI が自動
+	// 配信するので、**api を再起動しなくても入れ替わります**。2026-09-10 に
+	// 実際にそれが起き、気づかれないまま 1 日近く配布が止まりました。
+	// **中身が入れ替わったことも残します（2026-09-26）。**
+	//
+	// これまで残っていたのは「配れるか」だけでした。整合したまま中身だけ
+	// 入れ替わると、監視はすべて正常と読みます —— **正しい判定です**（版据え置きの
+	// 差し替えは正規の操作、#1229）。ただし記録が無いので、後から
+	// 「いつ入れ替わったか」が言えません。2026-09-24 にそれで 2 日かかりました。
+	//
+	// 記録先は audit_logs です。**置いた主体は分かりません** —— それはホスト側の
+	// 監査の役目です（deploy/auditd/edr-dist.rules）。
+	safego.Loop("agentdist.Watch", func() {
+		agentdist.Watch(ctx, agentBinDir, updateLatestVersion, agentdist.DefaultObserveInterval,
+			agentdist.NewContentTracker(auditStore))
+	})
+
+	downloadHandler := handlers.NewDownloadHandler(agentBinDir)
 
 	// ─── Session Management ───────────────────────────────────
 	sessionStore := store.NewSessionStore(pool)
 	authHandler.Sessions = sessionStore // enable login session recording
-	sessionHandler := handlers.NewSessionHandler(pool)
+	sessionHandler := handlers.NewSessionHandler(pool, tokenBlocklist)
 
 	slog.Info("YARAコミュニティルール同期を有効化しました")
 
@@ -487,9 +781,14 @@ func main() {
 		otpEmailSender = handlers.NewSMTPOTPSender(handlers.SMTPOTPSenderConfig{
 			SMTPHost: smtpHost,
 			SMTPPort: getEnv("SMTP_PORT", "587"),
-			Username: getEnv("SMTP_USER", ""),
-			Password: getEnv("SMTP_PASS", ""),
-			From:     getEnv("SMTP_FROM", getEnv("SMTP_USER", "")),
+			// **綴りは2組あり、ここだけ SMTP_USER / SMTP_PASS を読んでいた。**
+			// `.env.example` が勧める綴りと internal/email が読む綴りが
+			// 食い違っていたため、片方しか設定していない環境では
+			// 「招待メールは届くのに MFA のコードだけ届かない」
+			// （あるいはその逆）になっていた。internal/email/env.go を参照。
+			Username: email.SMTPUsernameFromEnv(),
+			Password: email.SMTPPasswordFromEnv(),
+			From:     getEnv("SMTP_FROM", email.SMTPUsernameFromEnv()),
 		})
 		slog.Info("Email MFA SMTP送信を有効化しました", "host", smtpHost)
 	}
@@ -498,7 +797,7 @@ func main() {
 	// ─── Email Alert Notification Preferences ─────────────────
 	notifPrefStore := store.NewNotificationPrefStore(db)
 	emailNotifier := notification.NewEmailNotifier(notifPrefStore, nc)
-	go emailNotifier.Start(ctx)
+	safego.Loop("emailNotifier.Start", func() { emailNotifier.Start(ctx) })
 
 	// ─── Password Policy ──────────────────────────────────────
 	passwordPolicyStore := store.NewPasswordPolicyStore(db)
@@ -553,6 +852,7 @@ func main() {
 		NATS:                nc,
 		AlertStore:          alertStore,
 		AgentStore:          agentStore,
+		UserStore:           userStore,
 		LicenseMgr:          licenseMgr,
 		Mailer:              mailer,
 		JWTSecret:           jwtSecret,
@@ -564,7 +864,10 @@ func main() {
 		AgentLatestVersion:  updateLatestVersion,
 		AgentLatestURL:      getEnv("AGENT_LATEST_URL", ""),
 		AgentLatestChecksum: getEnv("AGENT_LATEST_CHECKSUM", ""),
-		AgentBinDir:         getEnv("AGENT_BIN_DIR", "./downloads"),
+		AgentBinDir:         agentBinDir,
+		AgentRolloutStart:   rolloutStart,
+		AgentCanaryHosts:    canaryHosts,
+		Notifier:            dispatcher,
 	})
 
 	// ─── WebSocket Real-Time Feed ─────────────────────────────
@@ -582,10 +885,36 @@ func main() {
 	// ─── Agent Installer Scripts ──────────────────────────────
 	installerHandler := handlers.NewInstallerHandler(
 		getEnv("SERVER_URL", "http://localhost:8080"),
-		getEnv("AGENT_BIN_DIR", "./downloads"),
-		pool,
+		agentBinDir,
 	)
+	// ingestion が mTLS のとき、配るインストーラも CA を持たせて TLS で登録させる。
+	// ingestion と同じ CA（certs_data ボリュームの ca.crt）を使う。
+	// ingestion の TLS_ENABLED と同じ読み方をする。ずれると、配ったスクリプトの
+	// 端末は繋がらない（ingestion が mTLS なのに平文のスクリプトを配る、など）。
+	// 読み方は ingestion と共通（config.IngestionTLS。値が無ければ mTLS、
+	// compose が「.env に無い」を伝える legacy-unset なら平文）。
+	ingestionTLS, err := edrconfig.IngestionTLS("INGESTION_TLS_ENABLED")
+	if err != nil {
+		slog.Error("INGESTION_TLS_ENABLED を読めません", "error", err)
+		os.Exit(1)
+	}
+	if ingestionTLS.Enabled() {
+		installerHandler.SetIngestionTLS(filepath.Join(getEnv("CERT_DIR", "./certs"), "ca.crt"))
+	}
 	h.Installer = installerHandler
+
+	// ─── Agent mTLS Certificate Authority ────────────────────
+	caManager, err := cert.NewCAManager(getEnv("CERT_DIR", "./certs"))
+	if err != nil {
+		// Error で残す。ここで失敗すると端末の登録と証明書の更新が止まるが、
+		// api 自体は healthy のまま動き続ける（非 root 化で ca.key が読めない形。見直し B8）。
+		slog.Error("CA初期化に失敗しました。端末の登録・証明書の更新はできません", "error", err)
+	}
+	if caManager != nil {
+		// インストーラ（deploy/install）はここから CA を受け取る。
+		h.Cert = handlers.NewCertHandler(caManager)
+		slog.Info("エージェントmTLS CAを初期化しました")
+	}
 
 	// ─── OpenAPI / Swagger UI Docs ────────────────────────────
 	docsHandler := handlers.NewDocsHandler("./docs/openapi.yaml")
@@ -604,12 +933,7 @@ func main() {
 	// open-alert gauges had no writer at all, so AgentOffline and
 	// CriticalAlertsUnacknowledged could never fire — a silent alerting gap that
 	// looks exactly like "nothing is wrong". See metrics.OpenAlerts.
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				slog.Error("online agent poller panic", "panic", r)
-			}
-		}()
+	safego.Loop("api.online-agent-poller", func() {
 		ticker := time.NewTicker(60 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -653,31 +977,116 @@ func main() {
 					} else {
 						metrics.OpenAlertsCritical.Set(float64(crit))
 					}
+					// 直近の窓に入ったアラートを数え直す。**増分ではなく
+					// 毎回全部数える**ので、台を増やしても二重計上にならず
+					// （どの台も同じ値を答える。画面は max で読む）、
+					// 遅れてコミットされた行も次の回で入る。
+					if counts, err := alertStore.CountCreatedRecently(ctx, metrics.AlertsRecentWindow); err != nil {
+						tick.Fail(ctx, err, "作成されたアラートを数えられませんでした（edr_alerts_created_recent が止まります）")
+					} else {
+						// **0 の系列も必ず出す。** 出さないと「系列が無い」と
+						// 「0 件」が区別できず、画面は空白になる。
+						byWord := make(map[string]int, len(metrics.SeverityWords))
+						for _, w := range metrics.SeverityWords {
+							byWord[w] = 0
+						}
+						for sev, n := range counts {
+							byWord[metrics.SeverityWord(sev)] += n
+						}
+						for w, n := range byWord {
+							metrics.AlertsCreatedRecent.WithLabelValues(w).Set(float64(n))
+						}
+					}
 				})
 			}
 		}
-	}()
+	})
 
 	slog.Info("レポートメール配信スケジューラーを開始しました")
 
 	// ─── IOC Expiry Sweeper ───────────────────────────────────
 	// Deactivate IOCs whose STIX valid_until (expires_at) has passed.
 	iocExpirySweeper := scheduler.NewIOCExpirySweeper(pool, time.Hour)
-	go iocExpirySweeper.Run(ctx)
+	safego.Loop("iocExpirySweeper.Run", func() { iocExpirySweeper.Run(ctx) })
 	slog.Info("IOC失効スイーパーを開始しました")
 
 	// ─── Agent Offline Detection ──────────────────────────────
-	heartbeatMonitor := scheduler.NewHeartbeatMonitor(pool)
-	go heartbeatMonitor.Run(ctx)
-	slog.Info("ハートビートモニターを開始しました")
+	// **端末が落ちたことを通知します。** 実測 (2026-09-29, 検証EC2) では
+	// 出自 heartbeat の severity 8 が 30 日で 7 件あり、**通知は全期間で
+	// 0 件**でした。チャンネルの下限は 8 なので、繋げば届きます。
+	//
+	// ここは `status = 'online'` の端末が落ちた瞬間にだけ通り、直後に
+	// status が変わるので **1 回の離脱につき 1 件**です。30 日で 7 件と
+	// いう実測がそれを示しています。
+	//
+	// **ハートビート監視はここの 1 本だけです**（台帳 P4-21。detection にあった
+	// 同じ役の監視は 2026-12-16 に外した）。閾値の環境変数もここで読む。
+	hbTimeout := getEnvInt("HEARTBEAT_TIMEOUT_MINUTES", 5)
+	hbInterval := getEnvInt("HEARTBEAT_INTERVAL_MINUTES", 2)
+	heartbeatMonitor := scheduler.NewHeartbeatMonitor(pool).WithNotifier(dispatcher).WithTimings(hbTimeout, hbInterval)
+	safego.Loop("heartbeatMonitor.Run", func() { heartbeatMonitor.Run(ctx) })
+	slog.Info("ハートビートモニターを開始しました", "通知", "有効",
+		"timeout_minutes", hbTimeout, "interval_minutes", hbInterval)
+
+	// ─── Endpoint health (per host, for post-release regressions) ─────
+	// 上の gauge は fleet 全体の台数で、どの端末かを持たない。こちらは
+	// ホストごとの最終受信と種別ごとの件数を出し、判定は Prometheus の
+	// edr_endpoint_health ルールに任せる。
+	safego.Loop("scheduler.EndpointHealthExporter", func() { scheduler.NewEndpointHealthExporter(agentStore, 0).Run(ctx) })
+	// ─── カナリアの自動昇格（migration 520） ──────────────────
+	// 結線は rollout_commercial.go（公開版は段階配布を持たない）。
+	startRolloutPromoter(ctx, pool, nc)
+
+	// ─── 非カナリアが取り残されているのを鳴らす ────────────────
+	//
+	// 昇格ワーカーは正しく動くが、**配布の間隔が浸す時間（既定 6 時間）より
+	// 短いと、前の版が全台へ昇格する前に次の版がカナリアを始める**。
+	// 「いま配っている版」は started_at が最新のものなので、前の版の昇格は
+	// 無意味になり、非カナリアはその版を一度も受け取らない。
+	//
+	// 実測 (2026-11-16): 1.4.44（04:20Z）と 1.4.45（09:36Z）の間隔が
+	// 5 時間 16 分で、端末 3 台が 1.4.44 を飛ばして 2 版遅れになった。
+	// **それを鳴らすものが無かった。**
+	// ★**「いま」は履歴の先頭ではなく、端末に案内している版で決める。**
+	// `EnsureAgentRollout` は既にある行を触らないので、巻き戻すと
+	// `started_at` が最新の行は捨てた版のまま残る（Codex の指摘）。
+	versionLagObserver := scheduler.NewAgentVersionLagObserver(
+		agentStore,
+		store.NewAgentRolloutStore(pool),
+		func() string { return updateLatestVersion },
+	)
+	safego.Loop("versionLagObserver.Run", func() { versionLagObserver.Run(ctx) })
+	slog.Info("版の遅れの観測を開始しました", "閾値", "2 版以上で警報（1 版は浸し中の正常）")
+	// ─── 版の申告と実体の食い違い（migration 519） ────────────
+	//
+	// #1430 で未認証のハートビートが申告した身元を捨てるようにした結果、
+	// **画面の版が実体と食い違ったまま誰にも分からなくなった**（2026-10-06、
+	// ENDPOINT-01 は 1.4.25 を稼働しているのに画面は 1.4.21。WARN は 90 分で
+	// 182 回出ていたが docker logs にしか出ない）。ここが 0 でない間は
+	// 画面の版を信じない。
+	versionClaimObserver := scheduler.NewVersionClaimObserver(agentStore)
+	safego.Loop("versionClaimObserver.Run", func() { versionClaimObserver.Run(ctx) })
+	slog.Info("版の申告の観測を開始しました", "metric", "edr_agent_version_claim_unverified")
+
+	// ─── カナリアが艦隊を覆っているか（2026-12-02） ────────────
+	// 結線は rollout_commercial.go（公開版は段階配布を持たない）。
+	startCanaryCoverageObserver(ctx, pool, nc, canaryHosts)
+
+	// ─── 入力の来ない検知ルール（P1-22） ──────────────────────
+	//
+	// pipe_created は 8 か月ゼロで、sev 9・自動隔離のルールが発火しえなかった。
+	// 判定は curate-analyze -inputs にあったが誰も回していなかったので、
+	// 定期的にメトリクスにして警報で拾う。
+	safego.Loop("scheduler.RulesInputObserver", func() { scheduler.NewRulesInputObserver(pool).Run(ctx) })
+	slog.Info("入力の来ない検知ルールの観測を開始しました", "metric", "edr_detection_rules_without_input")
 
 	// ─── Alert Deduplication ──────────────────────────────────
 	alertDeduplicator := dedup.NewAlertDeduplicator(pool)
-	go alertDeduplicator.Run(ctx)
+	safego.Loop("alertDeduplicator.Run", func() { alertDeduplicator.Run(ctx) })
 
 	// ─── Incident Auto-Escalation ─────────────────────────────
 	incidentEscalator := scheduler.NewIncidentEscalator(pool)
-	go incidentEscalator.Run(ctx)
+	safego.Loop("incidentEscalator.Run", func() { incidentEscalator.Run(ctx) })
 	slog.Info("インシデントエスカレーターを開始しました")
 
 	// ─── Daily Security Digest Scheduler ─────────────────────
@@ -690,39 +1099,35 @@ func main() {
 		}
 	}
 	digestScheduler := scheduler.NewDigestScheduler(pool, digestRecipients)
-	go digestScheduler.Run(ctx)
+	safego.Loop("digestScheduler.Run", func() { digestScheduler.Run(ctx) })
 	slog.Info("日次セキュリティダイジェストスケジューラーを開始しました")
 
 	// ─── Security Metrics Collector ───────────────────────────────
 	// Snapshots security KPIs (agents, alerts, incidents) into
 	// security_metrics_history hourly so the metrics/trend dashboard has real
 	// data instead of an empty table.
-	go scheduler.NewSecurityMetricsCollector(pool, time.Hour).Run(ctx)
+	safego.Loop("scheduler.SecurityMetricsCollector", func() { scheduler.NewSecurityMetricsCollector(pool, time.Hour).Run(ctx) })
 	slog.Info("セキュリティメトリクス収集スケジューラーを開始しました")
 
 	// ─── Security KPI Collector ───────────────────────────────────
 	// Seeds the built-in KPI definitions and records a daily measurement for each
 	// (agent uptime, open critical alerts, MTTR, …) so the KPI dashboard shows
 	// real, self-updating data instead of an empty table.
-	go scheduler.NewSecurityKPICollector(pool, 24*time.Hour).Run(ctx)
+	safego.Loop("scheduler.SecurityKPICollector", func() { scheduler.NewSecurityKPICollector(pool, 24*time.Hour).Run(ctx) })
 	slog.Info("セキュリティKPI収集スケジューラーを開始しました")
 
 	// ─── Automatic Database Backups ───────────────────────────────
 
 	agentHealthAlerter := scheduler.NewAgentHealthAlerter(pool, nc)
-	go agentHealthAlerter.Run(ctx)
+	safego.Loop("agentHealthAlerter.Run", func() { agentHealthAlerter.Run(ctx) })
 	slog.Info("エージェントヘルスアラーターを開始しました")
 
 	// ─── Cloud Workload Monitoring Poller ─────────────────────
 
 	// ─── Session Cleanup ──────────────────────────────────────
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				slog.Error("session cleanup panic", "panic", r)
-			}
-		}()
-		ticker := time.NewTicker(6 * time.Hour)
+	safego.Loop("api.session-cleanup", func() {
+		tick.Register("session_cleanup", sessionCleanupInterval)
+		ticker := time.NewTicker(sessionCleanupInterval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -737,7 +1142,7 @@ func main() {
 				})
 			}
 		}
-	}()
+	})
 	slog.Info("クラウドワークロード監視ポーラーを開始しました")
 
 	// ─── Detailed Health Check Handler ───────────────────────
@@ -750,19 +1155,24 @@ func main() {
 
 	// ─── Agent Version Checker ────────────────────────────────
 	versionChecker := scheduler.NewVersionChecker(pool)
-	go versionChecker.Run(ctx)
+	safego.Loop("versionChecker.Run", func() { versionChecker.Run(ctx) })
 	slog.Info("エージェントバージョンチェッカーを開始しました")
 
 	// ─── TLS Certificate Expiry Checker ───────────────────────
-	go scheduler.NewCertExpiryChecker(pool, nc).Run(ctx)
+	safego.Loop("scheduler.CertExpiryChecker", func() { scheduler.NewCertExpiryChecker(pool, nc).WithNotifier(dispatcher).Run(ctx) })
 	slog.Info("TLS証明書有効期限チェッカーを開始しました")
 
 	// ─── Agent mTLS Certificate Renewer ───────────────────────
-	go scheduler.NewAgentCertRenewer(agentStore, nc).Run(ctx)
+	safego.Loop("scheduler.AgentCertRenewer", func() { scheduler.NewAgentCertRenewer(agentStore, nc).Run(ctx) })
+
+	// ─── CA signer (internal only) ──────────────────────────────
+	// 端末証明書と取り込み口のサーバ証明書は、ここで署名する。ingestion は
+	// CA の秘密鍵を持たず、この口に依頼する（internal/casigner）。
+	startCASigner(ctx, agentStore)
 	slog.Info("エージェントmTLS証明書更新チェッカーを開始しました")
 
 	// ─── MDM Credential Expiry Checker ────────────────────────
-	go scheduler.NewMDMCredentialExpiryChecker(pool, nc).Run(ctx)
+	safego.Loop("scheduler.MDMCredentialExpiryChecker", func() { scheduler.NewMDMCredentialExpiryChecker(pool, nc).WithNotifier(dispatcher).Run(ctx) })
 	slog.Info("MDM資格情報有効期限チェッカーを開始しました")
 
 	// ─── Retroactive IOC Hunter ───────────────────────────────
@@ -770,15 +1180,45 @@ func main() {
 	// this covers "historical events × newly-added IOCs" so a freshly-synced
 	// feed (e.g. ThreatFox) surfaces intrusions that already happened.
 	// 30-day lookback, 6h cadence.
-	go scheduler.NewRetroIOCHunter(pool, nc, 30, 6*time.Hour).Run(ctx)
+	safego.Loop("scheduler.RetroIOCHunter", func() { scheduler.NewRetroIOCHunter(pool, nc, 30, 6*time.Hour).WithNotifier(dispatcher).Run(ctx) })
 	slog.Info("レトロアクティブIOCハンターを開始しました")
 
 	// ─── Remediation Engine (早期初期化: Detection Pipeline が参照するため) ──
 	earlyRemediationEngine := remediation.NewEngine(pool, nc)
 	earlyRemediationEngine.SetIsolator(gatekeeper)
+	// notify アクションを画面の通知チャンネル（Slack など）へ届ける。繋がないと
+	// NATS の remediation.notifications へ出すだけで、購読者が居ない（台帳 P5-48）。
+	earlyRemediationEngine.SetNotifier(dispatcher)
 	remediation.LoadBuiltins(earlyRemediationEngine)
+	// **運用者が足したルールを表から読む。** 読まないと、画面から登録した
+	// 自動対応が再起動のたびに消え、組み込み 4 本だけで動き続ける。一覧には
+	// 4 本並ぶので空ではなく、**消えたことが異常に見えない。**
+	if n, err := earlyRemediationEngine.LoadRulesFromDB(ctx); err != nil {
+		slog.Warn("自動修復エンジン: ルールの読み込みに失敗しました。組み込みルールのみで動きます",
+			"error", err)
+	} else {
+		slog.Info("自動修復エンジン: ルールを読み込みました", "from_db", n)
+	}
 	if err := earlyRemediationEngine.LoadExclusionsFromDB(ctx); err != nil {
 		slog.Warn("自動修復エンジン: 除外リストの読み込みに失敗しました", "error", err)
+	}
+	// 観察モード（台帳 P5-48）。指定した規則は当たったことを記録するだけで、端末へは
+	// 何も送らない。有効にする前に当たり方を測るため。組み込みの切り替えは再起動で
+	// 戻るので、環境変数で渡す。規則を読んだ後に設定する（綴りの誤りを見分けるため）。
+	if ids := remediation.ParseObserveRules(os.Getenv("REMEDIATION_OBSERVE_RULES")); len(ids) > 0 {
+		if unknown := earlyRemediationEngine.SetObserveRules(ids); len(unknown) > 0 {
+			slog.Warn("自動修復エンジン: REMEDIATION_OBSERVE_RULES に、どの規則にも当たらない ID があります（綴りを確かめてください）",
+				"unknown", unknown)
+		}
+		slog.Info("自動修復エンジン: 観察モードの規則（当たっても何も送りません）", "rules", ids)
+	}
+	// server-detect の警報（IOC・相関・DB の Sigma など）も修復へ渡す。隔離を含む規則は
+	// この経路では走らせない（隔離は server-detect が規則の auto_isolate で決める）。台帳 P5-48。
+	// ★**規則と除外を読んだ後に始める。** 先に始めると、起動直後に届いた警報が
+	// 空の除外一覧（未読扱いでもない）で修復され、除外した端末にも検疫やプロセス終了が
+	// 走りうる（#2224 の Codex の指摘）。
+	if _, err := detection.SubscribeDetectAlertsForRemediation(nc, earlyRemediationEngine); err != nil {
+		slog.Error("server-detect の警報を修復へ渡す購読を始められません。IOC・相関の警報では自動対応が動きません", "error", err)
 	}
 	slog.Info("自動修復エンジンを初期化しました (早期)")
 
@@ -789,8 +1229,23 @@ func main() {
 
 	// ─── Detection Pipeline (Sigma + UEBA Anomaly) ────────────
 	pipeline := detection.NewAlertPipeline(pool, nc)
+	// raw_event を alertStore と同じ規則で書く（テナント鍵があれば暗号化）。
+	pipeline.SetRawEventEncoder(alertStore.EncodeRawEvent)
 	pipeline.SetRemediationEngine(earlyRemediationEngine)
 	pipeline.SetCorrelationEngine(correlationEngine)
+	// テナントの Sigma ルール（段階 2）は端末のテナントにだけ当てる。控え 5 分。
+	pipeline.SetTenantResolver(detection.NewCachedTenantResolver(
+		func(ctx context.Context, agentID string) (string, error) {
+			return store.LookupAgentTenant(ctx, pool, agentID)
+		}, 5*time.Minute))
+
+	// ★ これが無いと、**このプロセスが作ったアラートは一通も通知されない。**
+	//
+	// dispatcher は上で既に組んである (チャンネル読み込み + NATS 再購読つき) が、
+	// 使い道は設定画面のテスト送信だけで、アラート経路に繋がっていなかった。
+	// 抑制で起きたことと同じ型で、#647 以降リアルタイムのアラートを作るのは
+	// この pipeline なのに、通知を呼ぶコードは server-detect に残っていた。
+	pipeline.SetNotifier(dispatcher)
 
 	// ─── 抑制ルール (運用者が UI で作るもの) ──────────────────
 	//
@@ -816,18 +1271,35 @@ func main() {
 	// 購読していた。こちらだけ 5 分待たされると、「作ったのに止まらない」を
 	// 運用者が結線漏れと区別できない。
 	if nc != nil {
-		go func() {
-			sub, err := nc.Subscribe("suppressions.invalidate", func(_ *nats.Msg) {
+		safego.Go("api.suppressions-invalidate-subscriber", func() {
+			sub, err := nc.Subscribe("suppressions.invalidate", safego.Callback("api.nats:suppressions.invalidate", func(_ *nats.Msg) {
 				suppressionMatcher.RefreshNow(ctx)
 				slog.Info("抑制ルールキャッシュをリフレッシュしました (NATS シグナル)")
-			})
+			}))
 			if err != nil {
 				slog.Warn("suppressions.invalidate購読に失敗しました", "error", err)
 				return
 			}
 			<-ctx.Done()
 			_ = sub.Unsubscribe()
-		}()
+		})
+	}
+	// ルールを書いた直後に効かせる（段階 2）。rules_handler.go などが rules.invalidate を
+	// publish しており、server-detect は最初から購読していたが、こちらは起動時に読むだけ
+	// だった —— テナントの管理者がルールを作っても api の検知には api を再起動するまで
+	// 効かなかった。読み直しは別の評価器に組んでから差し替える（空の瞬間を作らない）。
+	if nc != nil {
+		safego.Go("api.rules-invalidate-subscriber", func() {
+			sub, err := nc.Subscribe("rules.invalidate", safego.Callback("api.nats:rules.invalidate", func(_ *nats.Msg) {
+				pipeline.ReloadSigmaRules()
+			}))
+			if err != nil {
+				slog.Warn("rules.invalidate購読に失敗しました", "error", err)
+				return
+			}
+			<-ctx.Done()
+			_ = sub.Unsubscribe()
+		})
 	}
 	sigmaEval := pipeline.GetSigmaEvaluator()
 	// Load built-in MITRE ATT&CK-aligned Sigma rules first
@@ -841,6 +1313,20 @@ func main() {
 	if err := pipeline.GetAnomalyDetector().LoadBaselinesFromDB(pool); err != nil {
 		slog.Warn("UEBAベースラインの読み込みに失敗しました", "error", err)
 	}
+	// 読み込むだけで書き戻していなかったので、上の Load は常に空の表を読んでいた。
+	// RunPersistence の doc コメント参照。
+	//
+	// ★**終了時の保存を main が待つ（finalFlush）。** RunPersistence は ctx が
+	// 切れるともう一度保存してから戻るが、以前は main がそれを待たずに DB を
+	// 閉じていたので、その保存は毎回 closed pool で失敗していた（実測
+	// 2026-11-09: 再起動 1 回で 134 行）。再起動のたびに、前回の保存からの学習が
+	// 失われていた。
+	finalFlush.Add(1)
+	safego.Go("api.ueba-baseline-persistence", func() {
+		defer finalFlush.Done()
+		pipeline.GetAnomalyDetector().RunPersistence(ctx, pool,
+			time.Duration(getEnvInt("UEBA_BASELINE_SAVE_MINUTES", 10))*time.Minute)
+	})
 	// ユーザー定義ルール (custom_alert_rules)。UI から作れるのに評価する側が
 	// 無く、ずっと何も起きていなかった経路。
 	if err := pipeline.ReloadCustomRules(ctx); err != nil {
@@ -850,17 +1336,37 @@ func main() {
 	// エラーを返す。つまり非 nil = 検知が 1 件も動いていない。goroutine で
 	// 投げっぱなしにしていたため、その状態でも直後の Info だけが出て
 	// 「開始しました」に見えていた。
-	go func() {
+	safego.Go("api.alert-pipeline-start", func() {
 		if err := pipeline.Start(ctx); err != nil && ctx.Err() == nil {
 			slog.Error("検知パイプラインが起動できませんでした(アラートは生成されません)",
 				"error", err)
 		}
-	}()
+	})
 	slog.Info("検知パイプラインを開始しました")
 
 	// ─── Vulnerability Scanner ────────────────────────────────
-	go scheduler.NewVulnerabilityScanner(pool, nc).Run(ctx)
+	safego.Loop("scheduler.VulnerabilityScanner", func() { scheduler.NewVulnerabilityScanner(pool, nc).WithNotifier(dispatcher).Run(ctx) })
 	slog.Info("脆弱性スキャナーを開始しました")
+
+	// ─── CVE 台帳の取り込み（NVD + CISA KEV）──────────────────
+	// スキャナが「どの端末がどの CVE に当たったか」を積み、こちらが
+	// 「その CVE は何なのか」を埋める。片方だけでは脆弱性一覧が
+	// CVE ID と点数しか出せない。
+	safego.Loop("scheduler.CVECatalogSync", func() { scheduler.NewCVECatalogSync(pool).Run(ctx) })
+
+	// ─── CPE によるバージョン照合 ─────────────────────────────
+	// 在庫のソフトを「そのバージョンに実際に影響する CVE」へ結びつける。
+	// これが無いと、脆弱性スキャナはソフト名しか手がかりが無く、
+	// バージョンを問わず最も CVSS の高い CVE を当ててしまう。
+	safego.Loop("scheduler.CPEMatcher", func() { scheduler.NewCPEMatcher(pool).Run(ctx) })
+
+	// ─── ディストリの修正状況（Ubuntu Security）─────────────
+	// CPE 照合は上流バージョンしか見られない。ディストリがバックポートで
+	// 直した CVE を「未修正」のまま並べないよう、修正版と突き合わせる。
+	safego.Loop("scheduler.DistroFixSync", func() { scheduler.NewDistroFixSync(pool).Run(ctx) })
+	slog.Info("CVE台帳の取り込みを開始しました",
+		"KEV", scheduler.KEVSyncEnabled(os.Getenv("KEV_SYNC_ENABLED")),
+		"NVD", scheduler.NVDLookupEnabled(os.Getenv("NVD_LOOKUP_ENABLED")))
 
 	// ─── SOC デイリーブリーフィング（毎朝8時）────────────────
 	var natsPub func(string, []byte) error
@@ -871,25 +1377,16 @@ func main() {
 	}
 	briefingSlackURL := os.Getenv("BRIEFING_SLACK_WEBHOOK_URL")
 	briefingWebhookURL := os.Getenv("BRIEFING_WEBHOOK_URL")
+	// 専用の BRIEFING_SMTP_* が無ければ共通の SMTP_* を使う。
+	briefingSMTP := email.BriefingSMTPFromEnv()
 	briefingSched := scheduler.NewDailyBriefingScheduler(pool, 8, natsPub, briefingSlackURL, briefingWebhookURL).
-		WithEmail(
-			os.Getenv("BRIEFING_SMTP_HOST"),
-			func() string {
-				if v := os.Getenv("BRIEFING_SMTP_PORT"); v != "" {
-					return v
-				}
-				return "587"
-			}(),
-			os.Getenv("BRIEFING_SMTP_USER"),
-			os.Getenv("BRIEFING_SMTP_PASS"),
-			os.Getenv("BRIEFING_EMAIL_FROM"),
-			os.Getenv("BRIEFING_EMAIL_TO"),
-		)
-	go briefingSched.Run(ctx)
+		WithEmail(briefingSMTP.Host, briefingSMTP.Port, briefingSMTP.User, briefingSMTP.Pass,
+			briefingSMTP.From, os.Getenv("BRIEFING_EMAIL_TO"))
+	safego.Loop("briefingSched.Run", func() { briefingSched.Run(ctx) })
 	slog.Info("SOCデイリーブリーフィングスケジューラーを開始しました（毎朝8時）",
 		"slack_enabled", briefingSlackURL != "",
 		"webhook_enabled", briefingWebhookURL != "",
-		"email_enabled", os.Getenv("BRIEFING_EMAIL_TO") != "",
+		"email_enabled", email.BriefingEmailEnabled(),
 	)
 
 	// ─── Dark Web Monitor ─────────────────────────────────────
@@ -907,22 +1404,17 @@ func main() {
 		var ec *scheduler.EmailConfig
 		if darkwebEmailTo != "" {
 			ec = &scheduler.EmailConfig{
-				Host: os.Getenv("BRIEFING_SMTP_HOST"),
-				Port: func() string {
-					if v := os.Getenv("BRIEFING_SMTP_PORT"); v != "" {
-						return v
-					}
-					return "587"
-				}(),
-				User: os.Getenv("BRIEFING_SMTP_USER"),
-				Pass: os.Getenv("BRIEFING_SMTP_PASS"),
-				From: os.Getenv("BRIEFING_EMAIL_FROM"),
+				Host: briefingSMTP.Host,
+				Port: briefingSMTP.Port,
+				User: briefingSMTP.User,
+				Pass: briefingSMTP.Pass,
+				From: briefingSMTP.From,
 				To:   darkwebEmailTo,
 			}
 		}
 		darkwebSched = darkwebSched.WithAlertNotify(darkwebSlack, darkwebWebhook, ec)
 	}
-	go darkwebSched.Run(ctx)
+	safego.Loop("darkwebSched.Run", func() { darkwebSched.Run(ctx) })
 	slog.Info("ダークウェブ監視スケジューラーを開始しました",
 		"enabled", darkwebEnabled,
 		"tor_proxy", torProxy,
@@ -939,26 +1431,65 @@ func main() {
 	// 生成物の記録先も存在しない reports テーブルで、recipients も未使用だった。
 
 	// ─── Dead Agent Cleanup Scheduler ─────────────────────────
-	go scheduler.NewDeadAgentCleanup(pool, nc).Run(ctx)
+	safego.Loop("scheduler.DeadAgentCleanup", func() { scheduler.NewDeadAgentCleanup(pool, nc).Run(ctx) })
+	// 契約台数の観測（利用規約 §7.2 の翌月精算の根拠。台帳 P3-3）。
+	// **登録の経路だけでは足りない** —— 休眠から復帰した端末は心拍だけで戻るので、
+	// 登録を 1 件も通さずに台数が増え得る。
+	safego.Loop("scheduler.SeatUsageSampler", func() { scheduler.NewSeatUsageSampler(pool, licenseMgr).Run(ctx) })
 	slog.Info("デッドエージェントクリーンアップスケジューラーを開始しました")
 
+	// ─── Stale Open Alert Closer ──────────────────────────────
+	// **下の Data Retention は open を消しません**（対象は終了済み＝
+	// `alertstatus.Closed` だけ）。閉じる人がいなければ open は永久に
+	// 残り、保持日数をどう縮めても減りません。
+	// 検証EC2 では 280,975 件が open のまま積み上がっていました。
+	safego.Loop("scheduler.StaleAlertCloser", func() { scheduler.NewStaleAlertCloser(pool).Run(ctx) })
+
+	// ─── Stale Incident Closer ────────────────────────────────
+	// **incidents にも同じことが起きています。** 誰も閉じなければ永久に
+	// 残り、保持期間も「終わっている」ものしか見ないので減りません。
+	// 検証EC2 の実測 (2026-09-06): 217 件中 **解決済み 0 件**（5 か月）。
+	//
+	// `alerts` と違い、既定で重大度 8 以下に絞ります —— 9-10 は
+	// 「まだ誰も見ていない重大事案」で、自動で閉じるのは未対応を
+	// 減らすのではなく**見えなくする**ことなので。
+	safego.Loop("scheduler.StaleIncidentCloser", func() { scheduler.NewStaleIncidentCloser(pool).Run(ctx) })
+
 	// ─── Data Retention Cleaner ───────────────────────────────
-	// 保持日数は環境変数で調整可能（デフォルト: alerts=90日, playbook=180日）
-	alertRetainDays := getEnvInt("ALERT_RETAIN_DAYS", 90)
+	// 保持日数は環境変数で調整可能（デフォルト: alerts=180日, playbook=180日）
+	//
+	// **alerts は 90 → 180 に延ばしました (2026-09-04)。** 同時に削除対象へ
+	// `auto_resolved` を入れたので、90 のままだと「仕組みが閉じた分」が
+	// 初回実行で一気に消えます。証跡としての性質を考えて、消える側を
+	// 広げるぶん期間は長く取ります。`open`/`investigating` は従来どおり
+	// **保持期間に関わらず消しません**。
+	alertRetainDays := getEnvInt("ALERT_RETAIN_DAYS", 180)
 	playbookRetainDays := getEnvInt("PLAYBOOK_RETAIN_DAYS", 180)
-	go scheduler.NewDataRetentionCleaner(pool, alertRetainDays, playbookRetainDays, 365).
-		WithAuditRetention(getEnvInt("AUDIT_RETAIN_DAYS", 0)).Run(ctx)
+	// 監査ログは既定 0（消さない）。床（3 年）を下回る指定は
+	// `WithAuditRetention` が 0 へ寄せ、ERROR を 1 行出す。**床の検査は
+	// ここではなくあちらに置いてある** —— 組み立て経路が増えたときに
+	// 素通りしないため。ここで読むのは、起動ログに出す実効値だけ。
+	auditRetainDays, _ := scheduler.AuditRetentionOrFloor(getEnvInt("AUDIT_RETAIN_DAYS", 0))
+	safego.Loop("scheduler.DataRetentionCleaner", func() {
+		scheduler.NewDataRetentionCleaner(pool, alertRetainDays, playbookRetainDays, 365).
+			WithAuditRetention(getEnvInt("AUDIT_RETAIN_DAYS", 0)).
+			WithUEBARetention(getEnvInt("UEBA_RETAIN_DAYS", 90)).Run(ctx)
+	})
 	slog.Info("データ保持クリーナーを開始しました",
 		"alert_retain_days", alertRetainDays,
 		"playbook_retain_days", playbookRetainDays,
+		// 0 は「監査ログを消さない」。**起動ログに出しておく** ——
+		// 2026-12-02 まで、監査ログの保持がどうなっているかは起動ログの
+		// どこにも出ていなかった。
+		"audit_retain_days", auditRetainDays,
 	)
 
 	// ─── API Key Rotator Scheduler ────────────────────────────
 	slog.Info("APIキーローテーターを開始しました")
 
 	// ─── Hunt Scheduler ───────────────────────────────────────
-	go scheduler.NewHuntScheduler(pool, nc).Run(ctx)
-	slog.Info("ハントスケジューラーを開始しました")
+	// 起動は WireNoncore（internal/api/wire_noncore.go）に置いた。脅威ハンティングは
+	// 公開版に無く、ここで直に起動すると公開版の server がビルドできない。
 
 	// ─── Compliance Scorer Scheduler ──────────────────────────
 	slog.Info("コンプライアンススコアラーを開始しました")
@@ -971,21 +1502,21 @@ func main() {
 	// API 呼び出しなので、止める手段を rebuild 無しで用意しておく。
 
 	// ─── Asset Criticality Scorer Scheduler ───────────────────
-	go scheduler.NewAssetCriticalityScorer(pool).Run(ctx)
+	safego.Loop("scheduler.AssetCriticalityScorer", func() { scheduler.NewAssetCriticalityScorer(pool).Run(ctx) })
 	slog.Info("資産重要度スコアラーを開始しました")
 
 	// ─── Compliance Posture Alerter ───────────────────────────
 	// Turns collected encryption/hardening posture into open alerts.
-	go scheduler.NewComplianceAlerter(pool, nc).Run(ctx)
+	safego.Loop("scheduler.ComplianceAlerter", func() { scheduler.NewComplianceAlerter(pool, nc).Run(ctx) })
 	slog.Info("コンプライアンスアラーターを開始しました")
 
 	// ─── Session Management v2 ────────────────────────────────
-	h.Session = handlers.NewSessionHandler(pool)
+	h.Session = handlers.NewSessionHandler(pool, tokenBlocklist)
+	h.Session.PlatformTenantID = api.PlatformTenantID()
 
 	// ─── Alert Suppression Rules (pattern-based) ─────────────
 
 	// ─── Realtime Alert Correlation Engine (Task #379) ────────
-	go scheduler.NewRealtimeCorrelator(pool, nc).Run(ctx)
 	slog.Info("リアルタイム相関エンジンを開始しました")
 
 	// ─── Network Anomaly Detection (Task #388) ────────────────
@@ -999,13 +1530,20 @@ func main() {
 
 	slog.Info("アラートダイジェストセンダーを開始しました")
 
-	// ─── Agent Auto-Enrollment Workflow (Task #452) ────────────
-	h.Enrollment = handlers.NewEnrollmentHandler(pool, nc)
+	// REST の登録申請（Task #452）は 2026-12-10 に閉じた。登録は gRPC の
+	// Enroll だけ（internal/api/enrollment_routes_closed_test.go）。
 
 	// ─── ML-based Behavioral Analysis ────────────────────────
 	mlEngine := ml.NewBehavioralEngine()
-	go mlEngine.RunPeriodicTraining(ctx, 1*time.Hour)
+	safego.Loop("mlEngine.RunPeriodicTraining", func() { mlEngine.RunPeriodicTraining(ctx, 1*time.Hour) })
 	h.MLAnalytics = ml.NewMLHandler(mlEngine)
+	// /ml/ueba-scores は要求者のテナントのアラートから点数を作り直す。半減期は
+	// detection と同じ環境変数で決める（違うと api と detection で点数がずれる）。
+	uebaHalfLife := ml.DefaultUEBAHalfLife
+	if hl := getEnvFloat("UEBA_RISK_HALF_LIFE_HOURS", 0); hl > 0 {
+		uebaHalfLife = time.Duration(hl * float64(time.Hour))
+	}
+	h.MLAnalytics.SetUEBASource(detection.TenantUEBASource(alertStore.UEBARowsForTenant, uebaHalfLife))
 	slog.Info("ML行動分析エンジンを開始しました")
 
 	// ─── Behavioral Baseline Engine ───────────────────────────
@@ -1014,19 +1552,15 @@ func main() {
 
 	// ─── Ops Report ────────────────────────────────────────────
 	h.OpsReport = handlers.NewOpsReportHandler(pool)
+	h.OpsReport.PlatformTenantID = api.PlatformTenantID()
 
 	// ─── Behavioral Baseline Rebuilder ───────────────────────
-	go scheduler.NewBaselineRebuilder(pool, behavioralEngine).Run(ctx)
+	safego.Loop("scheduler.BaselineRebuilder", func() { scheduler.NewBaselineRebuilder(pool, behavioralEngine).Run(ctx) })
 	slog.Info("ベースライン再構築ワーカーを開始しました（6時間ごと）")
 
 	// Auto-seed ML training data on first start so the Isolation Forest has a
 	// baseline.  We delay briefly to let the server finish initialising.
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				slog.Error("ML training panic", "panic", r)
-			}
-		}()
+	safego.Go("api.ml-initial-training", func() {
 		// Wait for the server to finish initialising, respecting context cancellation.
 		select {
 		case <-time.After(2 * time.Second):
@@ -1034,7 +1568,7 @@ func main() {
 		case <-ctx.Done():
 			return
 		}
-	}()
+	})
 
 	// ─── Production Readiness: Health Probes ─────────────────
 	h.Health = handlers.NewHealthHandler(pool, Version).WithBuildInfo(Commit, BuildDate)
@@ -1184,15 +1718,21 @@ func main() {
 		Commit:                 Commit,
 		Version:                Version,
 		UpdateLatestVersion:    updateLatestVersion,
+		AgentBinDir:            agentBinDir,
+		AgentRules:             agentRulesHandler,
 		Dispatcher:             dispatcher,
 		UserPrefsStore:         userPrefsStore,
 		DbURL:                  dbURL,
 		TenantEncryptor:        tenantEncryptor,
 		UserStore:              userStore,
+		UserCache:              userCache,
+		AuditStore:             auditStore,
+		IssueToken:             authHandler.IssueToken,
 		Mailer:                 mailer,
 		FrontendURL:            frontendURL,
 		ApiKeyStore:            apiKeyStore,
 		NotifPrefStore:         notifPrefStore,
+		EmailNotifier:          emailNotifier,
 		BaseURL:                baseURL,
 		SuppressionStore:       suppressionStore,
 		QuarantineStore:        quarantineStore,
@@ -1211,16 +1751,43 @@ func main() {
 	slog.Info("REST API サーバーを起動中", "port", apiPort)
 
 	// Graceful shutdown
+	//
+	// **以前はここで `cancel()` するだけだった。** それでは背景の仕事しか
+	// 畳めず、本体は gin の `Run`（= `http.ListenAndServe`）に居座る。
+	// docker は 10 秒、k8s は 30 秒待ってから SIGKILL するので、
+	// **再起動のたびに猶予を使い切り、処理中の要求が途中で切られていた**。
+	// 実測は internal/graceful/cancel_does_not_drain_test.go。
+	//
+	// 順番は「排水 → 背景を畳む」。先に cancel すると、まだ返していない
+	// 要求が参照している最中の仕事を止めてしまう。
+	srv := &http.Server{
+		Addr:    ":" + apiPort,
+		Handler: server.Handler(),
+		// ヘッダを少しずつ送り続けて接続を占有する手（Slowloris）を塞ぐ。
+		// ingestion / detection の metrics サーバと同じ値。
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-
-	go func() {
+	stop := make(chan struct{})
+	safego.Go("api.signal-handler", func() {
 		<-sigCh
 		slog.Info("シャットダウン中...")
-		cancel()
-	}()
+		close(stop)
+	})
 
-	if err := server.Run(":" + apiPort); err != nil {
+	// ★**排水が終わってから戻る。** 素の ListenAndServe は Shutdown を呼んだ
+	// 瞬間に戻るので、以前は main がすぐ抜けて、処理中の要求をプロセスごと
+	// 切り、defer で閉じた DB プールに背景の仕事が触っていた（closed pool）。
+	// docker の既定の猶予は 10 秒なので、排水はその内側の 8 秒で切る。
+	// WebSocket は Hijack 済みで Shutdown の待ち対象に入らない。
+	// 配分（docker の既定の猶予 10 秒の内側）: 排水は最長 5 秒、うち 2 秒を
+	// 過ぎても返らない要求（SSE）は ctx を取り消して抜けさせる。そのあと
+	// 背景を畳み、終了時の保存を最長 3 秒待つ。
+	if err := graceful.ServeUntilDrained(srv, stop, graceful.Drain{
+		Timeout: 5 * time.Second, StreamGrace: 2 * time.Second, Final: 3 * time.Second,
+	}, cancel, &finalFlush); err != nil {
 		slog.Error("REST APIサーバーエラー", "error", err)
 		os.Exit(1)
 	}
@@ -1254,4 +1821,20 @@ func getEnvInt(key string, fallback int) int {
 		return fallback
 	}
 	return n
+}
+
+// getEnvFloat reads a non-negative float env var, returning fallback when unset
+// or invalid. cmd/detection に同じものがある（UEBA_RISK_HALF_LIFE_HOURS を両方が
+// 同じ読み方で読むため）。
+func getEnvFloat(key string, fallback float64) float64 {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil || f < 0 {
+		slog.Warn("環境変数が不正な数値です。デフォルトを使用します", "key", key, "value", v, "default", fallback)
+		return fallback
+	}
+	return f
 }

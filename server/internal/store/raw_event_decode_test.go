@@ -131,3 +131,25 @@ func TestWriteAndReadAgreeOnThePrefix(t *testing.T) {
 		t.Errorf("got %s, want {\"x\":1}", got)
 	}
 }
+
+// AlertStore を通さずに書く経路（detection.AlertPipeline）は ctx にテナントを持たない
+// （名乗り = system）。EncodeRawEvent は**渡された行のテナント**で暗号化し、
+// 読む側（行の tenant_id で復号する）がそのまま読めること。ctx から引くと空になり、
+// 暗号化を有効にしていても平文で残っていた（#1745 のレビュー指摘）。
+func TestEncodeRawEventUsesTheRowTenantNotTheContext(t *testing.T) {
+	const tenant = "00000000-0000-0000-0000-000000000001"
+	s := &AlertStore{encryptor: encryptorForTest(t, tenant)}
+	raw := json.RawMessage(`{"image":"C:\Windows\System32\cmd.exe"}`)
+
+	stored, err := s.EncodeRawEvent(context.Background(), tenant, raw)
+	if err != nil || stored == nil {
+		t.Fatalf("EncodeRawEvent: %v %v", stored, err)
+	}
+	if !IsEncryptedRawEvent(*stored) {
+		t.Fatalf("テナント鍵があるのに平文で書いた: %q", *stored)
+	}
+	got, err := s.decodeRawEvent(context.Background(), tenant, stored)
+	if err != nil || string(got) != string(raw) {
+		t.Errorf("行のテナントで読めない: %s (%v)", got, err)
+	}
+}

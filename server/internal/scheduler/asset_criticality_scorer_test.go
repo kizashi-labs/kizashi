@@ -5,7 +5,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/edr-platform/server/internal/store/dbtest"
 )
 
 func TestTagCriticalityBase(t *testing.T) {
@@ -34,7 +34,7 @@ func TestAssetCriticalityScorer_Calculate(t *testing.T) {
 	if url == "" {
 		t.Skip("TEST_DATABASE_URL not set - skipping asset criticality coverage test")
 	}
-	pool, err := pgxpool.New(context.Background(), url)
+	pool, err := dbtest.NewSystemPool(context.Background(), url)
 	if err != nil {
 		t.Fatalf("pool: %v", err)
 	}

@@ -16,7 +16,7 @@ please open an issue.
 | [Configuration reference](configuration.md) | Every environment variable that matters, and what happens if you leave it unset. |
 | [Troubleshooting](troubleshooting.md) | The failures people actually hit, and how to tell them apart. |
 | [`deploy/install/README.md`](../../deploy/install/README.md) | Agent installer reference — already written in English. Layout, one-liners, update, uninstall. |
-| [`docs/openapi.yaml`](../openapi.yaml) | The REST API. 1,117 paths. See [OpenAPI coverage](../OpenAPI網羅率と同期ゲート.md) for what is verified and what is only a stub. |
+| [`docs/openapi.yaml`](../openapi.yaml) | The REST API. 1,117 paths. |
 
 ## What is only in Japanese
 

@@ -364,6 +364,31 @@ func TestScoreFile_SensitiveFile(t *testing.T) {
 	}
 }
 
+// 読み取り（access）と変更とで、点数は同じ・理由の文言だけが違うこと。
+func TestScoreFile_SensitiveFileReasonFollowsAction(t *testing.T) {
+	d := NewLocalAnomalyDetector()
+	read := d.ScoreFile(makeFileEvent("/etc/shadow", "access"))
+	mod := d.ScoreFile(makeFileEvent("/etc/shadow", "modify"))
+
+	if read.Score != mod.Score {
+		t.Errorf("score differs by action: access=%.2f modify=%.2f", read.Score, mod.Score)
+	}
+	hasReason := func(s AnomalyScore, want string) bool {
+		for _, r := range s.Reasons {
+			if r == want {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasReason(read, "read of sensitive system file") || hasReason(read, "modification of sensitive system file") {
+		t.Errorf("access reasons = %v, want the read wording only", read.Reasons)
+	}
+	if !hasReason(mod, "modification of sensitive system file") {
+		t.Errorf("modify reasons = %v, want the modification wording", mod.Reasons)
+	}
+}
+
 func TestScoreFile_ExecutableInTempDir(t *testing.T) {
 	tests := []struct {
 		name string
@@ -553,5 +578,65 @@ func BenchmarkScoreNetwork(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		_ = d.ScoreNetwork(evt)
+	}
+}
+
+// ─── 親子関係の判定は「実際の親」を見る (#1235) ─────────────────────
+//
+// 以前の逆向きの検査は、表の**すべての親**を回って、子の一覧にこのプロセス名が
+// あるたびに 0.35 を足していた（実際の親は見ていなかった）。powershell.exe は
+// 10 種の親のうち 9 つの一覧に載っているので、親が何であっても
+// 9 × 0.35 = 3.15 → 上限 1.0 でローカルアラートの閾値 (0.85) を超え、理由には
+// "suspicious parent-child process chain" が 9 個並んだ。
+//
+// 実測 (2026-09-24, WIN-ENDPOINT-01): 管理ツールのインベントリ取得
+// （Get-WmiObject -Class Win32_Processor など）が 10 分おきに WARN を出し、
+// agent-stderr.log が 7 日で 4.8MB になっていた。
+
+func TestScoreProcess_InventoryPowerShellIsNotAnAlert(t *testing.T) {
+	d := NewLocalAnomalyDetector()
+	evt := makeProcessEvent("powershell.exe",
+		`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`,
+		`powershell.exe "get-wmiobject -class win32_processor | select-object addresswidth"`)
+	evt.ParentName = "ssm-document-worker.exe"
+	got := d.ScoreProcess(evt)
+	if got.LocalAlert {
+		t.Errorf("インベントリ取得の PowerShell でローカルアラート (score=%v, reasons=%v)", got.Score, got.Reasons)
+	}
+	for _, r := range got.Reasons {
+		if r == "suspicious parent-child process chain" {
+			t.Errorf("親は ssm-document-worker.exe なのに親子関係を理由にしている: %v", got.Reasons)
+		}
+	}
+}
+
+// 親が分からない（親が先に終わった等）ときは、親子関係では点を付けない。
+func TestScoreProcess_UnknownParentAddsNoChainScore(t *testing.T) {
+	d := NewLocalAnomalyDetector()
+	got := d.ScoreProcess(makeProcessEvent("powershell.exe",
+		`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`, "powershell.exe Get-Service"))
+	if got.Score != 0 {
+		t.Errorf("親不明・引数も無害なのに score=%v (reasons=%v)", got.Score, got.Reasons)
+	}
+}
+
+// 本物の不審な連鎖（Office → PowerShell）は 1 回だけ数える。
+func TestScoreProcess_OfficeSpawningPowerShellCountsOnce(t *testing.T) {
+	d := NewLocalAnomalyDetector()
+	evt := makeProcessEvent("powershell.exe",
+		`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`, "powershell.exe Get-Date")
+	evt.ParentName = "WINWORD.EXE"
+	got := d.ScoreProcess(evt)
+	n := 0
+	for _, r := range got.Reasons {
+		if r == "suspicious parent-child process chain" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("親子関係の理由が %d 個 (want 1): %v", n, got.Reasons)
+	}
+	if got.Score < 0.35-1e-9 || got.Score > 0.35+1e-9 {
+		t.Errorf("score=%v, want 0.35（親子関係 1 回分だけ）", got.Score)
 	}
 }

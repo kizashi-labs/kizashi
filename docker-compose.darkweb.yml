@@ -16,12 +16,20 @@
 # 通信先に観測されます。それが許容できない環境では有効にしないでください。
 # ──────────────────────────────────────────────
 
+# 値の理由は docker-compose.yml の x-logging を参照（YAML のアンカーはファイルをまたげない）。
+x-logging: &capped-logging
+  driver: json-file
+  options:
+    max-size: "100m"
+    max-file: "3"
+
 services:
 
   # Tor SOCKS5 プロキシ。.onion の到達性チェックにだけ使います。
   # kizashi-external に置くのは、api から名前解決できるようにするためと、
   # kizashi-internal が internal:true で外に出られないため。
   tor:
+    logging: *capped-logging
     image: peterdavehello/tor-socks-proxy:latest
     container_name: kizashi-tor
     restart: unless-stopped

@@ -99,7 +99,7 @@ func AnalyzeDNSQuery(query string) DNSExfilVerdict {
 		}
 	}
 
-	payloadLabels := exfilPayloadLabels(q)
+	payloadLabels, nameLen := splitExfilPayload(q)
 	payload := strings.Join(payloadLabels, "")
 
 	// Longest label among the PAYLOAD labels only. A suffix label cannot be an
@@ -121,9 +121,10 @@ func AnalyzeDNSQuery(query string) DNSExfilVerdict {
 	}
 
 	// Total length: tunneling crams data into the name, making it unusually long.
-	if len(q) > 80 {
+	// 事業者が決める末尾は含めない（splitExfilPayload）。
+	if nameLen > 80 {
 		add(2, "query length >80")
-	} else if len(q) > 52 {
+	} else if nameLen > 52 {
 		add(1, "query length >52")
 	}
 
@@ -145,14 +146,24 @@ func AnalyzeDNSQuery(query string) DNSExfilVerdict {
 	}
 
 	// High-entropy payload: encoded data, not human-readable hostnames.
-	if len(payload) >= 25 {
+	//
+	// Hyphenated names whose every token is all letters or all digits are words
+	// and numbers, not an encoded chunk — base32/hex never contain '-' and mix
+	// letters with digits inside a token. Their entropy is high only because many
+	// distinct characters appear once. The case that made this necessary is a
+	// bucket named after the AWS account, the usual convention:
+	// "edr-ci-transfer-123456789012.s3.ap-northeast-1.amazonaws.com" scored length
+	// >52 plus entropy 4.0+ and fired sev 7 on both the server and the Windows
+	// measurement endpoint every time the CI live measurement fetched from S3
+	// (2026-11-03).
+	if len(payload) >= 25 && !wordLikeLabels(payloadLabels) {
 		switch e := shannonEntropy(payload); {
 		case e > 4.0:
 			add(2, "high payload entropy >4.0")
 		case e > 3.5:
 			add(1, "elevated payload entropy >3.5")
 		}
-	} else if len(payload) >= 20 && shannonEntropy(payload) > 3.5 {
+	} else if len(payload) >= 20 && !wordLikeLabels(payloadLabels) && shannonEntropy(payload) > 3.5 {
 		add(1, "elevated payload entropy >3.5")
 	}
 
@@ -166,4 +177,39 @@ func AnalyzeDNSQuery(query string) DNSExfilVerdict {
 		Score:      score,
 		Reasons:    reasons,
 	}
+}
+
+// wordLikeLabels reports whether every label is a hyphenated run of tokens that are
+// each all letters or all digits ("edr-ci-transfer-123456789012"). A label without
+// a hyphen never counts: a single all-letter token can still be a base32 chunk that
+// happened to draw no digits.
+func wordLikeLabels(labels []string) bool {
+	if len(labels) == 0 {
+		return false
+	}
+	for _, l := range labels {
+		if !strings.Contains(l, "-") {
+			return false
+		}
+		for _, tok := range strings.Split(l, "-") {
+			if tok == "" {
+				return false
+			}
+			letters, digits := 0, 0
+			for i := 0; i < len(tok); i++ {
+				switch c := tok[i]; {
+				case c >= 'a' && c <= 'z':
+					letters++
+				case c >= '0' && c <= '9':
+					digits++
+				default:
+					return false
+				}
+			}
+			if letters > 0 && digits > 0 {
+				return false
+			}
+		}
+	}
+	return true
 }

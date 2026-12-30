@@ -1,0 +1,320 @@
+# 検証環境が「丸ごと黙った」ことに、外から気づくためのもの。
+#
+# ## なぜ要るか
+#
+# 2026-09-11 に、通知経路の欠陥を 6 層ぶん直しました（#1128 / #1132 / #1134 /
+# #1135 / #1139 / #1143）。**しかし直した監視は全部 EC2 の中で動いています。**
+# 箱が落ちれば監視も一緒に黙ります。**「何も鳴らない」と「全部正常」は、
+# 中から見るかぎり同じ顔です。**
+#
+# #1135 の `EDRWatchdog`（常に発火する拍動）は、この外側の受け手が居て初めて
+# 意味を持ちます。受け手を外部サービスにするとアカウントが要るので、
+# **すでに持っている GitHub の定期実行と失敗通知**を受け手に使います。
+#
+# ## 何を検出できて、何を検出できないか
+#
+# 検出できる: 箱の停止、ネットワーク断、caddy / api / DB の停止
+# 検出できない: 「api は生きているが検知が止まっている」——それは箱の中の
+#               EDRDetectionPipelineStalled が見ます（届く先も #1128 で復旧済み）
+#
+# ## 頻度は 1 時間おき
+#
+# Actions の枠は 2026-09-11 に **同じ日に 2 回**枯渇しています
+# （[[project_ci_billing_block]]）。6 分間隔にすると 1 日 240 回になるので、
+# **1 日 24 回**に抑えました。気づくまで最大 1 時間です。**箱ごと落ちたことに
+# 翌朝まで気づかないより、はるかに良い**という判断です。
+name: Heartbeat (検証環境が黙っていないか)
+
+on:
+  schedule:
+    - cron: '7 * * * *'   # 毎時 7 分。0 分は混むので少しずらす
+  workflow_dispatch:
+
+# 同時に走らせる意味がないので、後発を優先して前を捨てる。
+concurrency:
+  group: heartbeat
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  # 待ち行列の齢を測るため（下の lanes ジョブ）。
+  actions: read
+
+jobs:
+  ping:
+    name: 検証環境の応答
+    # 予算ブロック中はセルフホストへ退避する（deploy/ci-runner/README.md）。
+    # このジョブは Go をビルドしない軽いものなので、CI_RUNNER_LIGHT（軽量ランナー）を
+    # 先に見る。重いジョブの後ろで何十分も待たないため（2026-10-22、キュー 29 本）。
+    runs-on: ${{ vars.CI_RUNNER_LIGHT || vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - name: /health が返るか
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+        run: |
+          set -uo pipefail
+
+          # **秘密が空のまま緑を返さない。** 未設定だと curl が空の URL を
+          # 叩いて、その失敗が「箱が落ちた」と区別できなくなる。
+          if [ -z "${HOST:-}" ]; then
+            echo "::error::DEPLOY_HOST が未設定です。この監視は何も見ていません"
+            exit 1
+          fi
+
+          # **DEPLOY_HOST は SSH 用の生 IP で、そのままでは TLS が張れない。**
+          # Caddy は nip.io の SNI でのみ証明書を出すため、IP で叩くと
+          # ハンドシェイク段階で切られる（curl rc=35 / 0.2 秒で即失敗）。
+          # これは「箱が落ちた」と区別がつかない偽の赤になる。同じことが
+          # docker.yml の deploy 検証でも起きていて、あちらは HTTPS を諦めて
+          # SSH 経由の docker compose ps に切り替えている。ここは外側からの
+          # 監視なので SSH には頼れない。IPv4 なら nip.io 名に直して SNI を通す。
+          # パイプを作らない。`x | grep -q` は pipefail のもとで左辺が
+          # SIGPIPE を拾い、一致したときほど失敗を返す（走査ゲートの指摘）。
+          if [[ "$HOST" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+            sni_host="${HOST//./-}.nip.io"
+          else
+            sni_host="$HOST"
+          fi
+
+          url="https://${sni_host}/health"
+          # 宛先は出さない。IP をダッシュに変えた形は GitHub のマスクに
+          # 引っかからず、秘密がログに素で出てしまう。
+          echo "宛先: 検証環境の /health"
+
+          # **1 回の失敗では落とさない。** 一過性の断で鳴ると、本物の停止が
+          # 「またか」に埋もれる（2026-09-11 に Gitleaks のタイムアウトで
+          # 実際にその形を見た）。30 秒あけて 3 回試す。
+          for i in 1 2 3; do
+            body=$(curl -sS --max-time 20 -w '\n%{http_code}' "$url" 2>&1) && rc=0 || rc=$?
+            code=$(printf '%s' "$body" | tail -1)
+            payload=$(printf '%s' "$body" | sed '$d')
+
+            if [ "$rc" -eq 0 ] && [ "$code" = "200" ]; then
+              echo "  $i 回目: 200 / $payload"
+              # **200 だけでは足りない。** api は生きていても DB が落ちていれば
+              # "db":"error" を返す。中身まで見る。
+              case "$payload" in
+                *'"status":"ok"'*) ;;
+                *) echo "::error::200 は返りましたが status が ok ではありません: $payload"; exit 1 ;;
+              esac
+              case "$payload" in
+                *'"db":"ok"'*) ;;
+                *) echo "::error::200 は返りましたが db が ok ではありません: $payload"; exit 1 ;;
+              esac
+              echo "検証環境は応答しています"
+              exit 0
+            fi
+
+            echo "  $i 回目: 失敗 (curl rc=$rc, http=$code)"
+            [ "$i" -lt 3 ] && sleep 30
+          done
+
+          echo "::error::検証環境が 3 回とも応答しませんでした。箱・ネットワーク・caddy・api・DB のいずれかが停止しています"
+          exit 1
+  # ★**止まったレーンは、赤ではなく「何も起きない」として現れる。**
+  #
+  # 実測 2026-10-28: eBPF ビルドのために重いランナー（`edr-selfhosted`）を
+  # 手順どおり止めたセッションが、撤収（deploy/ci-runner/README.md の最後の
+  # 2 行）を実行しないまま消えた。`edr-selfhosted` を要求する検査は**どれも
+  # 実行できる先が無い**まま 9 時間が過ぎ、待ち行列は 153 件に積み上がった。
+  # 誰も気づかなかったのは、**失敗していないから** —— run は queued のまま、
+  # 赤も緑も出さない。
+  #
+  # **待っているだけの run は、いつまでも判定を出さない。** 実測 2026-10-29:
+  # 最古の待機は 37.6 時間だった（GitHub の文書には 24 時間を超えた run を
+  # 破棄するとあるが、この repo では 37 時間待っている run が残っていた。
+  # **破棄されるかどうかに関わらず、判定は出ていない**）。
+  #
+  # 印（マーカー）の運用も足したが、**人の規律に頼るものは忘れられる**
+  # —— 同じ日に 2 件目だった（1 件目は sparse-checkout の残骸）。忘れても
+  # 気づけるよう、毎時ここで行列の齢を測る。
+  tags-have-releases:
+    name: タグに Release があるか
+    runs-on: ${{ vars.CI_RUNNER_LIGHT || vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      # ★**タグを押しても release.yml が起動しないことがあり、それはどこにも
+      #   赤く出ない。** GitHub はコミット本文に CI 省略の指示があると push の
+      #   ワークフローを 1 本も起動せず、**main の直近 40 件のうち 20 件が、
+      #   その指示を持つ自動コミット**だった（`ci.yml` の deploy-binaries。
+      #   2026-12-15 に廃止したが、強制版のコミットは同じ指示を持ち続ける）。
+      #   つまり**タグを押す先の約半分は、押しても何も起きない**。
+      #
+      #   `Skip CI Guard` は `pull_request_target` でしか走らないので、タグ押しは
+      #   守備範囲の外。**起動しなかったことは測れないので、結果を見る。**
+      #
+      #   実測 (2026-11-13): Release が無い v* タグが 5 本（v1.3.13〜16、
+      #   v1.4.27）。v1.4.27 は 1 か月気づかれなかった。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Release の無いタグを探す
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/tags_without_release.py
+
+  lanes:
+    name: レーンが詰まっていないか
+    # 詰まりを見る側が詰まっては意味がない。必ず軽量ランナーで。
+    runs-on: ${{ vars.CI_RUNNER_LIGHT || vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: 待ち行列に長く残っている run が無いか
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STUCK_LANE_LIMIT_MIN: '90'
+          # 取り除けない孤児の run（カンマ区切り）。cancel・force-cancel・delete の
+          # どれも効かなかったものだけを書く。外した run は毎回 ::warning で出る。
+          # 47900646759: Sync Guard、jobs 空のまま 12-07 から queued（12-14 確認）
+          STUCK_LANE_IGNORE_RUNS: '47900646759'
+        run: |
+          set -uo pipefail
+          # **取得の失敗を 0 件と読み違えない。** 一覧を先にファイルへ落として
+          # 終了コードを見る（パイプの $? は後ろのコマンドの分になる）。
+          if ! gh run list --status queued --limit 300                  --json databaseId,name,headBranch,createdAt > queued.json; then
+            echo "::error::待ち行列の一覧を取得できませんでした。確かめられていません"
+            exit 1
+          fi
+
+          # **行列の齢だけでは「止まった」と「追いついていない」が区別できない。**
+          # 健全に混んでいるレーンには必ず 1 本 in_progress が居て、止まった
+          # レーンには 0 本。実測 2026-10-28: 止まった 9 時間は実行中 0 本、
+          # 立て直した直後は実行中 3 本で**最古の滞留は 24 時間を超えたまま**
+          # だった（main は SHA ごとに concurrency group を分けるので、1 台で
+          # 直列に消化する設計。深い行列は正常状態でも起きる）。
+          #
+          # どちらも赤にする —— 手当てが違うだけ（立て直す／移す）。
+          # ★取れなければ渡さない。**空を 0 と読むと、動いているランナーを
+          #   「止まっている」と報告する**（0 は断定なので）。
+          if gh run list --status in_progress --limit 100 --json databaseId > prog.json; then
+            STUCK_LANE_IN_PROGRESS=$(python3 -c "import json,sys;print(len(json.load(open('prog.json'))))")
+            export STUCK_LANE_IN_PROGRESS
+            echo "実行中: $STUCK_LANE_IN_PROGRESS 本"
+          else
+            echo "::warning::実行中の本数を取得できませんでした。止まっているかは断定しません"
+          fi
+
+          python3 scripts/check_stuck_lane.py queued.json
+
+      - name: 検知そのものが壊れていないか
+        run: python3 scripts/check_stuck_lane_test.py
+
+  # ─── 通知経路が生きているか（台帳 P1-20）───────────────────────────
+  #
+  # 上の `ping` は `/health` を見るだけなので、**箱が生きていれば緑**になる。
+  # 「箱は生きていて Slack だけ落ちた」は検出できない —— そして
+  # `EDRSlackDeliveryFailing` は**その Slack を通って**知らせようとする。
+  # （2026-12-04 に Slack をやめ、出口はメールになった。警報も
+  # `EDRReceiverDeliveryFailing` に改名し、email を見る。この job は integration
+  # ごとに数えるので、メール（integration="email"）も同じ判定に載る。台帳 P1-20）
+  #
+  # 設計上の逃げ道は外側のデッドマンスイッチ（`EDRWatchdog`）だが、
+  # 受け手を外部サービスにするとアカウントが要る。**すでに持っている
+  # AWS OIDC + SSM の経路**で、箱の中の Alertmanager の数字を読む。
+  # 口を開けず、資格情報も増やさない（読むのは /metrics だけで、
+  # 受け手の設定は読まない）。
+  #
+  # ★**累積カウンタの比では、落ちたことが分からない。** Codex の指摘
+  # (2026-11-12) どおりで、最初の版は間違っていた。基準線は `slack` が
+  # 1,154 件成功・0 件失敗。ここから Slack が完全に落ちて 100 件全滅しても
+  # 累積では 100/1254 = 8% で緑、99% に届くには 114,246 回連続の失敗が要る
+  # —— **障害のあいだ毎時緑を返し続ける。** だから Prometheus の
+  # `increase()` を窓（既定 1h）で見る。カウンタのリセットも織り込める。
+  #
+  # 実測 (2026-11-12, 検証EC2、直近 1h):
+  #
+  #   webhook    試行 61 / 失敗 61   **100% 失敗**（watchdog の経路）
+  #   pagerduty  試行  0             累積 806/806 は古い分。この窓では動かない
+  #   slack      試行  0             この窓では 1 度も送っていない
+  #
+  # ★**2026-11-12 に基準線を空にした。** 3 経路とも宛先が設定された:
+  #
+  #   slack      1,154 件成功・0 失敗（元から生きていた）
+  #   webhook    ALERT_WATCHDOG_URL を設定 → 受け手が POST を受信、失敗 0
+  #   pagerduty  ALERT_PAGERDUTY_KEY（試用）を設定 → 試験 critical で total=1 / failed=0
+  #
+  # **基準線に残したままだとこの検査が落ちる** —— 「もう失敗していません。
+  # 一覧から外してください」と言う。直ったことを素通りさせないための意図した
+  # 動作である。
+  # **承認ではなく基準線** —— 恒常的に赤いレーンは読まれなくなり、
+  # 本来の目的（Slack が落ちたことに気づく）を失うため。
+  #
+  # ★**pagerduty を外す理由は、2026-11-12 の実測で変わった。** #1889 では
+  # 「次に鳴ったときに赤くなるべき」として入れていなかったが、秘密ファイルを
+  # 見たら **`pagerduty_key` が 0 バイト**（`ALERT_PAGERDUTY_KEY` が未設定）
+  # だった。つまり**壊れているのではなく、運用者がまだ設定していない**。
+  # 設定していない受け手でレーンを赤くしても、直せるのは利用者だけである。
+  # 代わりに**起動ログが言う**ようにした（docker-compose.yml の entrypoint。
+  # watchdog には警告があったのに pagerduty には無かった）。
+  #
+  # **健全になったら一覧から外す**（残したままだと検査が落ちる）。
+  #
+  # ★**残る穴**: 窓に試行が無い経路は、落ちていても数字が動かない。
+  # つまり**静かな時間帯に Slack が落ちると、次に警報が鳴るまで見えない**。
+  # 連続して見張るには外側の受け手（`ALERT_WATCHDOG_URL`）が要る ——
+  # それは利用者の判断のまま（台帳 P1-20）。
+  notify-path:
+    name: 通知経路が届いているか
+    runs-on: ${{ vars.CI_RUNNER_LIGHT || vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      id-token: write   # GitHub OIDC → AWS
+    env:
+      AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+      DEPLOY_INSTANCE_ID: ${{ vars.DEPLOY_INSTANCE_ID }}
+    steps:
+      # ★**設定が無いときに skip しない。** これは検査なので、回っていない
+      #   ことが緑に見えてはいけない（sg-audit.yml と同じ判断）。
+      - name: 設定を確かめる
+        run: |
+          if [[ -z "${AWS_DEPLOY_ROLE_ARN}" || -z "${DEPLOY_INSTANCE_ID}" ]]; then
+            echo "::error::リポジトリ変数 AWS_DEPLOY_ROLE_ARN / DEPLOY_INSTANCE_ID が" \
+                 "未設定です。この検査は skip しません（回っていないことが緑に" \
+                 "見えるため）。設定は docs/ops/監視ランブック.md。"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: edr-notify-path-${{ github.run_id }}
+          aws-region: ap-northeast-1
+
+      - name: 直近 1 時間に通知を出せているか
+        env:
+          # ★**2026-11-12 に空にした。** 3 経路（slack / webhook / pagerduty）
+          # すべてで宛先が設定され、失敗 0 件になったため。設定されていない
+          # 経路が出たらここに足す —— 外さないと「直った」ことで検査が落ちる
+          # （直ったことを素通りさせないための意図した動作）。
+          #
+          # ★`pagerduty` は**試用**（期限 2026-11-26 ごろ）だったので、
+          # 2026-12-01 に受け手ごと外した（台帳 P1-20）。いまの経路は
+          # slack と webhook の 2 つ。**期限切れの合図はこの検査に頼れなかった**
+          # —— 11-20 を最後に critical が鳴らず、切れた後は 1 度も送っていない
+          # （試行 0 件の窓では何も言えない）。
+          #
+          # ★2026-12-02 に `pushover`（オンコールの呼び出し、恒久の鍵）を足した。
+          # 鍵が未設定の箱では critical のたびに失敗するので、ここに足すかは
+          # 鍵を入れる前に配備するかで決まる。**鍵を入れてから配備する**ので空のまま。
+          #
+          # ★2026-12-04 に Slack をやめ、warning 以下を `email` へ移した。
+          # Slack の受け手は URL が空なら外れるので（deploy/alertmanager/render.sh）、
+          # `slack` は試行 0 件になり、ここに足す必要は無い。`email` も
+          # **宛先を `.env` に入れてから配備する**ので空のまま。
+          ALERTMANAGER_ALLOW_BROKEN: ''
+        run: |
+          set -uo pipefail
+          {
+            echo "set -uo pipefail"
+            echo "export ALERTMANAGER_ALLOW_BROKEN='${ALERTMANAGER_ALLOW_BROKEN}'"
+            cat scripts/alertmanager-delivery-check.sh
+          } > "${RUNNER_TEMP}/notify-path.sh"
+          exec bash deploy/scripts/ssm-run.sh "${DEPLOY_INSTANCE_ID}" "${RUNNER_TEMP}/notify-path.sh" 240
+
+      - name: 検知そのものが壊れていないか
+        run: bash scripts/alertmanager_delivery_check_test.sh

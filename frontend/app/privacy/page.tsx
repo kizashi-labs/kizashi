@@ -18,7 +18,7 @@ export default function PrivacyPage() {
 
       <main className="max-w-3xl mx-auto px-6 py-12">
         <h1 className="text-2xl font-bold text-[#e2e8f4] mb-2">プライバシーポリシー</h1>
-        <p className="text-xs text-[#5a6a7a] mb-8">最終更新日: 2026年3月21日</p>
+        <p className="text-xs text-[#5a6a7a] mb-8">最終更新日: 2026年12月14日</p>
 
         <div className="space-y-8 text-[#8899aa] leading-relaxed text-sm">
 
@@ -56,10 +56,8 @@ export default function PrivacyPage() {
             <p>当社は、収集した情報を安全に保護するため、以下の措置を講じます：</p>
             <ul className="list-disc pl-5 space-y-1">
               <li>通信の暗号化（TLS 1.2 以上）</li>
-              <li>データベースの暗号化</li>
               <li>テナントごとのデータ分離（行レベルセキュリティ）</li>
-              <li>アクセスログの記録と定期的な監査</li>
-              <li>定期的なセキュリティ評価の実施</li>
+              <li>操作の監査ログの記録</li>
             </ul>
             <p className="mt-2">セキュリティイベントデータは、原則としてお客様のテナント内にのみ保存され、契約終了後90日以内に削除します。</p>
           </Section>
@@ -74,9 +72,11 @@ export default function PrivacyPage() {
             <p className="mt-2">当社は以下のサービスプロバイダーを利用します：</p>
             <div className="mt-2 space-y-2">
               {[
+                { name: 'Amazon Web Services（東京リージョン）', purpose: 'インフラストラクチャ', policy: 'https://aws.amazon.com/privacy/' },
                 { name: 'Stripe', purpose: '決済処理', policy: 'https://stripe.com/privacy' },
-                { name: 'Amazon Web Services', purpose: 'インフラストラクチャ', policy: 'https://aws.amazon.com/privacy/' },
-                { name: 'Anthropic (Claude)', purpose: 'AI アシスタント機能', policy: 'https://www.anthropic.com/privacy' },
+                { name: 'Google LLC（Gmail）', purpose: '通知メールの送信', policy: 'https://policies.google.com/privacy' },
+                { name: 'VirusTotal（Google LLC）', purpose: 'ファイルハッシュ・IP アドレス・ドメインの評判照会', policy: 'https://policies.google.com/privacy' },
+                { name: 'Anthropic・OpenAI（米国）', purpose: 'AI 機能（管理者が外部送信に同意した場合のみ）', policy: 'https://www.anthropic.com/legal/privacy' },
               ].map(p => (
                 <div key={p.name} className="flex items-start gap-3 bg-[#0d1220] border border-[#1e2d42] rounded-sm p-3">
                   <div className="flex-1">
@@ -89,7 +89,7 @@ export default function PrivacyPage() {
           </Section>
 
           <Section title="5. Cookieの使用">
-            <p>本サービスは、セッション管理のためにHTTPOnly Cookieを使用します。トラッキングや広告目的のCookieは使用しません。</p>
+            <p>本サービスは、ログイン状態をブラウザのローカルストレージに保存します。トラッキングや広告目的のCookieは使用しません。</p>
           </Section>
 
           <Section title="6. お客様の権利">

@@ -98,9 +98,15 @@ func parseIsolationRuleNames(out []byte) []string {
 }
 
 // existingIsolationRules returns the isolation rules currently present in the
-// Windows Firewall. netsh exits non-zero when nothing matches, so the output is
-// parsed regardless of exit status.
+// Windows Firewall.
+//
+// レジストリ（永続ストア）から読み、読めないときだけ netsh に落ちます
+// （isolate_rules_registry.go）。netsh exits non-zero when nothing matches, so
+// its output is parsed regardless of exit status.
 func existingIsolationRules() []string {
+	if names, err := isolationRulesFromRegistry(); err == nil {
+		return names
+	}
 	out, _ := exec.Command("netsh", "advfirewall", "firewall", "show", "rule", "name=all").CombinedOutput()
 	return parseIsolationRuleNames(out)
 }

@@ -1,0 +1,77 @@
+# EDRSchedulerStalled の閾値の下限（clamp_min 120 秒）の検査。
+#
+# **鳴る側と鳴らない側の両方**を固定します。片側だけだと、下限を外しても
+# （あるいは閾値を `vector(0)` に潰しても）緑のままになります。
+#
+# ## なぜ下限が要るか
+#
+# この警報の閾値は「平均周期の 3 倍」で自己較正します。**scrape 間隔より
+# 速いワーカーでは、その 3 倍が scrape 間隔を下回ります。** そうなると
+# `time() - last_tick` の大半が「次の scrape を待っている時間」になり、
+# ワーカーが正常に回っていても超えます。
+#
+# 実測 (2026-11-09、検証EC2。scrape_interval = 15s):
+#
+#	fileburst_flush  走行 21,418 回 / 平均 1.00 秒 / 閾値 3.00 秒
+#	                 最終 tick 8.4 秒前（うち大半は scrape の遅れ）
+#	                 → 式を満たし、7 日のうち 0.5 時間 firing していた
+#
+# **鳴りっぱなし・鳴ったり止んだりの警報は、本物が来たときに区別が
+# 付きません。** 下限を 120 秒にすると、1 秒周期のワーカーでも
+# 「2 分止まったら鳴る」になり、検出力は落ちません。
+rule_files:
+  - ../rules/edr-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ── 1 秒周期のワーカーが正常に回っている → 鳴らない ──────────────
+  #
+  # time() は標本の添字 × 60 秒。t=40m では time()=2400。
+  #   process_start=0        → 稼働 2400 秒
+  #   runs=2400              → 平均 1.00 秒 → 3 倍 = 3 秒（下限 120 秒に上がる）
+  #   last_tick=2390         → 10 秒前（scrape の遅れぶん）
+  # 下限が無ければ 10 > 3 で**鳴ってしまう**。あれば 10 < 120 で鳴らない。
+  - interval: 1m
+    name: "scrape 間隔より速いワーカーは、正常なら鳴らない"
+    input_series:
+      - series: 'process_start_time_seconds{job="edr-detection",instance="detection:8081"}'
+        values: '0x40'
+      - series: 'edr_scheduler_runs_total{scheduler="fast_flush",job="edr-detection",instance="detection:8081"}'
+        values: '0+60x40'
+      - series: 'edr_scheduler_last_tick_timestamp_seconds{scheduler="fast_flush",job="edr-detection",instance="detection:8081"}'
+        values: '-10+60x40'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: EDRSchedulerStalled
+        exp_alerts: []
+
+  # ── 同じ 1 秒周期のワーカーが本当に止まった → 鳴る ───────────────
+  #
+  # t=10m で止まる（runs も last_tick も凍る）。t=40m では
+  #   runs=600               → 平均 2400/600 = 4 秒 → 3 倍 = 12 秒（下限 120 秒）
+  #   last_tick=600          → 1800 秒前
+  # 1800 > 120 なので条件は t≈12m から真。for: 15m を満たして t=40m で firing。
+  # **下限を入れても、止まったワーカーは 2 分で捕まる。**
+  - interval: 1m
+    name: "止まれば下限を越えて鳴る（検出力は落ちない）"
+    input_series:
+      - series: 'process_start_time_seconds{job="edr-detection",instance="detection:8081"}'
+        values: '0x40'
+      - series: 'edr_scheduler_runs_total{scheduler="fast_flush",job="edr-detection",instance="detection:8081"}'
+        values: '0+60x10 600x30'
+      - series: 'edr_scheduler_last_tick_timestamp_seconds{scheduler="fast_flush",job="edr-detection",instance="detection:8081"}'
+        values: '0+60x10 600x30'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: EDRSchedulerStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: platform
+              scheduler: fast_flush
+              job: edr-detection
+              instance: detection:8081
+            exp_annotations:
+              summary: "スケジューラ 'fast_flush' が止まっています"
+              description: "平均周期の 3 倍（30m 0s）回っていません。 **止まったワーカーが書いた指標は最後の値のまま固まります** —— その値が健全なら、以後は永久に緑に見えます。\n"

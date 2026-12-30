@@ -274,7 +274,8 @@ describe('守られていない作り物', () => {
     const total = Object.entries(counts)
       .filter(([f]) => !(f in GUARDED_ELSEWHERE))
       .reduce((a, [, n]) => a + n, 0)
-    expect(ceilingProblem(total, MOCK_LEAK_CEILING)).toBeNull()
+    const problem = ceilingProblem(total, MOCK_LEAK_CEILING)
+    expect(problem, problem ?? '').toBeNull()
   })
 
   // 許可の理由が、まだコードに残っていること。

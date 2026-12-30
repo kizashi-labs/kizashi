@@ -1,0 +1,239 @@
+# edr_build_cache の 4 本の検査（EDRBuildCachePruneStale / PruneSkipped /
+# CacheLarge / CapNotMet / MetricsMissing）。
+#
+# **鳴る側と鳴らない側の両方**を固定する。閾値だけ書いた試験は、式を
+# 「常に真」に壊しても緑のままになる。
+#
+# 背景（#2069）: ビルドキャッシュの剪定は 2026-10 以前から日次 cron で動いて
+# いて毎日回収していたのに、配布の焼き込みが 48 時間以内に 20GB 以上を作るため
+# ディスクが 3 回埋まった（2026-09-13 に 43GB で 85%、11-05、11-23 に 72%）。
+# 足りなかったのは間隔ではなく量の歯止めで、第 2 段を足した。第 2 段は 2026-11-24 に
+# 作り直してある（`--max-used-space` が上限として機能しないと実機で分かったため、
+# 年齢の下限を 24→12→6→3→1 時間と下げる形にした）。
+# この 4 本は「剪定が効いているか」を見る。ディスクそのものは DiskSpaceLow
+# （70%）/ EDRDiskSpaceLow（80%）が別に見ている。
+#
+# ★**発火を期待する試験では interval を 1m にすること。** サンプルの間隔を
+# 5 分より広げると（例: interval: 1h）系列が失効して途切れ、`for:` の計時が
+# そのたびにリセットされるので、**閾値を超えていても永久に鳴らない**。
+# 2026-11-23 にこれで 2 件空振りした。`for:` の長い警報（Skipped は 24h）は
+# サンプル数が増えるが、間隔を広げて代用してはいけない。
+# 遅れを測る系列は、値を負の時刻にして閾値の直前から始める（time() は 0 起点）。
+#
+# ★**`for:` の長い警報では、間隔を 4m にしてサンプル数を抑えている。** Skipped は
+# for: 24h なので 1m 間隔だと 1 件 1,500 サンプルになり、この 1 ファイルだけで
+# CI が 2 分伸びた（実測 1m57s → 4m 間隔で 23s）。失効幅 5m の内側であれば
+# `for:` の計時は途切れない。**5m 以上に広げないこと。**
+rule_files:
+  - ../rules/edr-infra-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ── Stale: 毎日走っている（遅れが 1 日で一定）→ 鳴らない ──
+  # 剪定は日次なので、遅れ 1 日は正常。閾値 3 日との間に余裕があること。
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_build_cache_prune_last_run_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '-86400+60x400'
+    alert_rule_test:
+      - eval_time: 6h
+        alertname: EDRBuildCachePruneStale
+        exp_alerts: []
+
+  # ── Stale: 止まった（時刻が進まない）→ 3 日を超えてから 1 時間で鳴る ──
+  # 遅れ 3 日ちょうどから始める系列。閾値をまたいだ直後は for: 1h が
+  # 残っているのでまだ鳴らない —— そこを押さえるのがこの試験の主眼。
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_build_cache_prune_last_run_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '-259200x90'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: EDRBuildCachePruneStale
+        exp_alerts: []
+      - eval_time: 1h
+        alertname: EDRBuildCachePruneStale
+        exp_alerts: []
+      - eval_time: 1h30m
+        alertname: EDRBuildCachePruneStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "ビルドキャッシュの剪定が 3 日以上走っていません"
+              description: "日次で書くはずの /var/lib/edr-drift/edr_build_cache.prom が 3d 1h 30m 0s 更新されていません。この間キャッシュは 積もり続け、配布のある週は 2 日で 20GB 以上増えます（2026-11-20〜22 実測）。 `systemctl status edr-build-cache-prune.timer edr-build-cache-prune.service` と `journalctl -u edr-build-cache-prune -n 50` を見てください。"
+
+  # ── Skipped: 実機確認で半日だけ印があった → 鳴らない ──
+  # 印は普通に使われるものなので、短い見送りで鳴らしてはいけない。
+  - interval: 4m
+    input_series:
+      - series: 'kizashi_build_cache_prune_skipped{job="node", instance="node-exporter:9100"}'
+        values: '1x180 0x15'
+    alert_rule_test:
+      - eval_time: 13h
+        alertname: EDRBuildCachePruneSkipped
+        exp_alerts: []
+
+  # ── Skipped: 印が置き忘れられて 24 時間以上見送られた → 鳴る ──
+  # 置き忘れは実際に 18〜36 時間起きている（CLAUDE.md「持ち主が消えた印」）。
+  # 見送りは時刻を進めるので、上の Stale では**鳴らない**。だからこれが要る。
+  - interval: 4m
+    input_series:
+      - series: 'kizashi_build_cache_prune_skipped{job="node", instance="node-exporter:9100"}'
+        values: '1x380'
+    alert_rule_test:
+      - eval_time: 23h
+        alertname: EDRBuildCachePruneSkipped
+        exp_alerts: []
+      - eval_time: 24h30m
+        alertname: EDRBuildCachePruneSkipped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "ビルドキャッシュの剪定が印のため 24 時間以上見送られています"
+              description: "~/edr-platform/.verify-in-progress があるため第 1 段を見送っています。 実機確認が続いているなら正常です。置き忘れなら `scripts/verify-marker.sh show` で期限を見て、期限切れなら `expire` で消してください（`rm` しないこと）。 上限（12GB）を超えれば印があっても削るので、ディスクが埋まることはありません。"
+
+  # ── Skipped: 見送っていない（0）が 25 時間続く → 鳴らない ──
+  # 「系列はあるが 0」で鳴る式（== 0 や >= 0 への書き間違い）を塞ぐ。
+  # ★**for: 24h を越えた時刻で評価すること。** 2026-11-23 にここを 1h で
+  # 評価していて、`== 1` を `>= 0` に壊しても緑のままだった（for が壊れを
+  # 隠す）。`for:` の長い警報の「鳴らない側」は、必ず for を越えて測る。
+  - interval: 4m
+    input_series:
+      - series: 'kizashi_build_cache_prune_skipped{job="node", instance="node-exporter:9100"}'
+        values: '0x380'
+    alert_rule_test:
+      - eval_time: 24h30m
+        alertname: EDRBuildCachePruneSkipped
+        exp_alerts: []
+
+  # ── CacheLarge: 25GB（上限 12GB は超えるが閾値 30GB 未満）→ 鳴らない ──
+  # この警報は「上限が守れていない」を見るもので、上限超えそのものではない。
+  # 第 2 段が削った直後の残量で鳴らせてはいけない。
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_build_cache_reclaimable_bytes{job="node", instance="node-exporter:9100"}'
+        values: '25000000000x480'
+    alert_rule_test:
+      - eval_time: 7h
+        alertname: EDRBuildCacheLarge
+        exp_alerts: []
+
+  # ── CacheLarge: 合計は 40GB だが、共有分を除くと 10GB → 鳴らない ──
+  # 合計（kizashi_build_cache_bytes）で見る式に戻すと赤になる。
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_build_cache_bytes{job="node", instance="node-exporter:9100"}'
+        values: '40000000000x480'
+      - series: 'kizashi_build_cache_reclaimable_bytes{job="node", instance="node-exporter:9100"}'
+        values: '10000000000x480'
+    alert_rule_test:
+      - eval_time: 7h
+        alertname: EDRBuildCacheLarge
+        exp_alerts: []
+
+  # ── CacheLarge: 30GiB のまま 6 時間 → 鳴る ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_build_cache_reclaimable_bytes{job="node", instance="node-exporter:9100"}'
+        values: '32212254720x480'
+    alert_rule_test:
+      - eval_time: 5h
+        alertname: EDRBuildCacheLarge
+        exp_alerts: []
+      - eval_time: 7h
+        alertname: EDRBuildCacheLarge
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "ビルドキャッシュが 30GB を超えたままです（上限 12GB が守れていません）"
+              description: "イメージと共有している分を除いて、ビルドキャッシュが 30GiB あります。第 2 段は上限 12GB を超えていれば年齢の下限を 24→12→6→3→1 時間と下げますが、剪定は 1 日 1 回なので、前回の剪定の後に焼いた分か、床（1 時間）まで下げても 落ちなかった分です。 `scripts/build-cache-prune.sh list` で件数と量を見て、 `journalctl -u edr-build-cache-prune -n 50` で第 2 段がどの段まで下げたかを 確かめてください。2026-09-13 には 43GB でディスクが 85% まで埋まりました。"
+
+  # ── CapNotMet: 床まで下げても上限を下回れなかったのが 2 時間続く → 鳴る ──
+  # ★この系列は「第 2 段が仕事をしなかった」を黙らせないためにある。初版の
+  # 第 2 段（--max-used-space）は上限を 1.59GB 超えていても 0B しか回収せず、
+  # 網は CacheLarge（30GB）だけだったので DiskSpaceLow が先に鳴った。
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_build_cache_prune_cap_not_met{job="node", instance="node-exporter:9100"}'
+        values: '1x200'
+    alert_rule_test:
+      - eval_time: 1h
+        alertname: EDRBuildCachePruneCapNotMet
+        exp_alerts: []
+      - eval_time: 2h30m
+        alertname: EDRBuildCachePruneCapNotMet
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "ビルドキャッシュの剪定が、床まで下げても上限を下回れていません"
+              description: "第 2 段が年齢の下限を床（既定 1 時間）まで下げても、イメージと共有している分を 除いた量が上限 12GB を下回りませんでした。剪定の直前に焼いた分なら次の剪定で 減ります。続くならディスクが埋まります（過去に 3 回埋まっています）。 `journalctl -u edr-build-cache-prune -n 50` でどの段まで下げたかを見て、 `docker buildx du --verbose` で Shared: false の行の Last used を見てください。 1 時間より古いのに残っていれば、新しいからではない別の理由です。"
+
+  # ── CapNotMet: 焼いている最中で一時的に下回れなかった（1 時間）→ 鳴らない ──
+  # 配布の焼き込み中は床より新しいキャッシュだけになりうる。短い 1 回で鳴らさない。
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_build_cache_prune_cap_not_met{job="node", instance="node-exporter:9100"}'
+        values: '1x60 0x120'
+    alert_rule_test:
+      - eval_time: 3h
+        alertname: EDRBuildCachePruneCapNotMet
+        exp_alerts: []
+
+  # ── CapNotMet: 下回れている（0）が続く → 鳴らない ──
+  # 「系列はあるが 0」で鳴る式を塞ぐ。for: 2h を越えた時刻で測る。
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_build_cache_prune_cap_not_met{job="node", instance="node-exporter:9100"}'
+        values: '0x200'
+    alert_rule_test:
+      - eval_time: 2h30m
+        alertname: EDRBuildCachePruneCapNotMet
+        exp_alerts: []
+
+  # ── MetricsMissing: textfile ごと消えた → 15 分で鳴る。Stale は黙る ──
+  # 「遅れていない」と「見ていない」を分ける。系列が無いと上の 3 本は何も
+  # 返さずに沈黙するので、消えたこと自体を別に鳴らす。
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_build_cache_prune_last_run_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '0+60x60 _x120'
+    alert_rule_test:
+      - eval_time: 1h10m
+        alertname: EDRBuildCacheMetricsMissing
+        exp_alerts: []
+      - eval_time: 1h40m
+        alertname: EDRBuildCachePruneStale
+        exp_alerts: []
+      - eval_time: 1h40m
+        alertname: EDRBuildCacheMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "ビルドキャッシュの剪定の指標が消えました（textfile が無い・読めない）"
+              description: "以前は取れていた kizashi_build_cache_* が今は取れていません。この間、 EDRBuildCachePruneStale も EDRBuildCacheLarge も**鳴りません**。 /var/lib/edr-drift/edr_build_cache.prom があるか、node-exporter の node_textfile_scrape_error を見てください。 意図して外したなら、この警報は 30 日で消えます。"
+
+  # ── MetricsMissing: 一度も書かれていない（タイマーを入れていないホスト）→ 鳴らない ──
+  - interval: 1m
+    input_series:
+      - series: 'up{job="node", instance="node-exporter:9100"}'
+        values: '1x120'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: EDRBuildCacheMetricsMissing
+        exp_alerts: []

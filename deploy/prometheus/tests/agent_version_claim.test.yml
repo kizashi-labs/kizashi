@@ -1,0 +1,71 @@
+# EDRAgentVersionClaimUnverified の単体検査。
+#
+# **実データでは検証できません。** 健全な配備ではこの系列は 0 のままなので、
+# 実機に当てて「鳴らない」ことを確かめても、それは「正しく黙っている」と
+# 「材料が無くて黙っている」のどちらでも同じ形をします
+# （2026-10-06 の実測では、食い違いが 182 回起きていたのに**系列そのものが
+# 無かった**ので、何も鳴りませんでした）。
+#
+# なので材料を合成して、**鳴る側と鳴らない側と、直ったら止まる側**の
+# 3 つを固定します。1 つだけだと expr を `vector(1)` や `vector(0)` に
+# 潰しても緑のままです。
+rule_files:
+  - ../rules/edr-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ── 食い違いが無い（健全） ──────────────────────────────────────────
+  - interval: 1m
+    name: "食い違いが 0 なら鳴らない"
+    input_series:
+      - series: 'edr_agent_version_claim_unverified{job="edr-api",instance="api:8080"}'
+        values: '0+0x120'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: EDRAgentVersionClaimUnverified
+        exp_alerts: []
+
+  # ── 更新の直後（端末が先、こちらが後）は鳴らない ────────────────────
+  #
+  # 認証済みの経路が生きていれば次のハートビートで揃います。20 分で
+  # 鳴ってしまうと、正常な更新のたびに鳴ります。
+  - interval: 1m
+    name: "20 分の食い違いでは鳴らない（for: 30m）"
+    input_series:
+      - series: 'edr_agent_version_claim_unverified{job="edr-api",instance="api:8080"}'
+        values: '2+0x20'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: EDRAgentVersionClaimUnverified
+        exp_alerts: []
+
+  # ── 揃う経路が無い（これが 2026-10-06 に起きていた状態） ─────────────
+  - interval: 1m
+    name: "30 分を超えて食い違ったままなら鳴る"
+    input_series:
+      - series: 'edr_agent_version_claim_unverified{job="edr-api",instance="api:8080"}'
+        values: '2+0x120'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: EDRAgentVersionClaimUnverified
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: platform
+              job: edr-api
+              instance: api:8080
+            exp_annotations:
+              summary: "画面の版が実体と食い違っています（2 台）"
+              description: |-
+                2 台の端末が、こちらが持っている版と違う版を申告しています。
+                **その端末は認証済みの経路でハートビートを送れていません。**
+                確かめ方（画面と DB は当てになりません）:
+                  * 端末で実体を測る: edr-agent --version と実体の sha256
+                  * api のログ: 「未認証の要求が申告した身元の値を無視しました」の件数
+                  * 秘密値の提示: agents の rest_token_used_at が NULL のままか
+                  * gRPC に繋げているか: 端末から ingestion の 9091 へ到達するか
+                直し方は 2 つのどちらかで、どちらも運用側です:
+                  * 端末が mTLS の gRPC ハートビートに繋がるようにする
+                  * 移行を終えて秘密値を提示させる（EDR_AGENT_REST_AUTH）
+              runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edragentversionclaimunverified"

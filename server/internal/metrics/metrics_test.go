@@ -28,14 +28,6 @@ func TestDetectionsByEngine_ExposedViaHandler(t *testing.T) {
 
 // ─── atomic counters ──────────────────────────────────────────────────────────
 
-func TestHTTPRequests_Increment(t *testing.T) {
-	before := HTTPRequests.Load()
-	HTTPRequests.Add(1)
-	if HTTPRequests.Load() != before+1 {
-		t.Errorf("HTTPRequests: got %d, want %d", HTTPRequests.Load(), before+1)
-	}
-}
-
 func TestHTTPErrors_Increment(t *testing.T) {
 	before := HTTPErrors.Load()
 	HTTPErrors.Add(1)

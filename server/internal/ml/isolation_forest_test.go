@@ -280,8 +280,9 @@ func TestProcessLineageAnalyzer(t *testing.T) {
 		{"services.exe", "cmd.exe", true},
 		{"iexplore.exe", "cmd.exe", true},
 		{"schtasks.exe", "powershell.exe", true},
-		{"sudo", "bash", true},
 		// Non-suspicious pairs.
+		// sudo → bash は運用の道具が毎回作るので表から外した（process_lineage.go）。
+		{"sudo", "bash", false},
 		{"explorer.exe", "notepad.exe", false},
 		{"chrome.exe", "chrome.exe", false},
 		{"bash", "ls", false},

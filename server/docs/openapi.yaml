@@ -33,7 +33,7 @@ info:
 servers:
   - url: http://localhost:8080
     description: 開発サーバー
-  - url: https://api.kizashi-edr.example.com
+  - url: https://api.kizashi.example.com
     description: 本番サーバー
 
 security:
@@ -535,6 +535,16 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
   /api/v1/users/{id}:
+    get:
+      tags: [users]
+      summary: GET /api/v1/users/{id}
+      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
+      operationId: getUsersId
+      x-generated: true
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Undocumented" }
     put:
       operationId: updateUser
       tags: [users]
@@ -695,63 +705,6 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
 
-  # ── Enrollment ────────────────────────────────────────────────────
-  /api/v1/enrollment/request:
-    post:
-      operationId: requestEnrollment
-      tags: [Enrollment]
-      summary: エージェント登録リクエスト
-      security: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [hostname, os, agent_version]
-              properties:
-                hostname: { type: string }
-                os: { type: string, enum: [windows, linux, macos] }
-                agent_version: { type: string }
-                enrollment_token: { type: string }
-      responses:
-        "200":
-          description: 登録成功
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  agent_id:
-                    type: string
-                    format: uuid
-                  config_url: { type: string }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "429": { $ref: "#/components/responses/TooManyRequests" }
-  /api/v1/admin/enrollment/requests:
-    get:
-      operationId: listEnrollmentRequests
-      tags: [Enrollment]
-      summary: 登録リクエスト一覧（管理者）
-      responses:
-        "200":
-          description: 登録リクエスト一覧
-        "401": { $ref: "#/components/responses/Unauthorized" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-  /api/v1/admin/enrollment/requests/{id}/approve:
-    post:
-      operationId: approveEnrollmentRequest
-      tags: [Enrollment]
-      summary: 登録リクエスト承認
-      parameters:
-        - $ref: "#/components/parameters/ID"
-      responses:
-        "200":
-          description: 承認成功
-        "401": { $ref: "#/components/responses/Unauthorized" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "404": { $ref: "#/components/responses/NotFound" }
-
   # ── Notifications ─────────────────────────────────────────────────
   /api/v1/dashboard/summary:
     get:
@@ -819,7 +772,30 @@ paths:
                   investigating:
                     type: integer
 
-  # ── Users ──────────────────────────────────────────────────────
+  # ── Health ────────────────────────────────────────────────────
+  /api/v1/agents/{id}/cert/ca:
+    get:
+      operationId: getAgentsIdCertCa
+      tags: [agents]
+      summary: CA証明書取得
+      description: エージェントがmTLSトラストチェーンを構成するためのCA証明書PEMを返します。認証不要。
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: CA証明書PEM
+          content:
+            application/x-pem-file:
+              schema:
+                type: string
+        '503':
+          description: CAが初期化されていません
   /api/v1/alerts/{id}/enrich:
     post:
       operationId: postAlertsIdEnrich
@@ -919,29 +895,6 @@ paths:
                   expires_at:
                     type: string
                     format: date-time
-
-  # ── Vulnerabilities ───────────────────────────────────────────────
-
-  /api/v1/admin/enrollment/requests/{id}/deny:
-    post:
-      operationId: rejectEnrollmentRequest
-      tags: [Enrollment]
-      summary: 登録リクエスト拒否
-      parameters:
-        - $ref: "#/components/parameters/ID"
-      requestBody:
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                reason: { type: string }
-      responses:
-        "200":
-          description: 拒否成功
-        "401": { $ref: "#/components/responses/Unauthorized" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "404": { $ref: "#/components/responses/NotFound" }
 
   # ── SOC Tickets ──────────────────────────────────────────────────
 
@@ -1109,6 +1062,39 @@ paths:
               schema:
                 type: string
 
+  /api/v1/events/{id}:
+    get:
+      tags: [events]
+      summary: GET /api/v1/events/{id}
+      description: イベントを 1 件返す。time（イベントの時刻）を付けると、その前後だけを探すので速い。応答の形状は未記載。
+      operationId: getEventsId
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: time, in: query, required: false, schema: { type: string, format: date-time }, description: "一覧の timestamp。付けないと全期間を探し、10 秒で打ち切って 504 を返す。" }
+      responses:
+        "200": { $ref: "#/components/responses/Undocumented" }
+
+  /api/v1/contact:
+    get:
+      tags: [contact]
+      summary: 画面に出す問い合わせ先
+      description: |
+        サーバの `SUPPORT_EMAIL` と `SALES_EMAIL` を返す。未設定・読めない値・
+        説明用のドメイン（example.com など）は空文字。
+      operationId: getContact
+      security: []
+      responses:
+        "200":
+          description: 問い合わせ先
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [support_email, sales_email]
+                properties:
+                  support_email: { type: string }
+                  sales_email: { type: string }
+
   # ══════════════════════════════════════════════════════════════════
   # 以下は openapi-sync による自動生成。手で編集しないこと（次回の
   # 同期で消えます）。中身を書くときは、この操作を上の手書きセクションへ
@@ -1172,66 +1158,6 @@ paths:
       summary: DELETE /api/v1/admin/certificates/{id}
       description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
       operationId: deleteAdminCertificatesId
-      x-generated: true
-      parameters:
-        - { name: id, in: path, required: true, schema: { type: string } }
-      responses:
-        "200": { $ref: "#/components/responses/Undocumented" }
-
-  /api/v1/admin/enrollment/rules:
-    get:
-      tags: [admin]
-      summary: GET /api/v1/admin/enrollment/rules
-      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
-      operationId: getAdminEnrollmentRules
-      x-generated: true
-      responses:
-        "200": { $ref: "#/components/responses/Undocumented" }
-    post:
-      tags: [admin]
-      summary: POST /api/v1/admin/enrollment/rules
-      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
-      operationId: postAdminEnrollmentRules
-      x-generated: true
-      responses:
-        "200": { $ref: "#/components/responses/Undocumented" }
-
-  /api/v1/admin/enrollment/rules/{id}:
-    delete:
-      tags: [admin]
-      summary: DELETE /api/v1/admin/enrollment/rules/{id}
-      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
-      operationId: deleteAdminEnrollmentRulesId
-      x-generated: true
-      parameters:
-        - { name: id, in: path, required: true, schema: { type: string } }
-      responses:
-        "200": { $ref: "#/components/responses/Undocumented" }
-
-  /api/v1/admin/installer/tokens:
-    get:
-      tags: [admin]
-      summary: GET /api/v1/admin/installer/tokens
-      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
-      operationId: getAdminInstallerTokens
-      x-generated: true
-      responses:
-        "200": { $ref: "#/components/responses/Undocumented" }
-    post:
-      tags: [admin]
-      summary: POST /api/v1/admin/installer/tokens
-      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
-      operationId: postAdminInstallerTokens
-      x-generated: true
-      responses:
-        "200": { $ref: "#/components/responses/Undocumented" }
-
-  /api/v1/admin/installer/tokens/{id}:
-    delete:
-      tags: [admin]
-      summary: DELETE /api/v1/admin/installer/tokens/{id}
-      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
-      operationId: deleteAdminInstallerTokensId
       x-generated: true
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
@@ -1378,6 +1304,30 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Undocumented" }
 
+  /api/v1/admin/users/{id}/force-reset:
+    post:
+      tags: [admin]
+      summary: POST /api/v1/admin/users/{id}/force-reset
+      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
+      operationId: postAdminUsersIdForceReset
+      x-generated: true
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Undocumented" }
+
+  /api/v1/admin/users/{id}/lock:
+    put:
+      tags: [admin]
+      summary: PUT /api/v1/admin/users/{id}/lock
+      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
+      operationId: putAdminUsersIdLock
+      x-generated: true
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Undocumented" }
+
   /api/v1/admin/users/{id}/sessions:
     delete:
       tags: [admin]
@@ -1442,6 +1392,28 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Undocumented" }
 
+  /api/v1/agents/release-manifest:
+    get:
+      tags: [agents]
+      summary: GET /api/v1/agents/release-manifest
+      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
+      operationId: getAgentsReleaseManifest
+      x-generated: true
+      security: []
+      responses:
+        "200": { $ref: "#/components/responses/Undocumented" }
+
+  /api/v1/agents/release-manifest.sig:
+    get:
+      tags: [agents]
+      summary: GET /api/v1/agents/release-manifest.sig
+      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
+      operationId: getAgentsReleaseManifestSig
+      x-generated: true
+      security: []
+      responses:
+        "200": { $ref: "#/components/responses/Undocumented" }
+
   /api/v1/agents/risk-scores:
     get:
       tags: [agents]
@@ -1483,6 +1455,18 @@ paths:
       summary: GET /api/v1/agents/{id}/events
       description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
       operationId: getAgentsIdEvents
+      x-generated: true
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Undocumented" }
+
+  /api/v1/agents/{id}/generations:
+    get:
+      tags: [agents]
+      summary: GET /api/v1/agents/{id}/generations
+      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
+      operationId: getAgentsIdGenerations
       x-generated: true
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
@@ -1612,6 +1596,19 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Undocumented" }
 
+  /api/v1/agents/{id}/rules:
+    get:
+      tags: [agents]
+      summary: GET /api/v1/agents/{id}/rules
+      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
+      operationId: getAgentsIdRules
+      x-generated: true
+      security: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Undocumented" }
+
   /api/v1/agents/{id}/scan:
     post:
       tags: [agents]
@@ -1658,6 +1655,16 @@ paths:
       x-generated: true
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Undocumented" }
+
+  /api/v1/alerts/aggregate:
+    get:
+      tags: [alerts]
+      summary: GET /api/v1/alerts/aggregate
+      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
+      operationId: getAlertsAggregate
+      x-generated: true
       responses:
         "200": { $ref: "#/components/responses/Undocumented" }
 
@@ -1913,6 +1920,16 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Undocumented" }
 
+  /api/v1/auth/ws-ticket:
+    post:
+      tags: [auth]
+      summary: POST /api/v1/auth/ws-ticket
+      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
+      operationId: postAuthWsTicket
+      x-generated: true
+      responses:
+        "200": { $ref: "#/components/responses/Undocumented" }
+
   /api/v1/dashboard:
     get:
       tags: [dashboard]
@@ -2041,18 +2058,6 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Undocumented" }
 
-  /api/v1/events/{id}:
-    get:
-      tags: [events]
-      summary: GET /api/v1/events/{id}
-      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
-      operationId: getEventsId
-      x-generated: true
-      parameters:
-        - { name: id, in: path, required: true, schema: { type: string } }
-      responses:
-        "200": { $ref: "#/components/responses/Undocumented" }
-
   /api/v1/groups:
     get:
       tags: [groups]
@@ -2121,7 +2126,6 @@ paths:
       description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
       operationId: getHealthDetailed
       x-generated: true
-      security: []
       responses:
         "200": { $ref: "#/components/responses/Undocumented" }
 
@@ -2165,7 +2169,6 @@ paths:
       description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
       operationId: getIngestWazuhStatus
       x-generated: true
-      security: []
       responses:
         "200": { $ref: "#/components/responses/Undocumented" }
 
@@ -2218,6 +2221,19 @@ paths:
       parameters:
         - { name: os, in: path, required: true, schema: { type: string } }
         - { name: arch, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Undocumented" }
+
+  /api/v1/installer/uninstall/{os}:
+    get:
+      tags: [installer]
+      summary: GET /api/v1/installer/uninstall/{os}
+      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
+      operationId: getInstallerUninstallOs
+      x-generated: true
+      security: []
+      parameters:
+        - { name: os, in: path, required: true, schema: { type: string } }
       responses:
         "200": { $ref: "#/components/responses/Undocumented" }
 
@@ -2375,6 +2391,66 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Undocumented" }
 
+  /api/v1/settings/enrollment-token/legacy:
+    get:
+      tags: [settings]
+      summary: GET /api/v1/settings/enrollment-token/legacy
+      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
+      operationId: getSettingsEnrollmentTokenLegacy
+      x-generated: true
+      responses:
+        "200": { $ref: "#/components/responses/Undocumented" }
+    put:
+      tags: [settings]
+      summary: PUT /api/v1/settings/enrollment-token/legacy
+      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
+      operationId: putSettingsEnrollmentTokenLegacy
+      x-generated: true
+      responses:
+        "200": { $ref: "#/components/responses/Undocumented" }
+
+  /api/v1/settings/enrollment-tokens:
+    get:
+      tags: [settings]
+      summary: GET /api/v1/settings/enrollment-tokens
+      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
+      operationId: getSettingsEnrollmentTokens
+      x-generated: true
+      responses:
+        "200": { $ref: "#/components/responses/Undocumented" }
+    post:
+      tags: [settings]
+      summary: POST /api/v1/settings/enrollment-tokens
+      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
+      operationId: postSettingsEnrollmentTokens
+      x-generated: true
+      responses:
+        "200": { $ref: "#/components/responses/Undocumented" }
+
+  /api/v1/settings/enrollment-tokens/{id}/agents:
+    get:
+      tags: [settings]
+      summary: GET /api/v1/settings/enrollment-tokens/{id}/agents
+      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
+      operationId: getSettingsEnrollmentTokensIdAgents
+      x-generated: true
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Undocumented" }
+
+  /api/v1/settings/enrollment-tokens/{id}/revoke:
+    post:
+      tags: [settings]
+      summary: POST /api/v1/settings/enrollment-tokens/{id}/revoke
+      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
+      operationId: postSettingsEnrollmentTokensIdRevoke
+      x-generated: true
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Undocumented" }
+
   /api/v1/soc/sla:
     get:
       tags: [soc]
@@ -2402,7 +2478,6 @@ paths:
       description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
       operationId: getStatus
       x-generated: true
-      security: []
       responses:
         "200": { $ref: "#/components/responses/Undocumented" }
 
@@ -2466,16 +2541,6 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Undocumented" }
 
-  /api/v1/threat-models:
-    post:
-      tags: [threat-models]
-      summary: POST /api/v1/threat-models
-      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
-      operationId: postThreatModels
-      x-generated: true
-      responses:
-        "200": { $ref: "#/components/responses/Undocumented" }
-
   /api/v1/user/preferences:
     get:
       tags: [user]
@@ -2529,6 +2594,30 @@ paths:
       description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
       operationId: putUsersMeNotificationPrefs
       x-generated: true
+      responses:
+        "200": { $ref: "#/components/responses/Undocumented" }
+
+  /api/v1/users/{id}/mfa/disable:
+    post:
+      tags: [users]
+      summary: POST /api/v1/users/{id}/mfa/disable
+      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
+      operationId: postUsersIdMfaDisable
+      x-generated: true
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Undocumented" }
+
+  /api/v1/users/{id}/mfa/reset:
+    post:
+      tags: [users]
+      summary: POST /api/v1/users/{id}/mfa/reset
+      description: 実装の存在のみ自動検証。要求/応答の形状は未記載。
+      operationId: postUsersIdMfaReset
+      x-generated: true
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
       responses:
         "200": { $ref: "#/components/responses/Undocumented" }
 
@@ -2750,6 +2839,172 @@ components:
               - $ref: "#/components/schemas/AgentLimitReachedError"
 
   schemas:
+    MalwareFamilies:
+      type: object
+      properties:
+        families:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              unknown: { type: boolean, description: "Unknown malware など名前の無いまとまり" }
+              ioc_count: { type: integer }
+              active_count: { type: integer }
+              by_type: { type: object, additionalProperties: { type: integer } }
+              first_seen: { type: string, format: date-time, nullable: true }
+              last_seen: { type: string, format: date-time, nullable: true }
+              hits_30d: { type: integer }
+              last_hit: { type: string, format: date-time, nullable: true }
+        total: { type: integer }
+        ioc_total: { type: integer }
+        families_with_hits: { type: integer }
+        source: { type: string }
+        active_total: { type: integer, description: 有効な IOC の合計。0 なら端末での照合に効いていない }
+        last_ioc_seen: { type: string, format: date-time, nullable: true }
+        feeds:
+          type: array
+          description: ThreatFox の取り込み設定（source_format=threatfox_csv）。空・無効・最終同期が古い、をそのまま返す
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              is_active: { type: boolean }
+              last_sync_at: { type: string, format: date-time, nullable: true }
+              last_success_at: { type: string, format: date-time, nullable: true, description: 取り込みが最後に成功した時刻。失敗した回は last_sync_at だけが進む }
+              last_count: { type: integer }
+        last_import_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 取り込みが最後に成功した時刻（feeds の last_success_at の最大）。last_sync_at は取得に失敗しても進むので、止まりの判定にはこちらを使う
+    MalwareFamilyIOCs:
+      type: object
+      properties:
+        family: { type: string }
+        iocs:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              type: { type: string }
+              value: { type: string }
+              is_active: { type: boolean }
+              confidence: { type: integer }
+              first_seen: { type: string, format: date-time, nullable: true }
+              last_seen: { type: string, format: date-time, nullable: true }
+              hits_30d: { type: integer }
+              last_hit: { type: string, format: date-time, nullable: true }
+        total: { type: integer }
+        truncated: { type: boolean }
+    NetworkFlows:
+      type: object
+      properties:
+        flows:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              time: { type: string, format: date-time }
+              agent_id: { type: string }
+              hostname: { type: string }
+              src_ip: { type: string }
+              src_port: { type: integer }
+              dst_ip: { type: string }
+              dst_port: { type: integer }
+              protocol: { type: string }
+              direction: { type: string }
+              pid: { type: integer }
+              process_name: { type: string }
+              image_path: { type: string }
+              username: { type: string }
+              threat_intel_matched: { type: boolean }
+              threat_intel_source: { type: string }
+              destination_unknown: { type: boolean }
+        total: { type: integer }
+        truncated: { type: boolean }
+        unknown_destination: { type: integer }
+        endpoints: { type: integer }
+        top_destinations:
+          type: array
+          items:
+            type: object
+            properties:
+              dst_ip: { type: string }
+              dst_port: { type: integer }
+              count: { type: integer }
+              endpoints: { type: integer }
+              processes: { type: array, items: { type: string } }
+              last_seen: { type: string, format: date-time }
+        range: { type: string }
+        since: { type: string, format: date-time }
+    NetworkDNS:
+      type: object
+      properties:
+        queries:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              time: { type: string, format: date-time }
+              agent_id: { type: string }
+              hostname: { type: string }
+              query: { type: string }
+              query_type: { type: string }
+              answers: { type: array, items: { type: string } }
+              pid: { type: integer }
+              process_name: { type: string }
+              username: { type: string }
+        total: { type: integer }
+        truncated: { type: boolean }
+        top_queries:
+          type: array
+          items:
+            type: object
+            properties:
+              query: { type: string }
+              count: { type: integer }
+              endpoints: { type: integer }
+        range: { type: string }
+        since: { type: string, format: date-time }
+    CustomField:
+      type: object
+      properties:
+        id: { type: string }
+        entity_type: { type: string, enum: [alert, endpoint] }
+        field_name: { type: string }
+        display_name: { type: string }
+        field_type: { type: string, enum: [text, number, boolean, select, date] }
+        required: { type: boolean }
+        default_value: { type: string, nullable: true }
+        options: { type: array, items: { type: string } }
+        enabled: { type: boolean }
+        display_order: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    CustomFieldInput:
+      type: object
+      properties:
+        entity_type: { type: string, enum: [alert, endpoint], description: 作成では必須。作成後は変えられない }
+        field_name: { type: string, description: 作成では必須。作成後は変えられない }
+        display_name: { type: string }
+        field_type: { type: string, enum: [text, number, boolean, select, date], description: 作成では必須。作成後は変えられない }
+        required: { type: boolean }
+        default_value: { type: string, description: 空文字で既定値を外す }
+        options: { type: array, items: { type: string }, description: select の選択肢 }
+        enabled: { type: boolean }
+        display_order: { type: integer }
+    CustomFieldValue:
+      allOf:
+        - { $ref: "#/components/schemas/CustomField" }
+        - type: object
+          properties:
+            value: { type: string, nullable: true, description: null は未入力 }
+            updated_by: { type: string }
+            value_updated_at: { type: string, format: date-time }
     SuppressionConditions:
       type: object
       description: |
@@ -2786,6 +3041,12 @@ components:
         parent_process:
           type: string
           description: 親プロセス画像パスの後方一致
+        dns_query_suffix:
+          type: string
+          description: >-
+            DNS 問い合わせ名のラベル境界つき後方一致。`nip.io` は `a.nip.io` と
+            `nip.io` に当たるが `evil-nip.io` には当たらない (部分一致ではない)。
+            ラベルが 1 つだけの値 (`com` など) は絞り込みとみなされない
 
     Tenant:
       type: object

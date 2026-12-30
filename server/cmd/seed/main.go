@@ -9,6 +9,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -16,7 +17,10 @@ import (
 	"os"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/edr-platform/server/internal/alertstatus"
 )
 
 func main() {
@@ -214,9 +218,9 @@ func (s *Seeder) seedRansomware(ctx context.Context) error {
 		// テクニックの実列は mitre_technique。シナリオ側は rules 表を作らない
 		// ので、ルール名は description に残す (捨てると何が鳴ったか追えない)。
 		_, err := s.pool.Exec(ctx, `
-			INSERT INTO alerts (agent_id, title, description, severity, status,
-				mitre_technique, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+			INSERT INTO alerts (rule_key, agent_id, title, description, severity, status,
+				mitre_technique, created_at, updated_at, source)
+			VALUES ('detector:seed_demo', $1, $2, $3, $4, $5, $6, $7, $7, 'seed')
 			ON CONFLICT DO NOTHING`,
 			agentID, a.title,
 			fmt.Sprintf("LockBit 3.0 キャンペーン検知: %s [LockBit-Detection-%d]", a.title, i+1),
@@ -235,8 +239,8 @@ func (s *Seeder) seedRansomware(ctx context.Context) error {
 	// されるだけで実際には 0 件だった。
 	incidents := 0
 	if _, err := s.pool.Exec(ctx, `
-		INSERT INTO incidents (title, description, severity, status, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $5)
+		INSERT INTO incidents (title, description, severity, status, created_at, updated_at, resolved_at)
+		VALUES ($1, $2, $3, $4, $5, $5, `+seedResolvedAtSQL+`)
 		ON CONFLICT DO NOTHING`,
 		"ランサムウェア攻撃 — LockBit 3.0",
 		"製造部門のWindowsサーバー群でLockBit 3.0によるファイル暗号化を確認。シャドウコピーが削除され、C2通信が継続中。",
@@ -286,9 +290,9 @@ func (s *Seeder) seedAPT(ctx context.Context) error {
 		agentID := agentIDs[i%len(agentIDs)]
 		ts := time.Now().AddDate(0, 0, -a.daysAgo)
 		if _, err := s.pool.Exec(ctx, `
-			INSERT INTO alerts (agent_id, title, description, severity, status,
-				mitre_technique, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+			INSERT INTO alerts (rule_key, agent_id, title, description, severity, status,
+				mitre_technique, created_at, updated_at, source)
+			VALUES ('detector:seed_demo', $1, $2, $3, $4, $5, $6, $7, $7, 'seed')
 			ON CONFLICT DO NOTHING`,
 			agentID, a.title,
 			fmt.Sprintf("APT29 TTPs検知: %s [APT29-TTP-%d]", a.title, i+1),
@@ -331,9 +335,9 @@ func (s *Seeder) seedInsider(ctx context.Context) error {
 		agentID := agentIDs[i%len(agentIDs)]
 		ts := time.Now().AddDate(0, 0, -a.daysAgo)
 		if _, err := s.pool.Exec(ctx, `
-			INSERT INTO alerts (agent_id, title, description, severity, status,
-				created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $6)
+			INSERT INTO alerts (rule_key, agent_id, title, description, severity, status,
+				created_at, updated_at, source)
+			VALUES ('detector:seed_demo', $1, $2, $3, $4, $5, $6, $6, 'seed')
 			ON CONFLICT DO NOTHING`,
 			agentID, a.title,
 			fmt.Sprintf("UEBA行動異常検知: %s [UEBA-Insider-%d]", a.title, i+1),
@@ -407,9 +411,16 @@ func (s *Seeder) seedAgents(ctx context.Context, count int) ([]string, error) {
 		// "there is no unique or exclusion constraint matching the ON CONFLICT
 		// specification" で全件失敗していた。既存行を先に引く形にする
 		// (ingest_handler の upsertAgent と同じ)。
-		var err error
-		_ = s.pool.QueryRow(ctx,
+		//
+		// 引けなかった（行なし）と読めなかったを分ける（P4-23）。読めなかった
+		// のに「無い」と読むと、同じホスト名の端末をもう 1 台作る（hostname に
+		// UNIQUE は無いので DB は拒まない）。
+		err := s.pool.QueryRow(ctx,
 			`SELECT id::text FROM agents WHERE hostname = $1 LIMIT 1`, hostname).Scan(&id)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			s.log("  警告: エージェント '%s' の既存行を確認できずスキップ: %v", hostname, err)
+			continue
+		}
 		if id != "" {
 			_, err = s.pool.Exec(ctx, `
 				UPDATE agents SET status = $2, last_seen = $3, updated_at = NOW()
@@ -465,8 +476,13 @@ func (s *Seeder) seedRules(ctx context.Context, count int) ([]string, error) {
 		//
 		// name にも UNIQUE 制約は無いので ON CONFLICT (name) は使えない。
 		// ruleNames を巡回して使い回すため、同名は先に引いて再利用する。
-		_ = s.pool.QueryRow(ctx,
-			`SELECT id::text FROM rules WHERE name = $1 LIMIT 1`, name).Scan(&id)
+		//
+		// 読めなかったのに「無い」と読むと、同名のルールをもう 1 本作る（P4-23）。
+		if err := s.pool.QueryRow(ctx,
+			`SELECT id::text FROM rules WHERE name = $1 LIMIT 1`, name).Scan(&id); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			s.log("  警告: ルール '%s' の既存行を確認できずスキップ: %v", name, err)
+			continue
+		}
 		if id != "" {
 			ids = append(ids, id)
 			continue
@@ -533,9 +549,9 @@ func (s *Seeder) seedAlerts(ctx context.Context, agentIDs, ruleIDs []string, cou
 		}
 
 		if _, err := s.pool.Exec(ctx, `
-			INSERT INTO alerts (agent_id, rule_id, title, description, severity, status,
-				created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+			INSERT INTO alerts (rule_key, agent_id, rule_id, title, description, severity, status,
+				created_at, updated_at, source)
+			VALUES ('detector:seed_demo', $1, $2, $3, $4, $5, $6, $7, $7, 'seed')
 			ON CONFLICT DO NOTHING`,
 			agentID, ruleID, title,
 			fmt.Sprintf("デモ検知: %s。調査対象エンドポイントでの不審な活動を検出しました。", title),
@@ -562,6 +578,10 @@ var incidentTitles = []string{
 	"横展開攻撃 — 複数端末感染",
 }
 
+// seedResolvedAtSQL は、デモのインシデントを閉じた状態（$4）で入れるとき
+// resolved_at を埋める式。空のままだと、デモの MTTR から閉じた分が落ちる。
+const seedResolvedAtSQL = `CASE WHEN $4::text IN (` + alertstatus.IncidentClosedSQL + `) THEN NOW() END`
+
 func (s *Seeder) seedIncidents(ctx context.Context, count int) (int, error) {
 	severities := []string{"critical", "critical", "high", "high", "medium"}
 	statuses := []string{"open", "investigating", "contained", "resolved"}
@@ -569,8 +589,8 @@ func (s *Seeder) seedIncidents(ctx context.Context, count int) (int, error) {
 	for i := 0; i < count; i++ {
 		title := incidentTitles[i%len(incidentTitles)]
 		_, err := s.pool.Exec(ctx, `
-			INSERT INTO incidents (title, description, severity, status, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $5)
+			INSERT INTO incidents (title, description, severity, status, created_at, updated_at, resolved_at)
+			VALUES ($1, $2, $3, $4, $5, $5, `+seedResolvedAtSQL+`)
 			ON CONFLICT DO NOTHING`,
 			title,
 			fmt.Sprintf("インシデント詳細: %s。SOCチームが調査中です。", title),
@@ -617,7 +637,7 @@ func (s *Seeder) seedIOCs(ctx context.Context, count int) (int, error) {
 		_, err := s.pool.Exec(ctx, `
 			INSERT INTO ioc_entries (type, value, description, severity, source_feed, created_at, updated_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $6)
-			ON CONFLICT (type, value) DO NOTHING`,
+			ON CONFLICT (tenant_id, type, value) DO NOTHING`,
 			iocType, value,
 			fmt.Sprintf("デモIOC: %s", value),
 			severityToInt([]string{"critical", "high", "medium"}[s.rng.Intn(3)]),

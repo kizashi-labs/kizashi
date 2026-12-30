@@ -92,10 +92,10 @@
       "title": "アラート発生数（重要度別）",
       "type": "timeseries",
       "targets": [
-        { "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "sum(rate(edr_alerts_total{severity=\"critical\"}[5m]))", "legendFormat": "Critical" },
-        { "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "sum(rate(edr_alerts_total{severity=\"high\"}[5m]))", "legendFormat": "High" },
-        { "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "sum(rate(edr_alerts_total{severity=\"medium\"}[5m]))", "legendFormat": "Medium" },
-        { "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "sum(rate(edr_alerts_total{severity=\"low\"}[5m]))", "legendFormat": "Low" }
+        { "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "max by (severity) (edr_alerts_created_recent{severity=\"critical\"})", "legendFormat": "Critical" },
+        { "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "max by (severity) (edr_alerts_created_recent{severity=\"high\"})", "legendFormat": "High" },
+        { "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "max by (severity) (edr_alerts_created_recent{severity=\"medium\"})", "legendFormat": "Medium" },
+        { "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "max by (severity) (edr_alerts_created_recent{severity=\"low\"})", "legendFormat": "Low" }
       ]
     }
   ],

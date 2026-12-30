@@ -13,13 +13,23 @@ on:
       - '**/*.md'
       - 'LICENSE'
       - '.gitignore'
+  # ★**PR では paths-ignore を付けない（2026-11-02）。**
+  #
+  # `gitleaks` は **PR で走る唯一のジョブ**（trivy-fs / semgrep / trivy-image は
+  # どれも `if` で PR を外している）。だから PR 側で paths-ignore が効くと、
+  # **合否に効く秘密ゲートが 1 行も走らないまま docs の PR がマージできる**。
+  #
+  # 拾い直す当てにもならない。`gitleaks-full.yml`（日次・全履歴）も同じ
+  # `.gitleaks.toml` を渡すので、**除外されたパスはそちらでも見えない**。
+  # 「24 時間遅れて捕まる」ではなく、どこからも捕まらなかった。
+  #
+  # 追加費用は **docs だけの PR に gitleaks の差分走査 1〜2 分**のみ
+  # （軽量ランナー・範囲走査）。他の 3 ジョブは `if` で skipped のまま。
+  #
+  # push 側の paths-ignore は残す。main に入る前に PR でこのゲートを
+  # 通しているので、同じコミットを main の push で測り直す必要がない。
   pull_request:
     branches: [main]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - 'LICENSE'
-      - '.gitignore'
   # Manual-only periodic scan (weekly cron removed to avoid idle Actions billing).
   # Run on demand with: gh workflow run security.yml --ref main
   workflow_dispatch: {}
@@ -27,9 +37,39 @@ on:
 # 打ち切ってよい。SARIF は同じ category で上書きされるので、後続の実行が
 # 出す結果が最新として残る。古い実行を最後まで走らせても Security タブに
 # 反映されるのは結局あとから来る方で、意味がない。
+# ★**main への push では打ち切らない。**
+#
+# `group` は workflow+ref なので、main では ref が常に同じ ——
+# **次のマージが前のマージの判定を必ず殺す**。PR なら後から来た実行が
+# 同じ内容を測り直すので判定は失われないが、**main のコミットは
+# それぞれが最後の判定機会**で、打ち切られたら二度と測られない。
+#
+# 実測 (2026-09-09〜14 の ci.yml / main): **60 回中 16 回 (27%) が cancelled**。
+# 9/13 は 11 回中 5 回 (45%)。稀な事故ではなく常態だった。
+# 実害も出ている —— #1125 はマージ時の CI を #1152 の push に追い越されて
+# cancelled になり、**誰も赤を見ないまま main が半日赤いまま**になった
+# (復旧は #1156、7 件の修正)。
+#
+# PR 側は従来どおり打ち切る。同じブランチへの push は頻繁で、
+# 予算への影響が大きいため（2026-09-13 に 3 回使い切っている）。
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # ★**main では group そのものを分ける。**
+  #
+  # `cancel-in-progress: false` が守るのは**実行中**の run だけ。**待機中
+  # (pending) の run は、同じグループに新しい run が来ると打ち切られる**
+  # （GitHub の仕様）。ジョブがまだ 1 つも作られていない run はここに該当する。
+  #
+  # 実測 (2026-09-15, #1158 の効果測定):
+  #   97ba3ce9 の CI  15:12:41 作成 → ジョブ 0 件のまま 10 分 → 15:22:46 打ち切り
+  #   2e9a4618 の CI  15:22:45 作成                        ← 1 秒違い
+  # 同じ 15:12:41 に Workflow Lint / Docs Gate / Merge Gate は
+  # ランナーを得て 1〜2 分で success。**予算ブロックではない。**
+  #
+  # #1158 で cancel-in-progress を式にしたが、待機中の run には効かなかった。
+  # group に sha を入れれば main の push は 1 コミットずつ別グループになり、
+  # 待機列で competing しない。PR は従来どおり 1 グループにまとまる。
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   # ── Filesystem scan (dependencies / secrets) ──────────────────
@@ -37,9 +77,18 @@ jobs:
     timeout-minutes: 15
     name: Trivy Filesystem Scan
     runs-on: ubuntu-latest
+    # ★**PR では走らせない（main への push と手動実行だけ）**（2026-10-14）。
+    # このジョブも semgrep も**報告だけで合否にしていない**（exit-code を
+    # 渡していない／--error を外している）ので、PR で走らせても赤にはならず、
+    # 結果は SARIF として Security タブに載るだけ —— それは main の実行が
+    # 上書きする。一方、PR の push ごとに 2.0 分（semgrep は 5.0 分）かかり、
+    # 予算ブロックが繰り返し起きている（9/20〜、10/12、10/13）。
+    # 実測 10/11〜10/13: Security Scan は 1 日 約 46 回。PR 分だけで
+    # 1 日 約 230 分を、合否に効かない検査に使っていた。
+    # 合否に効く gitleaks は PR でも走らせる。
+    if: github.event_name != 'pull_request'
     permissions:
       contents: read
-      security-events: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -53,13 +102,33 @@ jobs:
           severity: CRITICAL,HIGH
           ignore-unfixed: true
 
-      - name: Upload SARIF to GitHub Security tab
-        uses: github/codeql-action/upload-sarif@ff2f1c621b7f889edc0d3c761ac2e6a3f8cdb0dd # v4
+      # ★SARIF は Security タブへは送らない。**このリポジトリでは Code scanning が
+      # 無効**で（`gh api repos/:owner/:repo/code-scanning/analyses` → 403
+      # "Code scanning is not enabled"）、upload-sarif は毎回 ~45 秒かけて
+      # 失敗し、continue-on-error で緑に見えていただけだった（2026-10-14 実測、
+      # 5 ジョブ×45 秒）。Trivy は artifact も無かったので、**結果はどこにも
+      # 残っていなかった**。artifact として残し、件数はジョブサマリに出す。
+      - name: Summarize findings
         if: always()
-        continue-on-error: true   # プライベートリポジトリでは GHAS が必要なためスキップ可
+        env:
+          SARIF: trivy-fs.sarif
+        run: |
+          if [ -f "$SARIF" ]; then
+            n=$(jq '[.runs[].results[]] | length' "$SARIF")
+            echo "### Trivy Filesystem Scan: ${n} 件 (CRITICAL,HIGH / fixed のみ)" >> "$GITHUB_STEP_SUMMARY"
+            jq -r '[.runs[].results[] | .ruleId] | group_by(.) | map("- \(.[0]) ×\(length)") | .[]' "$SARIF" | head -50 >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Trivy Filesystem Scan: SARIF が出ていない" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Trivy report artifact
+        timeout-minutes: 10
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
         with:
-          sarif_file: trivy-fs.sarif
-          category: trivy-filesystem
+          name: trivy-fs-sarif
+          path: trivy-fs.sarif
+          retention-days: 30
 
   # ── Docker image scans ────────────────────────────────────────
   # イメージスキャンは 3 イメージをビルドしてから走らせるため、単独で 8 分超を使う。
@@ -73,7 +142,6 @@ jobs:
     if: github.event_name == 'push'
     permissions:
       contents: read
-      security-events: write
     strategy:
       fail-fast: false
       matrix:
@@ -94,10 +162,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Build image (no push)
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
@@ -117,13 +185,34 @@ jobs:
           severity: CRITICAL,HIGH
           ignore-unfixed: true
 
-      - name: Upload SARIF
-        uses: github/codeql-action/upload-sarif@ff2f1c621b7f889edc0d3c761ac2e6a3f8cdb0dd # v4
+      # ★SARIF は Security タブへは送らない。**このリポジトリでは Code scanning が
+      # 無効**で（`gh api repos/:owner/:repo/code-scanning/analyses` → 403
+      # "Code scanning is not enabled"）、upload-sarif は毎回 ~45 秒かけて
+      # 失敗し、continue-on-error で緑に見えていただけだった（2026-10-14 実測、
+      # 5 ジョブ×45 秒）。Trivy は artifact も無かったので、**結果はどこにも
+      # 残っていなかった**。artifact として残し、件数はジョブサマリに出す。
+      - name: Summarize findings
         if: always()
-        continue-on-error: true   # Requires GHAS on private repositories
+        env:
+          SARIF: trivy-image-${{ matrix.service }}.sarif
+          SERVICE: ${{ matrix.service }}
+        run: |
+          if [ -f "$SARIF" ]; then
+            n=$(jq '[.runs[].results[]] | length' "$SARIF")
+            echo "### Trivy Image Scan (${SERVICE}): ${n} 件 (CRITICAL,HIGH / fixed のみ)" >> "$GITHUB_STEP_SUMMARY"
+            jq -r '[.runs[].results[] | .ruleId] | group_by(.) | map("- \(.[0]) ×\(length)") | .[]' "$SARIF" | head -50 >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Trivy Image Scan (${SERVICE}): SARIF が出ていない" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Trivy report artifact
+        timeout-minutes: 10
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
         with:
-          sarif_file: trivy-image-${{ matrix.service }}.sarif
-          category: trivy-image-${{ matrix.service }}
+          name: trivy-image-${{ matrix.service }}-sarif
+          path: trivy-image-${{ matrix.service }}.sarif
+          retention-days: 30
 
   # ── Go dependency CVE scanning ────────────────────────────────
   # Both server and agent modules are scanned by govulncheck in ci.yml
@@ -135,21 +224,48 @@ jobs:
     timeout-minutes: 20
     name: Semgrep SAST
     runs-on: ubuntu-latest
+    # PR では走らせない。理由は trivy-fs の注記と同じ（報告のみ・main で上書き）。
+    if: github.event_name != 'pull_request'
     permissions:
       contents: read
-      security-events: write
     container:
       image: semgrep/semgrep
     steps:
+      # PR では base との差分だけを走査する（--baseline-commit）。PR の
+      # checkout は refs/pull/N/merge で、その第 1 親が base —— depth 2 で
+      # merge-base（= base）まで届く。全履歴は 883 MiB あるので取らない。
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
 
       - name: Run semgrep (Go + security rulesets)
         # --error dropped: 129 findings accumulated across multiple rulesets
         # need to be triaged first (split into actionable vs false-positive +
         # add .semgrepignore where appropriate) before re-arming as a gate.
-        # SARIF is still uploaded to Security tab and saved as an artifact.
+        # SARIF is saved as an artifact.
+        #
+        # PR では base との差分で増えた検出だけを出す（--baseline-commit）。
+        # 全体走査は main への push でだけ回す。報告のみの検査で、PR の利用者が
+        # 見たいのは「この PR で増えたもの」——既存の 300 件超を毎回並べても
+        # 誰も読まない。実測 (2026-10-13 main): 4461 ファイル・519 ルールで
+        # 走査 190 秒。
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          semgrep scan \
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # ★semgrep は HEAD と base の merge-base が引けないと、**何も言わずに
+          # 終了コード 2 で止まる**（2026-10-14 手元で再現: 浅いクローンに base
+          # だけ足した形）。引けないときは全体走査に倒す。
+          BASELINE=""
+          if [ -n "${BASE_SHA}" ]; then
+            if git merge-base HEAD "${BASE_SHA}" >/dev/null 2>&1; then
+              BASELINE="--baseline-commit ${BASE_SHA}"
+            else
+              echo "::warning::merge-base が引けないので全体を走査します (base=${BASE_SHA})"
+            fi
+          fi
+          # shellcheck disable=SC2086
+          semgrep scan ${BASELINE} \
             --config "p/golang" \
             --config "p/security-audit" \
             --config "p/secrets" \
@@ -158,17 +274,16 @@ jobs:
             --output semgrep.sarif \
             .
 
-      - name: Upload SARIF to GitHub Security tab
-        uses: github/codeql-action/upload-sarif@ff2f1c621b7f889edc0d3c761ac2e6a3f8cdb0dd # v4
-        if: always()
-        continue-on-error: true   # Requires GHAS on private repositories
-        with:
-          sarif_file: semgrep.sarif
-          category: semgrep
+      # ★SARIF は Security タブへは送らない。**このリポジトリでは Code scanning が
+      # 無効**で（`gh api repos/:owner/:repo/code-scanning/analyses` → 403
+      # "Code scanning is not enabled"）、upload-sarif は毎回 ~45 秒かけて
+      # 失敗し、continue-on-error で緑に見えていただけだった（2026-10-14 実測、
+      # 5 ジョブ×45 秒）。Trivy は artifact も無かったので、**結果はどこにも
+      # 残っていなかった**。artifact として残し、件数はジョブサマリに出す。
 
       - name: Upload semgrep report artifact
         timeout-minutes: 10
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: semgrep-sarif
@@ -182,29 +297,169 @@ jobs:
   # 非決定的に落ちるため、ピン留めした gitleaks CLI を直接呼ぶ方式に置き換える。
   # これにより「.gitleaks.toml の allowlist を適用した決定的なシークレットゲート」になる。
   gitleaks:
-    timeout-minutes: 10
+    # ★**10 分では足りません（2026-09-11 実測）。**
+    #
+    # 同じコミット・同じ設定で、所要時間がこれだけ振れます:
+    #
+    #     476 秒 / 525 秒 / 530 秒 / 570 秒 / 607 秒（打ち切り）
+    #
+    # 制限 600 秒に対して **79〜101%** を行き来しており、`main` で実際に
+    # 1 回打ち切られました。再実行したら 530 秒で通っています。**通ったのは
+    # 運です。**
+    #
+    # **打ち切られたときが一番よくありません。** run は赤くなるので無音では
+    # ありませんが、**赤の意味は「秘密が見つかった」ではなく「見ていない」**
+    # です。この赤を「またタイムアウトか」と流す習慣がつくと、本物の検出を
+    # 見落とします。
+    #
+    # `fetch-depth: 0` で全履歴を走査するので、**履歴が伸びるほど遅くなります**
+    # （2026-09-11 だけで 7 件マージ）。20 分は約 2 倍の余裕ですが、**これは
+    # 時間稼ぎであって根治ではありません。** 根治は「PR は差分走査 /
+    # 全履歴は日次スケジュール」に分けることです。分けるときは、**差分だけに
+    # すると過去に埋まった秘密を見なくなる**ので、日次の全履歴走査を同時に
+    # 入れてください（片方だけにすると被覆が減ります）。
+    timeout-minutes: 20
     name: Gitleaks — Secret Scanning
-    runs-on: ubuntu-latest
+    # 予算ブロック中はセルフホストへ退避する（deploy/ci-runner/README.md）。
+    # このジョブは Go をビルドしない軽いものなので、CI_RUNNER_LIGHT（軽量ランナー）を
+    # 先に見る。重いジョブの後ろで何十分も待たないため（2026-10-22、キュー 29 本）。
+    runs-on: ${{ vars.CI_RUNNER_LIGHT || vars.CI_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0   # Full history needed for commit-range scanning
+          # コミットと木は全部取るが、ファイルの中身（blob）は使うときに取る（部分 clone）。
+          # 全履歴の取得がジョブ 2.5 分のうち 2 分半を占めていた（走査そのものは 1 秒）。
+          # 範囲の走査ではその範囲の中身だけを取りに行き、全履歴に倒したときも
+          # 必要な中身を全部取るので、浅く取る（fetch-depth を下げる）のと違って
+          # 見落としは起きない。
+          filter: blob:none
+
+      # ★**走査する前に、走査する対象が在ることを確かめる。**
+      #
+      # 実測 (2026-10-27, セルフホストの軽量ランナー edr-ci-light):
+      # **`actions/checkout` が 27 秒かけて success を報告したのに、作業ツリーが
+      # 空だった**（`.git` は無傷、`git ls-files` は 25 本の .yml を挙げるのに
+      # ディスクには 0 本。同一プロセス・同一 cwd で対比して測った）。
+      # このときこのジョブはこう落ちた:
+      #
+      #     unable to load gitleaks config, err: open .gitleaks.toml:
+      #     no such file or directory
+      #
+      # **この赤の意味は「秘密が見つかった」ではなく「走査していない」。**
+      # 「秘密なし」とも「異常なし」とも読めない。区別の付かない赤は、やがて
+      # 無視される赤になる —— 同じことを、このファイルは取得の切断
+      # （curl 18）とタイムアウトについて既に 2 か所で書いている。これは
+      # 3 つ目の、**設定ファイルごと消えている**場合。
+      #
+      # ★**この床は YAML に直書きする。** 判定を `scripts/` に置くと、
+      # **守りたい障害のときに判定自身がディスクから消えている**。実際この日、
+      # merge-gate の radar は `python3 scripts/migration_collision_radar.py` を
+      # 開けず exit 2 で落ちた（たまたま「判定できない」と同じ番号で、
+      # 結果としては赤くなったが、理由は読めなかった）。「判定を 2 か所に
+      # 置かない」というこの repo の作法の、意図した例外。
+      #
+      # 件数の下限は手で書かない（ファイルが増減するたびに嘘になる）。
+      # **git に、在るはずの一覧を聞く。** index は sparse-checkout でも全パスを
+      # 持つので「index に在るのにディスクに無い」が測れる。git に聞けなかった
+      # ときは「在る」と読まず、判定にならないと言って落ちる。
+      #
+      # skip-worktree の本数も出す。**この床の初回の実行で原因が確定した**
+      # （2026-10-27 07:56Z, job 122072163130）:
+      #
+      #     git は 4650 本を挙げますが、うち 4436 本がディスクにありません
+      #     （skip-worktree=4436 本）
+      #
+      # **欠けた本数と skip-worktree が完全に一致する** ＝ sparse-checkout が
+      # index に残したビット。残る 214 本は非 cone の `scripts` パターンが選ぶ
+      # 本数と一致する。`git checkout --force` はそのパスを展開しないので、
+      # checkout は success を返したまま同じ木を残す。
+      # **ランナーに入らずに、この出力だけで付いた確定。**
+      - name: 走査対象が在ること（走査していない赤を「秘密あり」と読ませない）
+        run: |
+          set -uo pipefail
+          if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            echo "::error::git に聞けないので、作業ツリーが在るかを判定できません。**「異常なし」とは読めません**"
+            exit 1
+          fi
+          tracked=$(git ls-files | wc -l)
+          if [ "$tracked" -eq 0 ]; then
+            echo "::error::git ls-files が 0 本です。index が読めておらず、作業ツリーの判定になりません"
+            exit 1
+          fi
+          missing=0
+          names=""
+          while IFS= read -r -d '' p; do
+            if [ ! -e "$p" ]; then
+              missing=$((missing + 1))
+              if [ "$missing" -le 10 ]; then names="$names
+            - $p"; fi
+            fi
+          done < <(git ls-files -z)
+          skipped=$(git ls-files -v | awk '$1 == "S"' | wc -l)
+          if [ "$missing" -gt 0 ]; then
+            echo "::error::git は $tracked 本を挙げますが、うち $missing 本がディスクにありません（skip-worktree=$skipped 本）。**作業ツリーが欠けています。秘密走査は行われないので、この赤を「秘密あり」とも「秘密なし」とも読まないでください**"
+            echo "欠けているもの（先頭 10 本）:$names"
+            echo "復旧の手順: deploy/ci-runner/README.md の「checkout が成功するのに作業ツリーが空」"
+            exit 1
+          fi
+          echo "走査対象は展開されています（追跡 $tracked 本すべてがディスクに在る / skip-worktree $skipped 本）"
 
       # ピン留めした gitleaks バイナリを直接取得して実行する。
       # setup-go / go install に依存させないことで、他の Go ジョブと共有の
       # ツールチェーン設定リスクから独立した決定的なシークレットゲートにする。
       - name: Run gitleaks (repo .gitleaks.toml allowlist applied)
-        timeout-minutes: 10
+        # ジョブ側と同じ値。**片方だけ上げても、低い方で打ち切られます。**
+        timeout-minutes: 20
         env:
           GITLEAKS_VERSION: "8.30.1"
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
         run: |
           set -euo pipefail
-          curl -sSfL \
+          # **取得は再試行する。** 2026-10-26 に `curl: (18) Transferred a
+          # partial file` でこの検査が赤くなった —— 秘密が見つかったのでは
+          # なく、道具のダウンロードが途中で切れただけ。**一過性の通信で
+          # セキュリティ検査が赤になると、次からその赤を信じなくなる。**
+          #
+          # --retry-all-errors が要る（18 は HTTP の誤りではないので
+          # --retry だけでは再試行しない）。
+          curl -sSfL --retry 5 --retry-delay 2 --retry-all-errors \
             "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
             -o /tmp/gitleaks.tar.gz
+          # 途中で切れた tar.gz を展開すると、分かりにくい誤りになる。
+          if ! gzip -t /tmp/gitleaks.tar.gz; then
+            echo "gitleaks の取得が壊れています（途中で切れた可能性）" >&2
+            exit 1
+          fi
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
           # detect は git 履歴を走査。--config で偽陽性 allowlist を適用、
           # --redact でログにシークレットを出さない。漏洩検出時のみ exit 1。
-          /tmp/gitleaks detect --source . --config .gitleaks.toml --redact --no-banner --exit-code 1
+          #
+          # **走査するのは、このイベントで増えたコミットだけ**（2026-10-13）。
+          # 全履歴の走査は 1 回 8〜10 分かかり、PR と main の push のたびに走って
+          # Actions の消費の 13.7% を占めていた（直近 1,000 回の実測、1 ジョブで最大）。
+          # 秘密が入るのは新しいコミットだけなので、ゲートとしてはここで足りる。
+          # 過去に埋まったものは gitleaks-full.yml（日次・全履歴）が見る。
+          # **片方だけにすると被覆が減る**ので、2 つは必ず対で保つこと。
+          RANGE=""
+          case "${EVENT}" in
+            pull_request) RANGE="${PR_BASE}..${PR_HEAD}" ;;
+            push)
+              if [ -n "${BEFORE}" ] && [ "${BEFORE}" != "0000000000000000000000000000000000000000" ]; then
+                RANGE="${BEFORE}..${AFTER}"
+              fi ;;
+          esac
+          # 範囲の起点が手元に無い（force push で消えた等）ときは、全履歴に倒す。
+          if [ -n "${RANGE}" ] && git cat-file -e "${RANGE%%..*}^{commit}" 2>/dev/null; then
+            echo "走査範囲: ${RANGE}（$(git rev-list --count "${RANGE}") コミット）"
+            /tmp/gitleaks detect --source . --config .gitleaks.toml --redact --no-banner --exit-code 1 --log-opts="${RANGE}"
+          else
+            echo "走査範囲: 全履歴（event=${EVENT}）"
+            /tmp/gitleaks detect --source . --config .gitleaks.toml --redact --no-banner --exit-code 1
+          fi

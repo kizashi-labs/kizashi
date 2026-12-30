@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, FormEvent, useEffect } from 'react'
+import { useState, FormEvent, useEffect, useSyncExternalStore } from 'react'
 import { useRouter } from 'next/navigation'
 import { useAuth } from '@/lib/auth'
 import { Shield, KeyRound, Lock, User } from 'lucide-react'
@@ -8,6 +8,24 @@ import { Shield, KeyRound, Lock, User } from 'lucide-react'
 interface SSOProvider {
   id: string
   name: string
+  /** 'oidc' はこちらから IdP へ送り出す。'saml' は IdP のポータルから始める（SP 起点の口は無い） */
+  provider?: 'oidc' | 'saml'
+}
+
+/**
+ * hydrate が完了したかを返す。
+ *
+ * フォームの送信は onSubmit の preventDefault で止めている。hydrate が終わる
+ * までそのハンドラは付いておらず、ボタンを押すと <form> の既定動作＝同じ URL
+ * への GET 送信になる。画面が再読み込みされて入力が消えるだけでエラーも出ない
+ * ので、利用者からは「押しても何も起きない」に見える。
+ *
+ * サーバ描画と hydrate 中は getServerSnapshot が false を返し、hydrate 完了後の
+ * 再描画で true になる。useEffect + setState と違い、カスケード再描画を起こさない。
+ */
+const neverSubscribe = () => () => {}
+function useHydrated(): boolean {
+  return useSyncExternalStore(neverSubscribe, () => true, () => false)
 }
 
 export default function LoginPage() {
@@ -17,6 +35,9 @@ export default function LoginPage() {
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
   const [isLoading, setIsLoading] = useState(false)
+
+  // hydrate 完了までログインボタンを無効にして、素の GET 送信に落ちる窓を塞ぐ。
+  const hydrated = useHydrated()
 
   const [mfaState, setMfaState] = useState<{ preAuthToken: string } | null>(null)
   const [mfaCode, setMfaCode] = useState('')
@@ -78,7 +99,7 @@ export default function LoginPage() {
         <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-64 h-64 rounded-full bg-[#e8002d]/5 blur-3xl pointer-events-none" />
 
         <div className="relative z-10 flex flex-col items-center text-center">
-          <div className="w-20 h-20 rounded-xl bg-linear-to-br from-[#e8002d] to-[#a80020] flex items-center justify-center shadow-falcon-glow-red mb-6">
+          <div className="w-20 h-20 rounded-xl bg-linear-to-br from-[#e8002d] to-[#a80020] flex items-center justify-center shadow-kizashi-glow-red mb-6">
             <Shield className="w-10 h-10 text-white" strokeWidth={1.5} />
           </div>
           <h1 className="text-2xl font-bold text-white tracking-tight mb-2">Kizashi</h1>
@@ -235,10 +256,15 @@ export default function LoginPage() {
 
                 <button
                   type="submit"
-                  disabled={isLoading}
+                  disabled={isLoading || !hydrated}
                   className="w-full fc-btn-primary justify-center py-2.5 mt-2 disabled:opacity-40"
                 >
-                  {isLoading ? (
+                  {!hydrated ? (
+                    <span className="flex items-center gap-2">
+                      <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                      読み込み中...
+                    </span>
+                  ) : isLoading ? (
                     <span className="flex items-center gap-2">
                       <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
                       ログイン中...
@@ -265,11 +291,18 @@ export default function LoginPage() {
                     <button
                       key={provider.id}
                       type="button"
-                      onClick={() => router.push(`/auth/sso?provider=${provider.id}`)}
+                      // OIDC はサーバが state を付けて IdP へ送り出す（/api/v1/auth/oidc/login）。
+                      // 以前は /auth/sso へ遷移して SAML の受け口に空の JSON を送るだけで、必ず失敗していた。
+                      // SAML は IdP 起点（IdP のポータルからアプリを選ぶ）なので、ここからは始められない。
+                      disabled={provider.provider === 'saml'}
+                      title={provider.provider === 'saml' ? 'IdP のポータルからサインインしてください' : undefined}
+                      onClick={() => { window.location.href = '/api/v1/auth/oidc/login' }}
                       className="w-full flex items-center justify-center gap-2 py-2.5 mb-2 bg-[#0d1220] border border-[#1e3a5f] text-[#4a9eff] rounded-sm hover:bg-[#161f33] hover:border-[#4a9eff]/40 transition-colors text-sm font-medium"
                     >
                       <Shield className="w-4 h-4" />
-                      {provider.name} でSSOログイン
+                      {provider.provider === 'saml'
+                        ? `${provider.name}（IdP のポータルからサインイン）`
+                        : `${provider.name} でSSOログイン`}
                     </button>
                   ))}
                 </div>

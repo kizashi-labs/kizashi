@@ -39,7 +39,11 @@ test.describe('パスワード変更ページ', () => {
     await page.goto('/change-password')
 
     await page.getByPlaceholder('8文字以上').fill('weak')
-    await expect(page.getByText(/強度:/)).toBeVisible({ timeout: 3000 })
+    // ★**文言ではなく `data-testid` で掴む。** ここは `/強度:/` を見ていて、
+    // #1682 が表示を「強度の目安:」に変えたときに落ちた。**E2E は PR では
+    // 走らない（夜間のみ）**ので PR は緑のままマージされ、夜間が 5 晩
+    // （11-04〜11-08）赤になった。文言は説明として変わってよい。
+    await expect(page.getByTestId('password-strength')).toBeVisible({ timeout: 3000 })
   })
 
   test('8文字未満はボタンが無効', async ({ page }) => {

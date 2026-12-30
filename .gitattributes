@@ -38,3 +38,10 @@
 # このリポジトリは変異仕様・生成器・較正の道具をすべて .py で持っている。
 # 取りこぼしは server/internal/store/py_eol_test.go が捕まえる。
 *.py text eol=lf
+
+# git hook は拡張子を持てないので `*.sh` の規則に入らない。**Windows の
+# 作業ツリーで CRLF 化すると hook はそのまま動かなくなる**（bash が末尾の
+# \r を token に含め、`$'\r': command not found` で落ちる）。hook が落ちると
+# commit 自体が通らないので、気づきはするが、気づき方が最悪。
+# shell_eol_test.go は `.sh` だけを見るのでここは属性で固定する。
+.githooks/** text eol=lf

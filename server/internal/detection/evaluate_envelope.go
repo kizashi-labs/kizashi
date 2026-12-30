@@ -60,6 +60,14 @@ func EvaluateEnvelope(eventType string, flat map[string]interface{}) []EvalFindi
 	// Apply the api-pipeline field aliases, then evaluate the built-in Sigma set —
 	// the path that actually evaluates the 100+ built-in rules in production.
 	addPipelineSigmaAliases(flat)
+	// 本番の AlertPipeline が受け取るイベントは envelope の `type` を持つ
+	// （alert_pipeline.go の envelope キー）。ここでは種別を引数で受けるので、
+	// 入れないと Sigma 評価器から見た種別が空になる。カテゴリゲート（P4-9）は
+	// 既定 ON なので、空の種別ではカテゴリ付きのルールがすべて落ち、
+	// **本番では発火するものを「発火しない」と答える oracle** になる。
+	if t, _ := flat["type"].(string); t == "" && eventType != "" {
+		flat["type"] = eventType
+	}
 	for _, sm := range builtinSigmaEvaluator().EvaluateEvent(flat) {
 		out = append(out, EvalFinding{
 			Source: "sigma",

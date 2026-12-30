@@ -27,7 +27,8 @@ var rootCmd = &cobra.Command{
   edr-cli agents list
   edr-cli alerts list --severity critical
   edr-cli rules export --format sigma
-  edr-cli suppressions audit`,
+  edr-cli suppressions audit
+  edr-cli check-env .env`,
 	Version: "1.0.0",
 }
 
@@ -40,10 +41,16 @@ func init() {
 	if defaultURL == "" {
 		defaultURL = "http://localhost:8080"
 	}
-	defaultToken := os.Getenv("EDR_TOKEN")
 
 	rootCmd.PersistentFlags().StringVar(&serverURL, "server", defaultURL, "EDR API サーバーURL ($EDR_SERVER_URL)")
-	rootCmd.PersistentFlags().StringVar(&token, "token", defaultToken, "認証トークン ($EDR_TOKEN)")
+	// ★**既定値に $EDR_TOKEN を入れない。** cobra は誤りのときに使い方を出し、
+	// その中に既定値を書き出す。2026-12-04 に `rules publish` が鍵の取り違えで
+	// 断ったとき、ログインのトークンが全文で画面（と会話の記録）に出た。
+	// 環境変数は authToken() が読むときに引く。
+	rootCmd.PersistentFlags().StringVar(&token, "token", "", "認証トークン（省略時は $EDR_TOKEN）")
+	// 誤りのたびに使い方を出さない（引数の誤りでないのに長い説明が流れ、
+	// 本当の誤りの行が埋もれる）。
+	rootCmd.SilenceUsage = true
 	rootCmd.PersistentFlags().StringVarP(&outputFmt, "output", "o", "table", "出力フォーマット: table, json, csv")
 
 	// Register sub-commands
@@ -52,9 +59,9 @@ func init() {
 		newAlertsCmd(),
 		newRulesCmd(),
 		newUsersCmd(),
-		newBackupCmd(),
 		newStatusCmd(),
 		newSuppressionsCmd(),
+		newCheckEnvCmd(),
 	)
 }
 
@@ -62,7 +69,12 @@ func init() {
 func baseURL() string { return serverURL }
 
 // authToken returns the configured auth token
-func authToken() string { return token }
+func authToken() string {
+	if token != "" {
+		return token
+	}
+	return os.Getenv("EDR_TOKEN")
+}
 
 // outFmt returns the output format
 func outFmt() string { return outputFmt }

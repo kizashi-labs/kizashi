@@ -340,7 +340,7 @@ func TestAnUnreachableTargetIsNotAMassDeletion(t *testing.T) {
 // **上の抑制が、削除の検知まで消していないこと。**
 func TestAConfirmedAbsenceIsStillADeletion(t *testing.T) {
 	clearFIMTelemetry(t)
-	root := t.TempDir()
+	root := resolvedTempDir(t)
 	rulePath, _, files := blockedTree(t, root)
 
 	sender := &captureSender{}
@@ -367,7 +367,7 @@ func TestAConfirmedAbsenceIsStillADeletion(t *testing.T) {
 // 報告されなくなります。** 抑制は今回のスキャンにだけ効きます。
 func TestTheSuppressionDoesNotOutliveTheBlock(t *testing.T) {
 	clearFIMTelemetry(t)
-	root := t.TempDir()
+	root := resolvedTempDir(t)
 	rulePath, gate, files := blockedTree(t, root)
 
 	sender := &captureSender{}
@@ -465,5 +465,54 @@ func TestTheCaptureActuallySeesFIMEvents(t *testing.T) {
 	}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+// 監視対象が symlink を経由した場所にあっても、見に行けなくなっただけで
+// 「削除」を出さないこと。
+//
+// ★ #1328 から、ディレクトリの走査は根を実体に解決してから歩き、配下を
+// **実体側のパス**で記録する（`/bin` と `/usr/bin` を二重に数えないため）。
+// ところが「見に行けない根」は設定どおりのパスで控えていたので、両者が
+// 食い違う。根が一時的に見えなくなると、実体側のパスで記録した基準値が
+// 抑制に当たらず、**全部が削除として上がる**。
+//
+// 実際に出たのは Windows の CI（2026-10-01、run 36799827932）で、
+// `t.TempDir()` の 8.3 短縮名 `RUNNER~1` が実体の `runneradmin` に解決されて
+// 3 件の偽の削除が出た。Linux でも、symlink を祖先に持つ監視対象で同じ形になる。
+func TestUnreachableTargetUnderSymlinkIsNotAMassDeletion(t *testing.T) {
+	clearFIMTelemetry(t)
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.Mkdir(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlink を作れません: %v", err)
+	}
+	// 監視対象は symlink 経由のパス（link/gate/watched）で設定する。
+	rulePath, gate, files := blockedTree(t, link)
+
+	sender := &captureSender{}
+	f := newTestFIM(sender, []FIMRule{{Path: rulePath, Recursive: true}})
+	f.seedHashes()
+	if len(f.hashes) != len(files) {
+		t.Fatalf("baseline = %d, want %d", len(f.hashes), len(files))
+	}
+
+	if err := os.RemoveAll(gate); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gate, []byte("not a directory"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.scan(context.Background())
+
+	if got := fimEvents(sender); len(got) != 0 {
+		t.Fatalf("symlink 経由の監視対象が見えなくなっただけで %d 件のイベントが出ました: %+v", len(got), got)
+	}
+	if len(f.hashes) != len(files) {
+		t.Errorf("基準値が %d 件に減りました (want %d)", len(f.hashes), len(files))
 	}
 }

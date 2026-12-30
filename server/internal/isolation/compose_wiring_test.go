@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/edr-platform/server/internal/srcscan"
 )
 
 // TestComposePassesExemptToEveryIsolatingService guards the wiring, not the code.
@@ -125,7 +127,7 @@ func mustReadComposeFile(t *testing.T, path string) string {
 	if err != nil {
 		t.Fatalf("読み込みに失敗: %s: %v", path, err)
 	}
-	return string(b)
+	return srcscan.Code(b)
 }
 
 // repoRootFromIsolationPkg は internal/isolation から見たリポジトリルートを返す。

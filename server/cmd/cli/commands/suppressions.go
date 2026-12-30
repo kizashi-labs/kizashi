@@ -48,6 +48,8 @@ type suppressionCondition struct {
 	AgentID        string `json:"agent_id,omitempty"`
 	CommandLine    string `json:"command_line_contains,omitempty"`
 	ParentProcess  string `json:"parent_process,omitempty"`
+	DNSQuery       string `json:"dns_query_suffix,omitempty"`
+	FileHash       string `json:"file_hash,omitempty"`
 }
 
 type suppressionRule struct {
@@ -78,6 +80,8 @@ func (r suppressionRule) toDetectionRule() detection.SuppressionRule {
 		AgentID:        r.Conditions.AgentID,
 		CommandLine:    r.Conditions.CommandLine,
 		ParentProcess:  r.Conditions.ParentProcess,
+		DNSQuery:       r.Conditions.DNSQuery,
+		FileHash:       r.Conditions.FileHash,
 	}
 }
 

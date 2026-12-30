@@ -28,6 +28,9 @@ type ReportTemplate struct {
 	CreatedBy   *string                 `json:"created_by,omitempty"`
 	CreatedAt   time.Time               `json:"created_at"`
 	UpdatedAt   time.Time               `json:"updated_at"`
+	// TenantID は持ち主のテナント（migration 540）。nil は組み込みのテンプレートで、
+	// どのテナントからも読めるが、どのテナントからも変えられない。
+	TenantID *string `json:"-"`
 }
 
 // ReportTemplateStore manages report template persistence.
@@ -40,14 +43,15 @@ func NewReportTemplateStore(pool *pgxpool.Pool) *ReportTemplateStore {
 	return &ReportTemplateStore{pool: pool}
 }
 
-// List returns all report templates ordered by creation date (newest first).
-func (s *ReportTemplateStore) List(ctx context.Context) ([]*ReportTemplate, error) {
+// List returns the tenant's report templates and the built-in ones, newest first.
+func (s *ReportTemplateStore) List(ctx context.Context, tenantID string) ([]*ReportTemplate, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, name, COALESCE(description,''), sections, variables, format, enabled,
-		       created_by, created_at, updated_at
+		       created_by, created_at, updated_at, tenant_id::text
 		FROM report_templates
+		WHERE tenant_id = $1::uuid OR tenant_id IS NULL
 		ORDER BY created_at DESC
-	`)
+	`, tenantID)
 	if err != nil {
 		return nil, fmt.Errorf("list report templates: %w", err)
 	}
@@ -70,14 +74,14 @@ func (s *ReportTemplateStore) List(ctx context.Context) ([]*ReportTemplate, erro
 	return templates, nil
 }
 
-// Get retrieves a single report template by ID.
-func (s *ReportTemplateStore) Get(ctx context.Context, id string) (*ReportTemplate, error) {
+// Get retrieves a report template the tenant can read (its own or a built-in one).
+func (s *ReportTemplateStore) Get(ctx context.Context, id, tenantID string) (*ReportTemplate, error) {
 	row := s.pool.QueryRow(ctx, `
 		SELECT id, name, COALESCE(description,''), sections, variables, format, enabled,
-		       created_by, created_at, updated_at
+		       created_by, created_at, updated_at, tenant_id::text
 		FROM report_templates
-		WHERE id = $1
-	`, id)
+		WHERE id = $1 AND (tenant_id = $2::uuid OR tenant_id IS NULL)
+	`, id, tenantID)
 
 	t, err := scanReportTemplate(row)
 	if err != nil {
@@ -99,8 +103,8 @@ func (s *ReportTemplateStore) Create(ctx context.Context, t *ReportTemplate) (st
 
 	var id string
 	err = s.pool.QueryRow(ctx, `
-		INSERT INTO report_templates (name, description, sections, variables, format, enabled, created_by)
-		VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, $6, $7)
+		INSERT INTO report_templates (name, description, sections, variables, format, enabled, created_by, tenant_id)
+		VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, $6, $7, $8::uuid)
 		RETURNING id
 	`,
 		t.Name,
@@ -110,6 +114,7 @@ func (s *ReportTemplateStore) Create(ctx context.Context, t *ReportTemplate) (st
 		t.Format,
 		t.Enabled,
 		t.CreatedBy,
+		t.TenantID,
 	).Scan(&id)
 	if err != nil {
 		return "", fmt.Errorf("create report template: %w", err)
@@ -117,8 +122,9 @@ func (s *ReportTemplateStore) Create(ctx context.Context, t *ReportTemplate) (st
 	return id, nil
 }
 
-// Update modifies an existing report template.
-func (s *ReportTemplateStore) Update(ctx context.Context, id string, t *ReportTemplate) error {
+// Update modifies one of the tenant's own report templates. Built-in ones
+// (tenant_id NULL) are not matched and read as not found.
+func (s *ReportTemplateStore) Update(ctx context.Context, id, tenantID string, t *ReportTemplate) error {
 	sectionsJSON, err := json.Marshal(t.Sections)
 	if err != nil {
 		return fmt.Errorf("marshal sections: %w", err)
@@ -137,7 +143,7 @@ func (s *ReportTemplateStore) Update(ctx context.Context, id string, t *ReportTe
 		    format      = $5,
 		    enabled     = $6,
 		    updated_at  = NOW()
-		WHERE id = $7
+		WHERE id = $7 AND tenant_id = $8::uuid
 	`,
 		t.Name,
 		t.Description,
@@ -146,6 +152,7 @@ func (s *ReportTemplateStore) Update(ctx context.Context, id string, t *ReportTe
 		t.Format,
 		t.Enabled,
 		id,
+		tenantID,
 	)
 	if err != nil {
 		return fmt.Errorf("update report template: %w", err)
@@ -156,9 +163,10 @@ func (s *ReportTemplateStore) Update(ctx context.Context, id string, t *ReportTe
 	return nil
 }
 
-// Delete removes a report template by ID.
-func (s *ReportTemplateStore) Delete(ctx context.Context, id string) error {
-	result, err := s.pool.Exec(ctx, "DELETE FROM report_templates WHERE id = $1", id)
+// Delete removes one of the tenant's own report templates (never a built-in one).
+func (s *ReportTemplateStore) Delete(ctx context.Context, id, tenantID string) error {
+	result, err := s.pool.Exec(ctx,
+		"DELETE FROM report_templates WHERE id = $1 AND tenant_id = $2::uuid", id, tenantID)
 	if err != nil {
 		return fmt.Errorf("delete report template: %w", err)
 	}
@@ -189,6 +197,7 @@ func scanReportTemplate(row rowScanner) (*ReportTemplate, error) {
 		&t.CreatedBy,
 		&t.CreatedAt,
 		&t.UpdatedAt,
+		&t.TenantID,
 	); err != nil {
 		return nil, err
 	}

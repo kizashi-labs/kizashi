@@ -72,12 +72,12 @@ var knownUnresolvableStatements = map[string]string{
 		"イベント一覧。WHERE を要求のフィルタから組み立てます",
 	"internal/api/handlers/events_handler.go: SELECT event_id::text, time::text, event_type, COALESCE(raw_data->>'image_path', raw_data->>'process_name', raw_data->>'destination_ip', raw_data->>'path', raw_data->>'username', raw_data->>'query', 'Event') AS title, COALESCE(raw_data->>'c…": "" +
 		"イベント一覧。WHERE を要求のフィルタから組み立てます",
+	"internal/api/handlers/timeline_handler.go: SELECT eid, etype, etitle, edetail, eseverity, eagent_id, ts FROM (%s) AS combined ORDER BY ts DESC, eid COLLATE \"C\" DESC LIMIT $%d OFFSET $%d": "" +
+		"タイムライン。buildTimelineSQL が関数として切り出されており、timeline_paging_test.go が件数と一覧の実文を実 DB で実行しています",
 	"internal/audit/logger.go: SELECT COUNT(*) FROM audit_events WHERE %s": "" +
 		"監査イベントの検索。WHERE を要求のフィルタから組み立てます",
 	"internal/audit/logger.go: SELECT id, timestamp, user_id, username, action, resource, resource_id, org_id, ip_address, user_agent, success, details, risk_score FROM audit_events WHERE %s ORDER BY timestamp DESC LIMIT $%d OFFSET $%d": "" +
 		"監査イベントの検索。WHERE を要求のフィルタから組み立てます",
-	"internal/scheduler/retro_ioc_hunter.go: SELECT event_id::text, agent_id::text, %s AS matched, time FROM events WHERE event_type = $1 AND time > NOW() - $2::interval AND %s = ANY($3::text[]) ORDER BY time DESC LIMIT $4": "" +
-		"遡及 IOC ハント。照合する raw_data のキーを呼び出し側が選びます",
 	"internal/store/alerts.go: UPDATE alerts SET %s WHERE id = $1": "" +
 		"部分更新。変更されたフィールドだけを SET に並べます",
 	// #865 で `LEFT JOIN users` が入った（user_email は書き込み時に埋まらないので
@@ -229,7 +229,10 @@ func dynamicSites(t *testing.T, root string, consts map[string]map[string]string
 			// **黙って飛ばすと、その file は走査から消えます。**
 			return perr
 		}
+		// 区切りは `/` に正規化します（台帳の鍵が `/`。Windows で
+		// `\` のままだと鍵が合わず、同じ項目を両方向で指摘します）。
 		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
 		dir := filepath.Dir(path)
 
 		ast.Inspect(f, func(n ast.Node) bool {

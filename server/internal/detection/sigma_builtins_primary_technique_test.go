@@ -285,7 +285,10 @@ func TestMasqueradeRuleNotLogic(t *testing.T) {
 	const title = "System Process Name From Non-Standard Path (Masquerading)"
 
 	fires := func(image string) bool {
-		flat := map[string]any{"image_path": image, "process_name": image, "action": "create"}
+		// "type" は production の実イベントが必ず持つ（ingestion の
+		// promoteEventType）。無いと EDR_SIGMA_CATEGORY_GATE=1 の構成で
+		// カテゴリゲートが fail-closed に働き、not ロジックを見る前に落ちる。
+		flat := map[string]any{"type": "process", "image_path": image, "process_name": image, "action": "create"}
 		addPipelineSigmaAliases(flat)
 		for _, m := range e.EvaluateEvent(flat) {
 			if m.RuleTitle == title {
@@ -311,6 +314,9 @@ func TestWebShellRuleMatch(t *testing.T) {
 	e := NewSigmaEvaluator()
 	LoadBuiltinRules(e)
 	flat := map[string]any{
+		// production の実イベントは必ず種別を持つ。無いとカテゴリゲート有効時に
+		// fail-closed で落ち、ParentImage の解決を見る前に検査が意味を失う。
+		"type":           "process",
 		"image_path":     `C:\Windows\System32\cmd.exe`,
 		"process_name":   "cmd.exe",
 		"parent_process": "w3wp.exe",

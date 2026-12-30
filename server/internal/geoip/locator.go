@@ -1,16 +1,14 @@
-// Package geoip provides IP geolocation via ip-api.com.
+// Package geoip provides IP geolocation. 引き先は provider.go（既定は手元の mmdb、無ければ無効）。
 package geoip
 
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"net"
-	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -84,30 +82,31 @@ type ThreatEntry struct {
 	Count    int      `json:"count"`
 }
 
-var geoHTTPClient = &http.Client{Timeout: 5 * time.Second}
-
-// ipAPIResponse mirrors the ip-api.com JSON response.
-type ipAPIResponse struct {
-	Status      string  `json:"status"`
-	Country     string  `json:"country"`
-	CountryCode string  `json:"countryCode"`
-	Region      string  `json:"regionName"`
-	City        string  `json:"city"`
-	Lat         float64 `json:"lat"`
-	Lon         float64 `json:"lon"`
-	ISP         string  `json:"isp"`
-	Proxy       bool    `json:"proxy"`
-	Query       string  `json:"query"`
+// Locator performs IP-to-location lookups through the configured Provider.
+// provider が nil なら GeoIP は無効で、引けなかった扱い（Unavailable）を返す。
+type Locator struct {
+	provider Provider
 }
 
-// Locator performs IP-to-location lookups via ip-api.com.
-type Locator struct{}
-
 // NewLocator creates a new Locator.
-func NewLocator() *Locator { return &Locator{} }
+func NewLocator() *Locator { return &Locator{provider: Default()} }
+
+// Enabled は GeoIP が有効か（引き先があるか）。
+func (l *Locator) Enabled() bool { return l != nil && l.provider != nil }
+
+// Attribution は引き先の帰属表示（無ければ ""）。
+func (l *Locator) Attribution() string {
+	if !l.Enabled() {
+		return ""
+	}
+	return l.provider.Attribution()
+}
+
+// NewLocatorWith は引き先を指定して作る（試験用）。
+func NewLocatorWith(p Provider) *Locator { return &Locator{provider: p} }
 
 // Lookup returns geo-location for the given IP string.
-// Uses ip-api.com (free tier: 45 req/min). Private/loopback IPs return "Internal".
+// Private/loopback IPs return "Internal".
 func (l *Locator) Lookup(ip string) *Location {
 	return l.LookupCtx(context.Background(), ip)
 }
@@ -126,44 +125,30 @@ func (l *Locator) LookupCtx(ctx context.Context, ip string) *Location {
 		}
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-
-	url := "http://ip-api.com/json/" + ip + "?fields=status,country,countryCode,regionName,city,isp,lat,lon,proxy,query"
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	if l.provider == nil {
+		return unavailableLocation(ip, ErrDisabled)
+	}
+	// parsed は直前で読めている。変換できなければ無効なアドレスのまま渡し、
+	// 引き先が「位置情報なし」と答える（Unknown になる）。
+	addr, _ := netip.AddrFromSlice(parsed)
+	rec, err := l.provider.Lookup(ctx, addr)
 	if err != nil {
 		return unavailableLocation(ip, err)
 	}
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := geoHTTPClient.Do(req)
-	if err != nil {
-		return unavailableLocation(ip, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return unavailableLocation(ip, fmt.Errorf("ip-api が HTTP %d を返しました", resp.StatusCode))
-	}
-
-	var raw ipAPIResponse
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
-		return unavailableLocation(ip, err)
-	}
-	if raw.Status != "success" {
-		// API が「この IP は引けない」と答えた場合。引けなかったのとは違います。
+	if rec == nil {
+		// 引き先が「この IP は引けない」と答えた場合。引けなかったのとは違います。
 		return &Location{IP: ip, Country: "Unknown", CountryCode: "XX"}
 	}
-
 	return &Location{
-		IP:          raw.Query,
-		Country:     raw.Country,
-		CountryCode: raw.CountryCode,
-		City:        raw.City,
-		Latitude:    raw.Lat,
-		Longitude:   raw.Lon,
-		ISP:         raw.ISP,
-		IsThreat:    raw.Proxy,
+		IP:          ip,
+		Country:     rec.Country,
+		CountryCode: rec.CountryCode,
+		City:        rec.City,
+		Latitude:    rec.Lat,
+		Longitude:   rec.Lon,
+		ISP:         rec.ISP,
+		// 分からない（mmdb）は脅威扱いしない。分かっていてプロキシのものだけ。
+		IsThreat: rec.Proxy != nil && *rec.Proxy,
 	}
 }
 

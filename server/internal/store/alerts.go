@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/edr-platform/server/internal/agentstatus"
 	tenantcrypto "github.com/edr-platform/server/internal/crypto"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -51,19 +52,38 @@ func (s *AlertStore) WithEncryptor(enc *tenantcrypto.Encryptor) *AlertStore {
 
 // StoredAlert mirrors the alerts table.
 type StoredAlert struct {
-	ID            string   `json:"id"`
-	RuleID        *string  `json:"rule_id,omitempty"`
-	RuleName      *string  `json:"rule_name,omitempty"`
-	AgentID       string   `json:"agent_id"`
-	Hostname      string   `json:"agent_hostname"`
-	OS            string   `json:"agent_os"`
-	Severity      int      `json:"severity"`
-	Status        string   `json:"status"`
-	Title         string   `json:"title"`
-	Description   *string  `json:"description,omitempty"`
-	EventIDs      []string `json:"event_ids,omitempty"`
-	MITRETech     *string  `json:"mitre_technique,omitempty"`
-	AnomalyScore  *float64 `json:"anomaly_score,omitempty"`
+	ID       string  `json:"id"`
+	RuleID   *string `json:"rule_id,omitempty"`
+	RuleName *string `json:"rule_name,omitempty"`
+	// RuleKey は「どの規則・検知器が鳴らしたか」の安定した鍵（alerts.rule_key、
+	// migration 578、台帳 P4-28）。rule_id は rules 表の行しか指せないので、
+	// builtin Sigma と Go の検知器はこちらでだけ辿れる。形は
+	// rule:<rules.id> / builtin:<題名> / detector:<名前>（AlertRuleKey* を使う）。
+	// 書くときに空なら rule_id から rule:<id> を導く。どちらも無い書き手は
+	// detection/alert_rule_key_gate_test.go が落とす。空で読めたら列ができる前の行。
+	RuleKey  string `json:"rule_key,omitempty"`
+	AgentID  string `json:"agent_id"`
+	Hostname string `json:"agent_hostname"`
+	OS       string `json:"agent_os"`
+	Severity int    `json:"severity"`
+	Status   string `json:"status"`
+	Title    string `json:"title"`
+	// Source は「どの検知経路が鳴らしたか」。空なら列の既定 'custom' になる。
+	//
+	// これが空のまま保存されていたため、検証環境の 797,729 件のうち
+	// **796,869 件（99.9%）が 'custom'** で、Sigma ビルトイン / DB Sigma /
+	// IOC / 異常検知 / 相関のどれが鳴らしたのかを DB から区別できなかった。
+	// 「どの経路が死んでいるか」をアラートの接頭辞（[Sigma] 等）から推測する
+	// しかなかったのは、この列が埋まっていなかったから。
+	Source       string   `json:"source,omitempty"`
+	Description  *string  `json:"description,omitempty"`
+	EventIDs     []string `json:"event_ids,omitempty"`
+	MITRETech    *string  `json:"mitre_technique,omitempty"`
+	AnomalyScore *float64 `json:"anomaly_score,omitempty"`
+	// AnomalySource は AnomalyScore の由来（'ueba' | 'zscore'）。同じ列に
+	// 意味の違う 2 つの値が入るため、どちらかを記録しないと読み手が
+	// 区別できない。migration 473。空なら列は NULL のままになる。
+	AnomalySource string   `json:"anomaly_source,omitempty"`
 	AIAnalyzed    bool     `json:"ai_analyzed"`
 	AIIsThreat    *bool    `json:"ai_is_threat,omitempty"`
 	AISeverity    *int     `json:"ai_severity,omitempty"`
@@ -76,13 +96,21 @@ type StoredAlert struct {
 	// Tags are the operator-applied labels written by POST /alerts/bulk-tag.
 	// Stored as a JSONB array of strings; always serialised, never omitted, so
 	// a client can tell "no tags" from "this build does not report tags".
-	Tags           []string   `json:"tags"`
-	AssignedTo     *string    `json:"assigned_to,omitempty"`
-	AssignedToName *string    `json:"assigned_to_name,omitempty"`
-	CommentCount   int        `json:"comment_count"`
-	ResolvedAt     *time.Time `json:"resolved_at,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	Tags           []string `json:"tags"`
+	AssignedTo     *string  `json:"assigned_to,omitempty"`
+	AssignedToName *string  `json:"assigned_to_name,omitempty"`
+	CommentCount   int      `json:"comment_count"`
+	// Occurrences は、このアラートに重複排除で畳まれた分を含めて**何回鳴ったか**。
+	// 1 なら畳まれた行は無い。数え方は occurrencesSQL。
+	Occurrences int        `json:"occurrences"`
+	ResolvedAt  *time.Time `json:"resolved_at,omitempty"`
+	// EventTime はイベントが端末で実際に起きた時刻。NULL (nil) は
+	// 「発生時刻を保持していない」であって「遅れが無い」ではない。
+	// CreatedAt は行を書いた時刻なので、検知が遅れると両者はずれる。
+	// 画面はこちらを優先し、無ければ CreatedAt に落とす。
+	EventTime *time.Time `json:"event_time,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
 	// RawEvent holds the original triggering event payload.  When encryption is
 	// enabled on the AlertStore the value stored in the database is an
 	// AES-256-GCM ciphertext encoded as "enc:<base64>"; callers receive the
@@ -113,6 +141,9 @@ func IsEncryptedRawEvent(stored string) bool {
 // encryptionTenant returns the tenant whose key scopes this alert's raw_event.
 //
 // **本番で `StoredAlert.TenantID` を設定する箇所は1つもありません。**
+// （SaveAlert は、テナントを名乗らない書き手の行を端末のテナントに入れますが、
+// それは行の tenant_id だけで、暗号化の範囲はここで決まるまま —— その ctx は
+// テナントを持たないので平文になります。）
 // テナントの出どころは ctx で、そこから `store.Connect` の PrepareConn が
 // Postgres の `app.tenant_id` を設定し、`alerts.tenant_id` 列の DEFAULT が
 // それを読みます。暗号化の範囲も同じ ctx から取ります —— **同じ出どころ
@@ -153,6 +184,16 @@ func (s *AlertStore) prepareRawEvent(ctx context.Context, a *StoredAlert) (*stri
 
 	encoded := encryptedRawEventPrefix + base64.StdEncoding.EncodeToString(ciphertext)
 	return &encoded, nil
+}
+
+// EncodeRawEvent は raw_event 列に入れる値を、この store と同じ規則（テナント鍵が
+// あれば暗号化）で作る。AlertStore を通さずに alerts へ書く経路
+// （detection.AlertPipeline）が、暗号化を有効にした環境で平文を残さないために使う。
+//
+// tenantID は**その行が入ったテナント**を渡すこと（読む側は行の tenant_id で復号する）。
+// 空なら ctx のテナントに落ちる（prepareRawEvent と同じ）。
+func (s *AlertStore) EncodeRawEvent(ctx context.Context, tenantID string, raw json.RawMessage) (*string, error) {
+	return s.prepareRawEvent(ctx, &StoredAlert{TenantID: tenantID, RawEvent: raw})
 }
 
 // decodeRawEvent turns the stored column value back into JSON.
@@ -210,6 +251,24 @@ func (s *AlertStore) decodeRawEventImpl(ctx context.Context, tenantID string, st
 // and the alert carries a non-empty TenantID, the raw_event field is encrypted
 // with AES-256-GCM before being written to the database.
 func (s *AlertStore) SaveAlert(ctx context.Context, a *StoredAlert) error {
+	// テナントを名乗らない書き手（検知エンジン・背景の仕事。WithSystemAccess）は、
+	// 行を端末のテナントに入れる（段階 0。alert_tenant.go）。決めないと列の DEFAULT が
+	// 'system' を既定テナントに読み替え、ほかのテナントの端末のアラートが既定テナントに
+	// 入る。**テナントを持つ ctx（API の要求）は今までどおり** ctx のテナントに入れる。
+	//
+	// **暗号化の範囲は変えない**（prepareRawEvent は a.TenantID / ctx のまま）。暗号化
+	// されるのは ctx にテナントがあるときだけで、そのときはここで上書きしないので、鍵と
+	// 行の tenant_id はずれない。テナントの無い ctx は今までどおり平文で書く。
+	rowTenant := a.TenantID
+	if rowTenant == "" && a.AgentID != "" && TenantFromContext(ctx) == "" {
+		tenant, lookupErr := LookupAgentTenant(ctx, s.pool, a.AgentID)
+		if lookupErr != nil {
+			slog.Warn("alertstore: 端末のテナントを引けません。既定のテナントに入れます",
+				"agent_id", a.AgentID, "error", lookupErr)
+		}
+		rowTenant = tenant
+	}
+
 	rawEventVal, err := s.prepareRawEvent(ctx, a)
 	if err != nil {
 		// アラート自体は保存します。暗号化できないことを理由にアラートを
@@ -240,11 +299,16 @@ func (s *AlertStore) SaveAlert(ctx context.Context, a *StoredAlert) error {
 		INSERT INTO alerts (
 			id, rule_id, agent_id, severity, status, title, description,
 			mitre_technique, anomaly_score, raw_event, created_at, updated_at,
-			ai_mitre_tags, event_ids
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::uuid[])`,
+			ai_mitre_tags, event_ids, source, anomaly_source, event_time, tenant_id,
+			rule_key
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::uuid[],
+			COALESCE(NULLIF($15::TEXT, ''), 'custom'), NULLIF($16::TEXT, ''), $17,
+			`+ExplicitTenantSQL("$18::text")+`,
+			`+AlertRuleKeySQL("$19::text")+`)`,
 		a.ID, a.RuleID, agentIDArg, a.Severity, a.Status, a.Title,
 		a.Description, a.MITRETech, a.AnomalyScore, rawEventVal,
-		a.CreatedAt, a.UpdatedAt, a.AIMITRETags, a.EventIDs,
+		a.CreatedAt, a.UpdatedAt, a.AIMITRETags, a.EventIDs, a.Source,
+		a.AnomalySource, a.EventTime, rowTenant, ResolveAlertRuleKey(a.RuleKey, derefString(a.RuleID)),
 	)
 	if err != nil {
 		return err
@@ -292,11 +356,37 @@ func (s *AlertStore) autoInvestigateThreshold(ctx context.Context) int {
 	return fallback
 }
 
+// occurrencesSQL counts how many times the alert `al` actually fired, counting
+// the rows the deduplicator folded into it (alerts.merged_into, migrations 490/491).
+//
+// **数えるのは行ではなく、異なる証拠（event_ids）。** 同じ事象をビルトインと
+// rules テーブルの 2 エンジンが 1 行ずつ鳴らし、二重エンジン統合が片方を畳む。
+// 行を数えると停止 1 回が 2 回になる。dedup_count はまさにそれで、2026-09-25 の
+// 実機検証ではウォッチドッグ停止 3 回に対し dedup_count は 3 前後（tick の間合い
+// 次第）だった (#1256)。event_ids が同じ行は同じ事象として 1 回に数える。
+//
+// 証拠を持たない行（event_ids が NULL か空。event_id を運ばない古い取り込みや、
+// 証拠を記録しない検知経路）は行ごとに 1 回と数える。取りこぼすより、多めに
+// 出る方を選んでいる。
+//
+// 統合された後に open へ戻された行は数えない。merged_into が残っていても、
+// その行は自分のカードとして一覧に出ているので、統合先の回数にも入れると
+// 二重に数えることになる。
+// 退役端末を含める理由: 親の行（`al`）は `buildAlertWhere` で既に退役端末を
+// 除いている。ここは**その 1 件に統合された写し**を数える副問い合わせで、
+// 全社の未対応を数えているのではない。
+const occurrencesSQL = `(SELECT COUNT(DISTINCT o.k) FROM (
+				SELECT COALESCE(NULLIF(al.event_ids, '{}')::text, al.id::text) AS k
+				UNION ALL
+				SELECT COALESCE(NULLIF(m.event_ids, '{}')::text, m.id::text)
+				FROM alerts m WHERE m.merged_into = al.id AND m.status <> 'open'
+			) o)`
+
 // GetAlert retrieves a single alert with agent info.
 func (s *AlertStore) GetAlert(ctx context.Context, id string) (*StoredAlert, error) {
 	row := s.pool.QueryRow(ctx, `
 		SELECT
-			al.id, al.rule_id, r.name,
+			al.id, al.rule_id, r.name, COALESCE(al.rule_key, ''),
 			COALESCE(al.agent_id::text, ''), COALESCE(ag.hostname, ''),
 			COALESCE(ag.os_type, ''),
 			al.severity, al.status, al.title, al.description,
@@ -305,6 +395,7 @@ func (s *AlertStore) GetAlert(ctx context.Context, id string) (*StoredAlert, err
 			al.ai_confidence, al.ai_threat_name, al.ai_summary,
 			al.ai_report, al.ai_attack_chain, al.ai_mitre_tags, al.tags,
 			al.assigned_to, u.full_name, al.resolved_at, al.created_at, al.updated_at,
+			al.event_time, `+occurrencesSQL+`,
 			al.tenant_id
 		FROM alerts al
 		LEFT JOIN agents ag ON ag.id = al.agent_id
@@ -413,6 +504,7 @@ func (s *AlertStore) UpdateAlert(ctx context.Context, id string, status *string,
 			analysis.ThreatName, analysis.Summary, analysis.Report,
 			analysis.AttackChain, analysis.MITRETags,
 		)
+		//lint:ignore SA4006 最後の絞り込みなので i は読まれない。消すと次に足す人が番号を 1 つ飛ばす
 		i += 8
 	}
 
@@ -434,12 +526,19 @@ func (s *AlertStore) UpdateAlert(ctx context.Context, id string, status *string,
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, query, args...); err != nil {
+	tag, err := tx.Exec(ctx, query, args...)
+	if err != nil {
 		return err
 	}
 
 	// Record status change for MTTD/MTTR tracking.
-	if status != nil && prevStatus != *status {
+	//
+	// **更新した行が無ければ履歴も書きません。** alert_status_changes は
+	// テナント列も RLS も持たないので、他テナントのアラートの UUID を渡すと、
+	// alerts の UPDATE は RLS で 0 行になるのに、その ID の「状態変更」だけが
+	// 残っていました（相手の MTTR が狂う）。親のテナントは handler が先に
+	// 確かめますが、ここでも 0 行なら子を書かない。
+	if status != nil && prevStatus != *status && tag.RowsAffected() > 0 {
 		changedBy := "system"
 		if len(assignedTo) > 0 && assignedTo[0] != nil {
 			changedBy = *assignedTo[0]
@@ -480,7 +579,7 @@ func (s *AlertStore) ListAlerts(ctx context.Context, filter AlertFilter) ([]*Sto
 	// (下のループ参照)。SQL 側で潰しておくのが最も確実。
 	listQuery := `
 		SELECT
-			al.id, al.rule_id, r.name,
+			al.id, al.rule_id, r.name, COALESCE(al.rule_key, ''),
 			COALESCE(al.agent_id::text, ''), COALESCE(ag.hostname, ''),
 			COALESCE(ag.os_type, ''),
 			al.severity, al.status, al.title, al.description,
@@ -490,13 +589,14 @@ func (s *AlertStore) ListAlerts(ctx context.Context, filter AlertFilter) ([]*Sto
 			al.ai_report, al.ai_attack_chain, al.ai_mitre_tags, al.tags,
 			al.assigned_to, u.full_name,
 			(SELECT COUNT(*) FROM alert_comments ac WHERE ac.alert_id = al.id) AS comment_count,
-			al.resolved_at, al.created_at, al.updated_at
+			al.resolved_at, al.created_at, al.updated_at, al.event_time,
+			` + occurrencesSQL + `
 		FROM alerts al
 		LEFT JOIN agents ag ON ag.id = al.agent_id
 		LEFT JOIN rules r ON r.id = al.rule_id
 		LEFT JOIN users u ON u.id = al.assigned_to::uuid
 		` + where + `
-		ORDER BY al.created_at DESC
+		` + alertOrderBy(filter) + `
 		LIMIT $` + fmt.Sprintf("%d", len(args)+1) +
 		` OFFSET $` + fmt.Sprintf("%d", len(args)+2)
 
@@ -528,14 +628,15 @@ func (s *AlertStore) ListAlerts(ctx context.Context, filter AlertFilter) ([]*Sto
 		// エラーが出ます）。GetAlert 側は詳細が開けなくなります。
 		// alert_ai_arrays_test.go が両方を留めています。
 		err := rows.Scan(
-			&a.ID, &a.RuleID, &a.RuleName, &a.AgentID, &a.Hostname, &a.OS,
+			&a.ID, &a.RuleID, &a.RuleName, &a.RuleKey, &a.AgentID, &a.Hostname, &a.OS,
 			&a.Severity, &a.Status, &a.Title, &a.Description,
 			&a.MITRETech, &a.AnomalyScore,
 			&a.AIAnalyzed, &a.AIIsThreat, &a.AISeverity,
 			&a.AIConfidence, &a.AIThreatName, &a.AISummary,
 			&a.AIReport, &a.AIAttackChain, &a.AIMITRETags, &tagsRaw,
 			&a.AssignedTo, &a.AssignedToName, &a.CommentCount,
-			&a.ResolvedAt, &a.CreatedAt, &a.UpdatedAt,
+			&a.ResolvedAt, &a.CreatedAt, &a.UpdatedAt, &a.EventTime,
+			&a.Occurrences,
 		)
 		if err != nil {
 			continue
@@ -550,20 +651,50 @@ func (s *AlertStore) ListAlerts(ctx context.Context, filter AlertFilter) ([]*Sto
 	return alerts, total, nil
 }
 
-// AlertStats returns aggregated alert statistics for the dashboard.
-func (s *AlertStore) AlertStats(ctx context.Context) (*AlertStatSummary, error) {
-	rows, err := s.pool.Query(ctx, `
+// alertStatsQuery は AlertStats の文です。
+//
+// ★**この文が読む列は、索引 idx_alerts_stats_cover（migration 589）に全部
+// 載っていること。** 載っていれば Index Only Scan で答え、alerts のヒープ
+// （検証 EC2 で 1.2 GB）を読みません。1 列でも外れると、プランナは黙って
+// 表を全部読む形に戻ります —— 遅くなるだけで何も赤くならないので、
+// alert_stats_plan_test.go が計画の形を見ています。
+//
+// 読む列: created_at / status / severity（鍵）、agent_id（退役端末を除く
+// NOT EXISTS）、tenant_id（edr_app で読むと RLS の述語が足される）。
+// 2026-11-20 に agent_id を足したとき（#2040）索引を直さなかったので、
+// 12-10 の検証 EC2 では 1 回 37.7 秒（冷えた状態）・alerts の読みの 83% に
+// なっていました（台帳 P4-39 ③）。
+const alertStatsQuery = `
 		SELECT
+			COUNT(*)                                         AS total_count,
 			COUNT(*) FILTER (WHERE status = 'open')          AS open_count,
 			COUNT(*) FILTER (WHERE status = 'investigating') AS investigating_count,
 			COUNT(*) FILTER (WHERE status = 'resolved')      AS resolved_count,
 			COUNT(*) FILTER (WHERE status = 'false_positive') AS fp_count,
+			COUNT(*) FILTER (WHERE status = 'auto_resolved')  AS auto_resolved_count,
 			COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '24 hours') AS today_count,
 			severity,
 			COUNT(*) AS sev_count
-		FROM alerts
+		FROM alerts al
+		WHERE ` + agentstatus.AlertNotOfGoneAgentSQL + `
 		GROUP BY ROLLUP(severity)
-	`)
+	`
+
+// AlertStats returns aggregated alert statistics for the dashboard.
+func (s *AlertStore) AlertStats(ctx context.Context) (*AlertStatSummary, error) {
+	// total は列挙した状態の足し算にしない。
+	//
+	// 以前は open + investigating + resolved + false_positive を合計していた。
+	// alerts.status には **`auto_resolved` もある**（stale_alert_closer /
+	// agent_health_alerter / degraded_sensor_recovery が書く）。合計に入って
+	// いないので、コンソールの総数はその分だけ黙って少なかった。検証環境の実測
+	// (2026-09-03) では 797,729 件中 161,377 件が auto_resolved で、
+	// **総数が 20% 過少**だった。
+	//
+	// 状態が増えるたびに足し算を直す形は、直し忘れが数字の欠落として現れ、
+	// しかも数字は「もっともらしい」ままなので気づけない。COUNT(*) なら
+	// 新しい状態が増えても総数は自動的に正しい。
+	rows, err := s.pool.Query(ctx, alertStatsQuery)
 	if err != nil {
 		return nil, err
 	}
@@ -574,10 +705,10 @@ func (s *AlertStore) AlertStats(ctx context.Context) (*AlertStatSummary, error) 
 	}
 
 	for rows.Next() {
-		var open, investigating, resolved, fp, today int
+		var total, open, investigating, resolved, fp, autoResolved, today int
 		var sev *int
 		var sevCount int
-		if err := rows.Scan(&open, &investigating, &resolved, &fp, &today, &sev, &sevCount); err != nil {
+		if err := rows.Scan(&total, &open, &investigating, &resolved, &fp, &autoResolved, &today, &sev, &sevCount); err != nil {
 			continue
 		}
 		if sev == nil {
@@ -585,8 +716,9 @@ func (s *AlertStore) AlertStats(ctx context.Context) (*AlertStatSummary, error) 
 			stats.Investigating = investigating
 			stats.Resolved = resolved
 			stats.FalsePositive = fp
+			stats.AutoResolved = autoResolved
 			stats.TodayCount = today
-			stats.Total = open + investigating + resolved + fp
+			stats.Total = total
 		} else {
 			stats.BySeverity[*sev] = sevCount
 		}
@@ -601,20 +733,30 @@ func (s *AlertStore) AlertStats(ctx context.Context) (*AlertStatSummary, error) 
 
 // AlertStatSummary aggregates alert counts.
 type AlertStatSummary struct {
-	Total         int         `json:"total"`
-	Open          int         `json:"open"`
-	Investigating int         `json:"investigating"`
-	Resolved      int         `json:"resolved"`
-	FalsePositive int         `json:"false_positive"`
-	TodayCount    int         `json:"today_count"`
-	BySeverity    map[int]int `json:"by_severity"`
+	Total         int `json:"total"`
+	Open          int `json:"open"`
+	Investigating int `json:"investigating"`
+	Resolved      int `json:"resolved"`
+	FalsePositive int `json:"false_positive"`
+	// AutoResolved は自動クローズ（stale_alert_closer 等）で閉じた分。
+	// resolved とは別に持つ。人が閉じた件数と混ぜると SOC の処理実績が
+	// 実態より多く見える。
+	AutoResolved int         `json:"auto_resolved"`
+	TodayCount   int         `json:"today_count"`
+	BySeverity   map[int]int `json:"by_severity"`
 }
 
 // AlertFilter defines list query filters.
 type AlertFilter struct {
-	Status         string
-	AgentID        string
-	RuleID         string
+	Status string
+	// Statuses は複数の状態のどれか（`al.status = ANY(...)`）。Status と
+	// 両方あれば両方が掛かる（AND）。値の検査は呼び手がする（トリアージ画面の
+	// 複数選択。見直し B1）。
+	Statuses []string
+	AgentID  string
+	RuleID   string
+	// RuleKey は alerts.rule_key の完全一致（rule:… / builtin:… / detector:…）。
+	RuleKey        string
 	Severity       int
 	SeverityMax    int
 	Search         string
@@ -622,8 +764,49 @@ type AlertFilter struct {
 	FromTime       *time.Time
 	ToTime         *time.Time
 	AIInvestigated bool // true → only alerts with a persisted ai_summary
-	Limit          int
-	Offset         int
+	// SortBy は並べ替えの列（AlertSortColumns のどれか。空は created_at）。
+	// SQL に**値を埋めない** —— alertOrderBy が決め打ちの文字列から選ぶ。
+	SortBy  string
+	SortAsc bool
+	Limit   int
+	Offset  int
+}
+
+// AlertSortColumns は一覧の並べ替えに受ける列。
+//
+// 索引で答えられる列だけにしている（alerts は検証 EC2 で 80 万行を超えるので、
+// 索引の無い列で並べると全件を並べ替える）。created_at は昇順・降順とも
+// created_at の索引を前から／後ろから読める。
+//
+// ★**severity は受けない。** 「重大度の高い順 → 新しい順」を答える索引
+// idx_alerts_severity_created は migration 596 が「使う文が無い」として
+// 書き込みの重さ（HOT 2%）を理由に落としている。並べ替えのために戻すなら、
+// 596 の判断（55 MB・全更新で書き換え）と引き換えになる。重大度は帯の
+// 絞り込み（severity / severity_max）で選べる。タイトル・担当者・端末名も
+// 索引が無いので受けない（見直し B1）。
+var AlertSortColumns = []string{"created_at"}
+
+// IsAlertSortColumn reports whether col is accepted by ListAlerts.
+func IsAlertSortColumn(col string) bool {
+	for _, c := range AlertSortColumns {
+		if c == col {
+			return true
+		}
+	}
+	return false
+}
+
+// alertOrderBy は ORDER BY 句を返す。列名は利用者の値から組まず、決め打ちの
+// 文字列から選ぶ。知らない列は既定（作成日時の新しい順）。
+//
+// id まで並べるのは、同じ時刻の行がページの境目で抜けたり二度出たりしないように
+// するため（list_paging_ties_test.go）。created_at の索引は同点の中だけの並べ替え
+// （Incremental Sort）でそのまま使える。
+func alertOrderBy(f AlertFilter) string {
+	if f.SortAsc {
+		return "ORDER BY al.created_at ASC, al.id"
+	}
+	return "ORDER BY al.created_at DESC, al.id"
 }
 
 // TopAgent holds per-agent alert aggregation for the dashboard.
@@ -950,13 +1133,14 @@ func scanAlert(row pgx.Row) (*StoredAlert, error) {
 	var tenantID *string
 
 	err := row.Scan(
-		&a.ID, &a.RuleID, &a.RuleName, &a.AgentID, &a.Hostname, &a.OS,
+		&a.ID, &a.RuleID, &a.RuleName, &a.RuleKey, &a.AgentID, &a.Hostname, &a.OS,
 		&a.Severity, &a.Status, &a.Title, &a.Description,
 		&a.MITRETech, &a.AnomalyScore,
 		&a.AIAnalyzed, &a.AIIsThreat, &a.AISeverity,
 		&a.AIConfidence, &a.AIThreatName, &a.AISummary,
 		&a.AIReport, &a.AIAttackChain, &a.AIMITRETags, &tagsRaw,
 		&a.AssignedTo, &a.AssignedToName, &a.ResolvedAt, &a.CreatedAt, &a.UpdatedAt,
+		&a.EventTime, &a.Occurrences,
 		&tenantID,
 	)
 	if err != nil {
@@ -978,9 +1162,25 @@ func buildAlertWhere(f AlertFilter) (string, []interface{}) {
 	var args []interface{}
 	i := 1
 
+	// **退役端末のアラートは一覧にも件数にも出さない。**
+	//
+	// ここに置くのは、`ListAlerts` が**一覧と件数で別の FROM を書く**ため。
+	// 一覧は `LEFT JOIN agents` するが件数は `FROM alerts al` だけなので、
+	// 片方にだけ足すと**一覧 9 件・件数 11 件**のような食い違いになる
+	// （`agentstatus.NotGoneSQL` の注記が同じ事故を記録している）。
+	//
+	// 実測 (2026-11-20、検証 EC2): 退役端末に紐づく open が 11,463 件あり、
+	// **全部が画面の「未対応」に数えられていた**。
+	conditions = append(conditions, agentstatus.AlertNotOfGoneAgentSQL)
+
 	if f.Status != "" {
 		conditions = append(conditions, fmt.Sprintf("al.status = $%d", i))
 		args = append(args, f.Status)
+		i++
+	}
+	if len(f.Statuses) > 0 {
+		conditions = append(conditions, fmt.Sprintf("al.status = ANY($%d)", i))
+		args = append(args, f.Statuses)
 		i++
 	}
 	if f.AgentID != "" {
@@ -991,6 +1191,11 @@ func buildAlertWhere(f AlertFilter) (string, []interface{}) {
 	if f.RuleID != "" {
 		conditions = append(conditions, fmt.Sprintf("al.rule_id = $%d", i))
 		args = append(args, f.RuleID)
+		i++
+	}
+	if f.RuleKey != "" {
+		conditions = append(conditions, fmt.Sprintf("al.rule_key = $%d", i))
+		args = append(args, f.RuleKey)
 		i++
 	}
 	if f.Severity > 0 {
@@ -1027,6 +1232,7 @@ func buildAlertWhere(f AlertFilter) (string, []interface{}) {
 	if f.ToTime != nil {
 		conditions = append(conditions, fmt.Sprintf("al.created_at <= $%d", i))
 		args = append(args, *f.ToTime)
+		//lint:ignore SA4006 最後の絞り込みなので i は読まれない。消すと次に足す人が番号を 1 つ飛ばす
 		i++
 	}
 	if f.AIInvestigated {
@@ -1038,4 +1244,70 @@ func buildAlertWhere(f AlertFilter) (string, []interface{}) {
 		return "", args
 	}
 	return "WHERE " + strings.Join(conditions, " AND "), args
+}
+
+// UEBAAlertRow is one alert replayed into the UEBA scorer at boot.
+type UEBAAlertRow struct {
+	AgentID   string
+	Title     string
+	MITRETech string
+	CreatedAt time.Time
+}
+
+// UEBAWarmUpRows returns the alerts that fed the UEBA profile inside the window,
+// oldest first, so a restarted detection process can rebuild its in-memory state.
+//
+// 絞り込みの理由:
+//
+//	anomaly_source = 'ueba' … enrichAnomalyScore を通った行だけ。頻度異常
+//	  (zscore) はプロファイルを更新していないので、混ぜると実際より高くなる。
+//	source <> 'ueba' … UEBA 自身が出したアラート
+//	  (「行動リスクが高水準」) は入力ではなく**出力**。足すと二重に数える。
+//	agent_id IS NOT NULL … クラウド由来などの端末なしアラートは対象外。
+func (s *AlertStore) UEBAWarmUpRows(ctx context.Context, since time.Time) ([]UEBAAlertRow, error) {
+	return s.uebaRows(ctx, since, "")
+}
+
+// UEBARowsForTenant は UEBAWarmUpRows と同じ行を、tenantID のアラートだけに
+// 絞って返す。api の /admin/ml/ueba-scores が、要求者のテナントの点数を
+// その場で作り直すのに使う（detection の記憶は読まない。2 レプリカで別々に
+// 持っていて、再起動で消えるため）。tenantID が空なら uuid に変換できずに
+// エラーになり、全テナントの行には戻らない。
+func (s *AlertStore) UEBARowsForTenant(ctx context.Context, tenantID string, since time.Time) ([]UEBAAlertRow, error) {
+	if tenantID == "" {
+		return nil, fmt.Errorf("ueba rows: テナントが指定されていません")
+	}
+	return s.uebaRows(ctx, since, tenantID)
+}
+
+func (s *AlertStore) uebaRows(ctx context.Context, since time.Time, tenantID string) ([]UEBAAlertRow, error) {
+	q := `
+		SELECT agent_id::text, title, COALESCE(mitre_technique, ''), created_at
+		FROM alerts
+		WHERE anomaly_source = 'ueba'
+		  AND source <> 'ueba'
+		  AND agent_id IS NOT NULL
+		  AND created_at >= $1`
+	args := []any{since}
+	if tenantID != "" {
+		q += `
+		  AND tenant_id = $2::uuid`
+		args = append(args, tenantID)
+	}
+	rows, err := s.pool.Query(ctx, q+`
+		ORDER BY created_at`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("ueba warm-up rows: %w", err)
+	}
+	defer rows.Close()
+
+	out := []UEBAAlertRow{}
+	for rows.Next() {
+		var r UEBAAlertRow
+		if err := rows.Scan(&r.AgentID, &r.Title, &r.MITRETech, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }

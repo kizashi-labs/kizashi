@@ -32,7 +32,8 @@ describe('BackendPendingBanner', () => {
   })
 
   it('完全未対応ルート (BACKEND_PENDING_ROUTES) で完全版メッセージが表示されること', () => {
-    mockUsePathname.mockReturnValue('/admin/arch-review')
+    // /admin/agent-performance を使っていたが、畳まれて一覧から外れた（P3-1、/agent-health へ）。
+    mockUsePathname.mockReturnValue('/threat-hunting/notebook')
     render(<BackendPendingBanner />)
     expect(
       screen.getByText(/この画面のバックエンドは準備中です/)
@@ -41,7 +42,11 @@ describe('BackendPendingBanner', () => {
   })
 
   it('部分未対応ルート (PARTIAL_PENDING_ROUTES) で部分版メッセージが表示されること', () => {
-    mockUsePathname.mockReturnValue('/profile/notifications')
+    // 見本は PARTIAL_PENDING_ROUTES に載っている経路なら何でもよい。
+    // **`/profile/notifications` を使っていたが、全部届くようになって
+    // 一覧から外れたため差し替えた。** 見本に使う経路はいつか直って消えるので、
+    // そのときここが落ちるのは正しい動き —— 別の見本に替える。
+    mockUsePathname.mockReturnValue('/incidents/[id]')
     render(<BackendPendingBanner />)
     expect(
       screen.getByText(/この画面の一部機能はバックエンド準備中のため/)
@@ -49,14 +54,23 @@ describe('BackendPendingBanner', () => {
   })
 
   it('完全未対応ルートが優先され、完全版メッセージのみ表示されること', () => {
-    mockUsePathname.mockReturnValue('/admin/quarantine')
+    // /admin/quarantine を使っていたが、quarantine-actions に繋いで一覧から外れた。
+    // /admin/geo-blocking も、サーバを作って一覧から外れた（P3-1）。
+    // /admin/custom-fields も、サーバを作って一覧から外れた（P3-1）。
+    // /admin/migrations も、サーバを作って一覧から外れた（P3-1）。
+    // 見本は unavailable-features で隠されない画面にすること（隠される画面は告知自体を出さない）。
+    // /container-monitoring も使っていたが、P3-1（2026-12-10）で畳んだ。
+    mockUsePathname.mockReturnValue('/admin/nta')
     render(<BackendPendingBanner />)
     expect(screen.getByText(/この画面のバックエンドは準備中です/)).toBeInTheDocument()
     expect(screen.queryByText(/一部機能はバックエンド準備中/)).toBeNull()
   })
 
-  it('別の完全未対応ルート (/admin/dark-web) でも表示されること', () => {
-    mockUsePathname.mockReturnValue('/admin/dark-web')
+  // /admin/dark-web を使っていたが、P3-1 の棚卸し（2026-12-05）で経路が全部
+  // 在ると分かり、告知から外れた。
+  // /admin/observability も使っていたが、P3-1（2026-12-09）で畳んだ。
+  it('別の完全未対応ルート (/admin/deception-technology) でも表示されること', () => {
+    mockUsePathname.mockReturnValue('/admin/deception-technology')
     render(<BackendPendingBanner />)
     expect(screen.getByText(/この画面のバックエンドは準備中です/)).toBeInTheDocument()
   })
@@ -64,8 +78,10 @@ describe('BackendPendingBanner', () => {
   // **ここは元は「完全未対応ルート (/yara)」でした (2026-08-17)。**
   // 8/10 が届く画面に「全部準備中」と出していたので、「一部準備中」へ
   // 移しました —— **告知が強すぎると、動く機能を利用者が避けます。**
-  it('9割以上届く画面 (/yara) は一部準備中と出ること', () => {
-    mockUsePathname.mockReturnValue('/yara')
+  // **2026-12-07（P3-1）に /yara は 10/10 届くようになり、告知から外した。** 例を、経路は全部あるが
+  // データが入らないので一部準備中に残した /dark-web に替えた。
+  it('経路はあるがデータが入らない画面 (/dark-web) は一部準備中と出ること', () => {
+    mockUsePathname.mockReturnValue('/dark-web')
     render(<BackendPendingBanner />)
     expect(
       screen.getByText(/この画面の一部機能はバックエンド準備中のため/)

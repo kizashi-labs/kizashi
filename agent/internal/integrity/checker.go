@@ -64,18 +64,39 @@ func Check(dataDir string) error {
 	return nil
 }
 
-// Update overwrites the stored hash with the current binary's hash.
-// Call this after a legitimate agent update.
+// Update overwrites the stored hash with the *running* binary's hash.
+// Call this after a legitimate agent update, from the agent itself.
 func Update(dataDir string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("integrity: resolve executable: %w", err)
 	}
-	hash, err := hashFile(exe)
+	return UpdateFor(dataDir, exe)
+}
+
+// UpdateFor overwrites the stored hash with the hash of binPath.
+//
+// **入れ替えを行うのは watchdog で、watchdog の os.Executable() は watchdog
+// 自身です。** Update をそのまま呼ぶと、エージェントのハッシュ欄に watchdog の
+// ハッシュが入り、次回起動で必ず不一致になります —— 直したつもりで同じ
+// 警報が鳴り続けます。入れ替えた相手を明示的に渡すための入口です。
+//
+// なお、これを呼ばずにバイナリだけ入れ替えると、次回起動で
+// 「エージェントバイナリの改ざんを検知しました」が sev10 で上がります。
+// AUTO_ISOLATE_MIN_SEVERITY=9 の環境では、**更新した端末が自分自身を
+// 隔離します。** 更新の直後は、隔離を最も避けたい瞬間です。
+func UpdateFor(dataDir, binPath string) error {
+	hash, err := hashFile(binPath)
 	if err != nil {
 		return err
 	}
 	return writeHash(filepath.Join(dataDir, hashFileName), hash)
+}
+
+// HashPath は dataDir の中で保存ハッシュを置く場所を返す。
+// 手で入れ替える経路 (internal/installbinary) が、前の値を退避するために使う。
+func HashPath(dataDir string) string {
+	return filepath.Join(dataDir, hashFileName)
 }
 
 // ─── helpers ──────────────────────────────────────────────────

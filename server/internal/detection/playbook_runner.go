@@ -9,6 +9,8 @@ import (
 
 	"github.com/edr-platform/server/internal/isolation"
 	"github.com/edr-platform/server/internal/metrics"
+	"github.com/edr-platform/server/internal/notification"
+	"github.com/edr-platform/server/internal/safego"
 	"github.com/edr-platform/server/internal/store"
 )
 
@@ -29,8 +31,11 @@ type PlaybookRunner struct {
 var errIsolationNotExecuted = errors.New("隔離は実行されませんでした")
 
 // PlaybookNotifier sends a text notification (implemented by notification.Dispatcher).
+//
+// The alert ID decides which tenant's channels receive it: a playbook fired by
+// one tenant's alert must not notify every tenant's Slack (migration 497).
 type PlaybookNotifier interface {
-	NotifyText(ctx context.Context, message string, severity int) error
+	NotifyTextFor(ctx context.Context, alertID, message string, severity int) error
 }
 
 // NewPlaybookRunner builds a runner.
@@ -76,7 +81,7 @@ func (r *PlaybookRunner) Run(ctx context.Context, alert *StoredAlert) {
 	}
 
 	for _, pb := range matched {
-		go r.execute(ctx, pb, alert)
+		safego.Go("detection.PlaybookRunner.execute", func() { r.execute(ctx, pb, alert) })
 	}
 }
 
@@ -120,6 +125,16 @@ func (r *PlaybookRunner) runActions(
 			if errors.Is(err, errIsolationNotExecuted) {
 				slog.Warn("プレイブックの自動隔離は実行されなかったため記録しません",
 					"playbook", pb.ID, "alert", alert.ID, "agent", alert.AgentID, "error", err)
+				continue
+			}
+			// 重大度が全チャンネルの下限に届かなかった分も、失敗でも実行済みでも
+			// ない。**運用者が「重大度 N 以上だけ通知する」と決めた結果**で、
+			// 設定漏れとして数えると意図どおりの動作が 5 分おきに ERROR として
+			// 残り、本物の障害がそこに埋もれる（実測 2026-09-08: 検証環境の
+			// 通知失敗ログは全部これだった）。
+			if errors.Is(err, notification.ErrBelowSeverityFloor) {
+				slog.Info("プレイブックの通知は重大度の下限に届かないため送りません",
+					"playbook", pb.ID, "alert", alert.ID, "severity", alert.Severity, "reason", err)
 				continue
 			}
 			slog.Error("プレイブックアクション失敗",
@@ -217,7 +232,7 @@ func (r *PlaybookRunner) runAction(ctx context.Context, action store.PlaybookAct
 		if msg == "" {
 			msg = fmt.Sprintf("[自動通知] %s — 重大度: %d / ホスト: %s", alert.Title, alert.Severity, alert.Hostname)
 		}
-		return r.notifier.NotifyText(ctx, msg, alert.Severity)
+		return r.notifier.NotifyTextFor(ctx, alert.ID, msg, alert.Severity)
 
 	case "assign_alert":
 		// これはログを1行出して nil を返すだけでした。コンソールでは

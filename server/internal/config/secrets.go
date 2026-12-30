@@ -14,34 +14,23 @@ var RequiredSecrets = []string{
 }
 
 // SecretConfig holds validated application secrets.
+//
+// **ここには、読まれる値だけを置くこと。** 以前は APP_DATABASE_URL・NATS_URL・
+// GRPC_PORT・HTTP_PORT・TLS_CERT_FILE・TLS_KEY_FILE も抱えていたが、
+// 実測 (2026-10-12): 唯一の利用者 cmd/api/main.go が読むのは JWTSecret だけで、
+// 他は cmd/{api,detection,ingestion} が getEnv で環境から直接読み直していた。
+// 読まれない写しがあると、ここを直しても挙動が変わらないのに直した気になる。
+// secret_fields_have_readers_test.go が、読み手のないフィールドを落とす。
 type SecretConfig struct {
 	DatabaseURL string
-	// AppDatabaseURL is the runtime application connection string. When set it
-	// should point at the non-superuser edr_app role so PostgreSQL RLS is
-	// actually enforced for tenant isolation (see migration 325 and
-	// docs/security/マルチテナント分離ハードニング.md). When empty, callers fall
-	// back to DatabaseURL (the owner role), preserving current behavior.
-	// Migrations always run via DatabaseURL because they need owner/DDL rights.
-	AppDatabaseURL string
-	JWTSecret      string
-	NATSUrl        string
-	GRPCPort       string
-	HTTPPort       string
-	TLSCertFile    string
-	TLSKeyFile     string
+	JWTSecret   string
 }
 
 // LoadAndValidate loads secrets from environment and validates them.
 func LoadAndValidate() (*SecretConfig, error) {
 	cfg := &SecretConfig{
-		DatabaseURL:    os.Getenv("DATABASE_URL"),
-		AppDatabaseURL: os.Getenv("APP_DATABASE_URL"),
-		JWTSecret:      os.Getenv("JWT_SECRET"),
-		NATSUrl:        getEnvDefault("NATS_URL", "nats://localhost:4222"),
-		GRPCPort:       getEnvDefault("GRPC_PORT", "9090"),
-		HTTPPort:       getEnvDefault("HTTP_PORT", "8080"),
-		TLSCertFile:    os.Getenv("TLS_CERT_FILE"),
-		TLSKeyFile:     os.Getenv("TLS_KEY_FILE"),
+		DatabaseURL: os.Getenv("DATABASE_URL"),
+		JWTSecret:   os.Getenv("JWT_SECRET"),
 	}
 
 	var errs []string

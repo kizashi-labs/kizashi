@@ -101,8 +101,15 @@ CASES = [
      'オフセットが1ページぶんずれる'),
 
     # ── WHERE 句の組み立て ─────────────────────────────────────────────────
-    ('server/internal/store/incidents.go', '\t\twhere += " AND i.status IN (\'open\',\'investigating\',\'contained\')"',
-        '\t\twhere += " AND i.status IN (\'open\',\'investigating\')"',
+    # 許可リスト → 拒否リストに変えた (2026-09-05、#1011)。**守りたい性質は
+    # 同じ: `contained` が active から落ちないこと。** 拒否リスト側に足すと
+    # 落ちるので、そちらを壊す。
+    ('server/internal/store/incidents.go',
+    # **定数の参照は残す。** 丸ごと手書きに戻すと `alertstatus` の import が
+    # 未使用になってビルドが落ち、NOT-A-KILL になる（実測）—— それは
+    # 「判定が働いた」ことを何も言わない。
+        'alertstatus.IncidentClosedSQL + ")"',
+        'alertstatus.IncidentClosedSQL + ",\'contained\')"',
      'active の絞り込みから contained が落ちる（対応中のインシデントが'
      '一覧から消えます）'),
     ('server/internal/store/incidents.go', '\tif status == "active" {', '\tif false {',
@@ -137,9 +144,17 @@ CASES = [
     ('server/internal/store/agents.go', '\t\t\t"(hostname ILIKE $%d OR EXISTS (SELECT 1 FROM unnest(ip_addresses) ip WHERE ip::text ILIKE $%d))",\n\t\t\ti, i,',
         '\t\t\t"(hostname ILIKE $%d OR EXISTS (SELECT 1 FROM unnest(ip_addresses) ip WHERE ip::text ILIKE $%d))",\n\t\t\ti, i+1,',
      '検索が引数を2つ使う形になる（引数が1つ足りず、端末の一覧が落ちます）'),
-    ('server/internal/store/agents.go', '\tif len(conditions) == 0 {\n\t\treturn "", args\n\t}',
-        '\tif false {\n\t\treturn "", args\n\t}',
-     '条件が無くても WHERE を出す（構文エラーになります）'),
+    # 以前ここには「条件が無くても WHERE を出す」変異を置いていた。既定条件
+    # （退役端末の除外）が入って `len(conditions) == 0` に**到達しなくなった**
+    # ので、あの変異は何も変えない＝どの検査でも殺せない。守りたい性質を
+    # 今の木にある形に置き換える。
+    ('server/internal/store/agents.go',
+     '\t\tconditions = append(conditions, "status != \'deleted\'")', '',
+     '退役させた端末が一覧に戻る（プランの台数からも外れません）'),
+    ('server/internal/store/agents.go',
+     '\t\tconditions = append(conditions, "status != \'deleted\'")',
+     '\t\tconditions = append(conditions, fmt.Sprintf("status != $%d", len(args)+1))',
+     '退役の除外がプレースホルダを進める（以降の引数がずれ、端末の一覧が落ちます）'),
     ('server/internal/store/device_events.go', '\t\treturn 50\n\t}\n\tif limit > 500 {', '\t\treturn 0\n\t}\n\tif limit > 500 {',
      'デバイスイベントの既定件数が 0 になる（記録が無いのと同じ姿です）'),
     ('server/internal/store/device_events.go', '\tif limit > 500 {\n\t\treturn 500\n\t}', '',
@@ -259,7 +274,7 @@ RUN = ('TestHasRolePure|TestRoleAtLeast|TestValidateCommentBody|'
        'TestAuditFiltersThatTheCopyDidNotHave|TestAuditPlaceholdersStayInStepWithArgs|'
        'TestANonZeroExitIsNotCompleted|TestTheCompletionStatusIsOneTheSchemaAllows|'
        'TestCreateFillsArgsWithEmptyObject|TestAgentSearchMatchesHostnameAndIP|'
-       'TestAgentEmptyFilterProducesNoWhereClause|TestAgentFilter_|'
+       'TestAgentEmptyFilterHidesRetiredAgents|TestAgentFilter_|'
        'TestDeviceEventLimitIsClamped|TestDeviceEventPlaceholdersStayInStepWithArgs|'
        'TestFIMRuleFilter_LimitClamped|TestFIMRuleWhereDistinguishesNilFromFalse|'
        'TestEveryMappedEventIsListed|TestEveryListedEventIsProducible|'

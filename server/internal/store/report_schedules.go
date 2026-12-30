@@ -11,6 +11,7 @@ import (
 // ReportSchedule defines a recurring report generation task.
 type ReportSchedule struct {
 	ID            string     `json:"id"`
+	TenantID      string     `json:"-"` // 予定を作ったテナント。配信の集計もこのテナントで作る
 	Name          string     `json:"name"`
 	ReportType    string     `json:"report_type"`
 	Frequency     string     `json:"frequency"` // daily | weekly | monthly
@@ -48,6 +49,7 @@ func scanSchedule(sc *ReportSchedule, rows interface {
 		&sc.LastRunAt, &sc.NextRunAt,
 		&createdBy, &sc.CreatedByName,
 		&sc.CreatedAt, &sc.UpdatedAt,
+		&sc.TenantID,
 	)
 	if err != nil {
 		return err
@@ -67,14 +69,24 @@ const scheduleSelectSQL = `
 	       rs.last_run_at, rs.next_run_at,
 	       rs.created_by::text,
 	       COALESCE(NULLIF(u.full_name,''), u.email, ''),
-	       rs.created_at, rs.updated_at
+	       rs.created_at, rs.updated_at,
+	       COALESCE(rs.tenant_id::text, '')
 	FROM report_schedules rs
 	LEFT JOIN users u ON u.id = rs.created_by`
 
-// List returns all schedules newest-first.
-func (s *ReportScheduleStore) List(ctx context.Context) ([]*ReportSchedule, error) {
+// ErrReportScheduleNotFound は、その ID の予定がこのテナントに無いことを表します
+// （別テナントの予定も同じ扱い。あるかどうかを漏らさない）。
+var ErrReportScheduleNotFound = fmt.Errorf("report schedule not found")
+
+// List returns the tenant's schedules newest-first.
+// **テナントは必須です。** 空では何も返しません（全社の予定に届かせない）。
+func (s *ReportScheduleStore) List(ctx context.Context, tenantID string) ([]*ReportSchedule, error) {
+	if tenantID == "" {
+		return []*ReportSchedule{}, nil
+	}
 	rows, err := s.pool.Query(ctx, scheduleSelectSQL+`
-		ORDER BY rs.created_at DESC`)
+		WHERE rs.tenant_id = $1::uuid
+		ORDER BY rs.created_at DESC`, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -97,8 +109,11 @@ func (s *ReportScheduleStore) List(ctx context.Context) ([]*ReportSchedule, erro
 	return schedules, nil
 }
 
-// Insert creates a new schedule, returns the new ID.
+// Insert creates a new schedule, returns the new ID. sc.TenantID は必須です。
 func (s *ReportScheduleStore) Insert(ctx context.Context, sc *ReportSchedule) (string, error) {
+	if sc.TenantID == "" {
+		return "", fmt.Errorf("report schedule: tenant is required")
+	}
 	if sc.Recipients == nil {
 		sc.Recipients = []string{}
 	}
@@ -106,54 +121,68 @@ func (s *ReportScheduleStore) Insert(ctx context.Context, sc *ReportSchedule) (s
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO report_schedules
 		  (name, report_type, frequency, day_of_week, day_of_month, hour,
-		   recipients, is_active, next_run_at, created_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::uuid)
+		   recipients, is_active, next_run_at, created_by, tenant_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::uuid, $11::uuid)
 		RETURNING id`,
 		sc.Name, sc.ReportType, sc.Frequency,
 		sc.DayOfWeek, sc.DayOfMonth, sc.Hour,
 		sc.Recipients, sc.IsActive, sc.NextRunAt,
-		nilIfEmpty(sc.CreatedBy),
+		nilIfEmpty(sc.CreatedBy), sc.TenantID,
 	).Scan(&id)
 	return id, err
 }
 
-// Update replaces a schedule's editable fields.
+// Update replaces a schedule's editable fields. sc.TenantID の予定だけに届きます
+// （別テナントの予定は ErrReportScheduleNotFound）。
 func (s *ReportScheduleStore) Update(ctx context.Context, sc *ReportSchedule) error {
 	if sc.Recipients == nil {
 		sc.Recipients = []string{}
 	}
-	_, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE report_schedules
 		SET name=$2, report_type=$3, frequency=$4,
 		    day_of_week=$5, day_of_month=$6, hour=$7,
 		    recipients=$8, is_active=$9, next_run_at=$10, updated_at=NOW()
-		WHERE id=$1`,
+		WHERE id::text=$1 AND tenant_id = NULLIF($11, '')::uuid`,
 		sc.ID, sc.Name, sc.ReportType, sc.Frequency,
 		sc.DayOfWeek, sc.DayOfMonth, sc.Hour,
-		sc.Recipients, sc.IsActive, sc.NextRunAt,
+		sc.Recipients, sc.IsActive, sc.NextRunAt, sc.TenantID,
 	)
-	return err
-}
-
-// Delete removes a schedule.
-func (s *ReportScheduleStore) Delete(ctx context.Context, id string) error {
-	result, err := s.pool.Exec(ctx, "DELETE FROM report_schedules WHERE id = $1", id)
 	if err != nil {
 		return err
 	}
-	if result.RowsAffected() == 0 {
-		return fmt.Errorf("not found")
+	if tag.RowsAffected() == 0 {
+		return ErrReportScheduleNotFound
 	}
 	return nil
 }
 
-// SetActive toggles the is_active flag.
-func (s *ReportScheduleStore) SetActive(ctx context.Context, id string, active bool) error {
-	_, err := s.pool.Exec(ctx,
-		"UPDATE report_schedules SET is_active=$2, updated_at=NOW() WHERE id=$1",
-		id, active,
+// Delete removes one of the tenant's schedules.
+func (s *ReportScheduleStore) Delete(ctx context.Context, tenantID, id string) error {
+	result, err := s.pool.Exec(ctx,
+		"DELETE FROM report_schedules WHERE id::text = $1 AND tenant_id = NULLIF($2, '')::uuid", id, tenantID)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() == 0 {
+		return ErrReportScheduleNotFound
+	}
+	return nil
+}
+
+// SetActive toggles the is_active flag of one of the tenant's schedules.
+func (s *ReportScheduleStore) SetActive(ctx context.Context, tenantID, id string, active bool) error {
+	tag, err := s.pool.Exec(ctx,
+		"UPDATE report_schedules SET is_active=$2, updated_at=NOW() WHERE id::text=$1 AND tenant_id = NULLIF($3, '')::uuid",
+		id, active, tenantID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrReportScheduleNotFound
+	}
+	return nil
 }
 
 // GetDue returns active schedules whose next_run_at has passed.
@@ -165,7 +194,8 @@ func (s *ReportScheduleStore) GetDue(ctx context.Context) ([]*ReportSchedule, er
 		       rs.last_run_at, rs.next_run_at,
 		       rs.created_by::text,
 		       '',
-		       rs.created_at, rs.updated_at
+		       rs.created_at, rs.updated_at,
+		       COALESCE(rs.tenant_id::text, '')
 		FROM report_schedules rs
 		WHERE rs.is_active = TRUE AND rs.next_run_at <= NOW()`)
 	if err != nil {
@@ -187,13 +217,13 @@ func (s *ReportScheduleStore) GetDue(ctx context.Context) ([]*ReportSchedule, er
 	return schedules, nil
 }
 
-// MarkRun updates last_run_at and schedules the next run.
-func (s *ReportScheduleStore) MarkRun(ctx context.Context, id string, nextRun time.Time) error {
+// MarkRun は次回の実行を進める。last_run_at を進めるのは、実際に送れたときだけ。
+func (s *ReportScheduleStore) MarkRun(ctx context.Context, id string, nextRun time.Time, delivered bool) error {
 	_, err := s.pool.Exec(ctx, `
 		UPDATE report_schedules
-		SET last_run_at=NOW(), next_run_at=$2, updated_at=NOW()
+		SET last_run_at=CASE WHEN $3 THEN NOW() ELSE last_run_at END, next_run_at=$2, updated_at=NOW()
 		WHERE id=$1`,
-		id, nextRun,
+		id, nextRun, delivered,
 	)
 	return err
 }
@@ -211,8 +241,8 @@ func ComputeNextRun(sc *ReportSchedule, after time.Time) time.Time {
 		return next
 	case "weekly":
 		dow := 0
-		if sc.DayOfWeek != nil {
-			dow = *sc.DayOfWeek
+		if sc.DayOfWeek != nil && *sc.DayOfWeek >= 0 && *sc.DayOfWeek <= 6 {
+			dow = *sc.DayOfWeek // 範囲外は日曜（一致する曜日が無いと下の繰り返しが終わらない）
 		}
 		next := base
 		for int(next.Weekday()) != dow || !next.After(after) {

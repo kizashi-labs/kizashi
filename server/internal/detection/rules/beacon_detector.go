@@ -19,6 +19,7 @@ package rules
 import (
 	"fmt"
 	"math"
+	"net/netip"
 	"sort"
 	"sync"
 	"time"
@@ -92,16 +93,34 @@ type BeaconDetector struct {
 	conns    map[string][]time.Time // groupKey → connection timestamps (ascending)
 	sizes    map[string][]uint64    // groupKey → bytes_sent per connection (lockstep with conns)
 	lastFire map[string]time.Time   // groupKey → last alert time
+
+	// excludedDsts — ビーコン判定にかけない宛先の範囲。詳細は beacon_exclude.go。
+	// 既定はループバック・リンクローカル・未指定のみ。**私設アドレスは既定で
+	// 外さない**（LAN 内の横展開 C2 を落とすため）。
+	excludedDsts []netip.Prefix
+
+	// excludedImages — ビーコン判定にかけない接続元の実行ファイル（フルパスの
+	// パターン）。詳細は beacon_exclude_image.go。**プロセス名では外さない。**
+	excludedImages []string
 }
 
 // NewBeaconDetector creates a detector with the default configuration.
 func NewBeaconDetector() *BeaconDetector {
 	return &BeaconDetector{
-		cfg:      DefaultBeaconConfig(),
-		conns:    make(map[string][]time.Time),
-		sizes:    make(map[string][]uint64),
-		lastFire: make(map[string]time.Time),
+		cfg:          DefaultBeaconConfig(),
+		conns:        make(map[string][]time.Time),
+		sizes:        make(map[string][]uint64),
+		lastFire:     make(map[string]time.Time),
+		excludedDsts: beaconExcludedDsts(),
+
+		excludedImages: beaconExcludedImages(),
 	}
+}
+
+// ImageExcluded reports whether connections from this executable (full path)
+// are excluded from beacon detection. An empty path is never excluded.
+func (b *BeaconDetector) ImageExcluded(imagePath string) bool {
+	return beaconImageExcluded(imagePath, b.excludedImages)
 }
 
 // Observe records an outbound connection (agentID → dstIP) carrying bytesSent bytes at the
@@ -115,6 +134,11 @@ func (b *BeaconDetector) Observe(agentID, dstIP string, bytesSent uint64) *Beaco
 // observeAt is the time-injectable core (tests pass controlled timestamps).
 func (b *BeaconDetector) observeAt(agentID, dstIP string, bytesSent uint64, now time.Time) *BeaconMatch {
 	if dstIP == "" {
+		return nil
+	}
+	// **除外はここで、記録の前に行う。** 記録してから判定を弾く形だと、
+	// 除外した宛先のタイムスタンプが窓に溜まり続け、メモリだけ食う。
+	if beaconDstExcluded(dstIP, b.excludedDsts) {
 		return nil
 	}
 	b.mu.Lock()
@@ -347,6 +371,7 @@ func (m *BeaconMatch) ToRuleMatch() *RuleMatch {
 	}
 
 	return &RuleMatch{
+		RuleKey:     "detector:beacon",
 		RuleName:    "C2ビーコン疑い（定期的な外部通信）",
 		RuleType:    "behavioral",
 		Severity:    sev,

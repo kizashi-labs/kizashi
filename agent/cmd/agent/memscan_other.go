@@ -13,7 +13,7 @@ import (
 // runMemoryScanService is a no-op on platforms without a memory scanner. Linux
 // (/proc/maps) and Windows (VirtualQueryEx) are implemented; macOS
 // (mach_vm_region) is a later phase (see the design doc).
-func runMemoryScanService(_ context.Context, _ collector.EventSender, _, _ string) {}
+func runMemoryScanService(_ context.Context, _ collector.EventSender, _ string, _ *memoryRuleSet) {}
 
 // runMemscanBench has nothing to measure where the scanner is unimplemented.
 // Used by the -memscan-bench diagnostic (#511).

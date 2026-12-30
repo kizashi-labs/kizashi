@@ -62,3 +62,14 @@ func TestBuildReportEmail(t *testing.T) {
 		t.Error("渡した textBody が本文に含まれるべき")
 	}
 }
+
+// ロゴの文字は製品名の頭文字。製品名だけを変えて、ロゴに旧名の「V」が残っていた。
+func TestReportEmailLogoMatchesProductName(t *testing.T) {
+	html := buildReportEmail(&store.ReportSchedule{Name: "週次", ReportType: "alert_summary"}, "本文")
+	if strings.Contains(html, ">V<") {
+		t.Error("メールのロゴが旧製品名の頭文字「V」のままです")
+	}
+	if !strings.Contains(html, ">N<") {
+		t.Error("メールのロゴに製品名の頭文字「N」がありません")
+	}
+}

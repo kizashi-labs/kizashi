@@ -79,7 +79,24 @@ type Scorecard struct {
 // Matched on the alert titles heartbeat monitoring emits. Deliberately NOT matched
 // on the fpsim- hostname prefix: in a soak every alert carries that prefix, so it
 // would classify the whole run as harness noise.
+// ★ エンジン接頭辞が付いた題は、決してハーネスと見なさない。
+//
+// この判定の重みは 2026-09-24 に変わった。以前はここでの誤分類は Markdown の
+// 内訳がずれるだけで、アラート自体は gate が見る sc.Rate に乗っていた。いまは
+// 除外が**総量チェックと毎ルールチェックの両方**に効くので、誤って harness に
+// 落ちた検知ルールは**どのゲートにも掛からない**。取りこぼしの向きに倒れる。
+//
+// 上の一致は接頭辞と接尾辞だけなので、`[SIGMA] … ヘルス警告` のような題を持つ
+// 検知ルールが将来現れると、まるごと無検査になる。死活監視はこの形の題を出さない
+// （`[` を付けるのは検知エンジン側の作法）ので、そこで切る。
+//
+// **この guard は今日のデータでは何も再分類しない**: コミット済みベースラインの
+// harness 40 行はどれも `[` で始まらず、検知 53 行のうち 52 行が `[` で始まる。
+// 入れても挙動は変わらず、将来の取りこぼしだけが閉じる。
 func isHarnessArtifact(title string) bool {
+	if strings.HasPrefix(title, "[") {
+		return false
+	}
 	return strings.HasPrefix(title, "エージェントオフライン:") ||
 		strings.HasSuffix(title, "ヘルス警告")
 }
@@ -295,6 +312,25 @@ func ReadCSV(r io.Reader) (Scorecard, error) {
 			Rate:        atof(rec[7]),
 		})
 	}
+
+	// A baseline read back from disk has to carry the same origin split as a
+	// freshly scored run, or CompareBaseline cannot compare like with like.
+	//
+	// It is DERIVED from the rule rows rather than stored in a new column, for
+	// two reasons. Existing baseline files keep working unchanged — the split is
+	// recoverable from data they already hold, because classification is by title
+	// and titles are persisted. And it uses the same formula as Aggregate, so a
+	// scorecard still compares equal to its own serialised form; a second stored
+	// number would be one more thing that can disagree with the rows above it.
+	for i := range sc.Rules {
+		sc.Rules[i].Harness = isHarnessArtifact(sc.Rules[i].Title)
+		if sc.Rules[i].Harness {
+			sc.HarnessAlerts += sc.Rules[i].Alerts
+		}
+	}
+	sc.DetectionAlerts = sc.TotalAlerts - sc.HarnessAlerts
+	sc.DetectionRate = perThousandHostDays(sc.DetectionAlerts, sc.HostDays)
+
 	return sc, nil
 }
 
@@ -357,11 +393,34 @@ func CompareBaseline(current, baseline Scorecard, totalTol, ruleTol, newRuleFloo
 	current = quantise(current)
 	baseline = quantise(baseline)
 
-	if current.Rate > baseline.Rate+totalTol {
+	// The total check compares the DETECTION-DERIVED rate, not the run total.
+	//
+	// Measured on three runs of the same 20-agent manifest (baseline 2026-08-04,
+	// runs 35867900459 and 35877302943 on 2026-09-23):
+	//
+	//     TOTAL      124799.11 → 107362.92 → 116344.78   spread 8.4%
+	//     detection  100797.98 →  95367.08 →  94755.02   spread 0.6%
+	//     harness          40 →        20 →        36 alerts
+	//
+	// The whole spread of the total is the harness share moving between 20 and 40
+	// alerts on an unchanged fleet — the rig raises up to one offline plus one
+	// health alert per simulated host when the soak ends, and whether both fire
+	// is not a property of detection content. Gating the total therefore spends
+	// the tolerance budget on the rig's own noise: at 42000 it still passes, but
+	// anyone tightening it hits the harness jitter long before they can measure
+	// detection.
+	//
+	// Nothing is dropped. Rate and HarnessAlerts stay whole and are reported by
+	// the caller, so the rig's share remains visible — it simply is not what the
+	// gate fails on. A harness count that exceeds two per host would mean agents
+	// died DURING the run rather than at the end, and that condition has its own
+	// sensor in -max-event-loss, which measures it directly instead of inferring
+	// it from alert counts.
+	if current.DetectionRate > baseline.DetectionRate+totalTol {
 		out = append(out, Regression{
-			Scope: totalRow, Was: baseline.Rate, Now: current.Rate,
-			Message: fmt.Sprintf("全体の誤検知率が悪化しました: %.2f → %.2f (許容 +%.2f)",
-				baseline.Rate, current.Rate, totalTol),
+			Scope: totalRow, Was: baseline.DetectionRate, Now: current.DetectionRate,
+			Message: fmt.Sprintf("検知コンテンツ由来の誤検知率が悪化しました: %.2f → %.2f (許容 +%.2f)",
+				baseline.DetectionRate, current.DetectionRate, totalTol),
 		})
 	}
 
@@ -370,6 +429,16 @@ func CompareBaseline(current, baseline Scorecard, totalTol, ruleTol, newRuleFloo
 		baseByRule[ruleKey(r)] = r
 	}
 	for _, r := range current.Rules {
+		// Harness rows are excluded for the same reason as above: they are one
+		// row per simulated host, and their rate doubles when the health alert
+		// fires alongside the offline one. Today the -new-rule-floor happens to
+		// hide that (a lone harness row sits near 600, under the 3000 floor), so
+		// the exclusion changes no verdict at this fleet size — but the floor is
+		// not what makes them the wrong thing to gate on, and at a larger fleet
+		// the same doubling would clear it.
+		if r.Harness {
+			continue
+		}
 		was := baseByRule[ruleKey(r)] // zero value when the rule is new
 		if r.Rate <= was.Rate+ruleTol {
 			continue
@@ -441,12 +510,38 @@ func foldEnginePrefix(title string) string {
 func quantise(sc Scorecard) Scorecard {
 	out := sc
 	out.Rate = roundRate(sc.Rate)
+
+	// DetectionRate is RECOMPUTED here, not merely rounded, and the difference
+	// matters.
+	//
+	// Rate survives the round trip because WriteCSV stores it at 2 decimals and
+	// both sides then read the same number. DetectionRate is not stored — it is
+	// derived on read from host_days, which WriteCSV persists at 4 decimals. So
+	// the live run divides by 1.66722222… while its own baseline divides by
+	// 1.6672, and at tolerance 0 that gap is a regression on an unchanged run —
+	// the exact failure the comment above describes, reintroduced through a
+	// different denominator. Dividing both sides by the persisted precision is
+	// what makes "identical run" mean identical.
+	out.HostDays = roundHostDays(sc.HostDays)
+	out.DetectionRate = roundRate(perThousandHostDays(sc.DetectionAlerts, out.HostDays))
+
 	out.Rules = make([]RuleStat, len(sc.Rules))
 	copy(out.Rules, sc.Rules)
 	for i := range out.Rules {
 		out.Rules[i].Rate = roundRate(out.Rules[i].Rate)
 	}
 	return out
+}
+
+// roundHostDays mirrors the host_days=%.4f that WriteCSV persists on the TOTAL
+// row. It is the denominator of every derived rate, so a comparison that uses a
+// more precise value on one side than the other is not comparing the same thing.
+func roundHostDays(v float64) float64 {
+	rounded, err := strconv.ParseFloat(strconv.FormatFloat(v, 'f', 4, 64), 64)
+	if err != nil {
+		return v
+	}
+	return rounded
 }
 
 // roundRate mirrors formatRate's 2-decimal output.

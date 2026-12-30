@@ -6,12 +6,46 @@
 x-common-env: &common-env
   TZ: UTC
   LOG_LEVEL: info
+  # トレース/メトリクスの送り先。internal/telemetry を組み込むサービス
+  # （api / ingestion）が読む。空なら送らない。
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+
+# ── NATS の資格（2026-12-18 見直し A1） ─────────────────────────────
+# それまで NATS は無認証で、内部網の 1 コンテナかホスト上で 127.0.0.1:4222 に
+# 届く者が commands.> へ publish するだけで全端末へコマンドを流せた。
+# 資格はサービスごとに分け、commands.> に publish できるのは api だけ
+# （deploy/nats/auth.conf）。**既定値は持たせない**（`:?`）—— 空のまま
+# 上げると、NATS が起動しないか、全サービスが接続を拒否される。
+# 値は URL に埋めるので英数字だけにし、**先頭は英字にすること**
+# （`n$(openssl rand -hex 32)`）。`5e3…` のように数字で始まる値は、nats-server が
+# 数値として読んで起動に失敗する（2026-12-21 実測。手順書 §5.1）。
+# 移行手順は docs/ops/NATSの認証の移行手順.md。
+x-nats-server-env: &nats-server-env
+  NATS_API_PASSWORD: ${NATS_API_PASSWORD:?NATS_API_PASSWORD must be set in .env}
+  NATS_INGESTION_PASSWORD: ${NATS_INGESTION_PASSWORD:?NATS_INGESTION_PASSWORD must be set in .env}
+  NATS_DETECTION_PASSWORD: ${NATS_DETECTION_PASSWORD:?NATS_DETECTION_PASSWORD must be set in .env}
+  NATS_CLUSTER_PASSWORD: ${NATS_CLUSTER_PASSWORD:?NATS_CLUSTER_PASSWORD must be set in .env}
+  NATS_ROUTE_1: nats-route://route:${NATS_CLUSTER_PASSWORD:?NATS_CLUSTER_PASSWORD must be set in .env}@nats-1:6222
+  NATS_ROUTE_2: nats-route://route:${NATS_CLUSTER_PASSWORD:?NATS_CLUSTER_PASSWORD must be set in .env}@nats-2:6222
+  NATS_ROUTE_3: nats-route://route:${NATS_CLUSTER_PASSWORD:?NATS_CLUSTER_PASSWORD must be set in .env}@nats-3:6222
+
+# コンテナのログの上限（1 コンテナあたり 100MB × 3 本 = 300MB）。
+#
+# Docker の既定（json-file）には上限がなく、消えるのはコンテナを作り直したときだけ。
+# ホストの daemon.json で抑えていない環境では、ログがディスクを使い切るまで増える
+# （2026-12-28 実測: 手元のデモで 14GB）。サービスを足すときは logging も書くこと。
+x-logging: &capped-logging
+  driver: json-file
+  options:
+    max-size: "100m"
+    max-file: "3"
 
 services:
 
   # ── Infrastructure ──────────────────────────
 
   postgres:
+    logging: *capped-logging
     image: timescale/timescaledb:latest-pg16
     container_name: kizashi-postgres
     restart: unless-stopped
@@ -25,7 +59,30 @@ services:
     # even on a fresh data volume (disaster recovery / new env) where the
     # ALTER SYSTEM override that fixed the running box would not exist. Preserves
     # the image's postgresql.conf (shared_preload_libraries=timescaledb).
-    command: ["postgres", "-c", "max_connections=100"]
+    # ★**`timescaledb.telemetry_level=off` を外さない。**
+    #
+    # TimescaleDB の既定は `basic` で、24 時間ごとに Timescale Inc.（米国）へ
+    # 報告を送ろうとする。顧客データではないが、`db_uuid`（永続する識別子）・
+    # `data_volume`・`db_metadata`・`errors_by_sqlerrcode`・`functions_used` など、
+    # その導入を特定できるメタデータが入る。
+    #
+    # **自分で建てた人が、黙って外へ送られるのは筋が通らない。** 既定で止める。
+    # 戻したい人は `-c timescaledb.telemetry_level=basic` にすればよい。
+    #
+    # 実測 (2026-11-09): 既定のままだと 24 時間ごとに送信を試みる
+    # （egress が閉じていれば失敗し続けるだけで、開いていれば送る）。
+    #
+    # `pg_stat_statements` は、どのクエリが DB を食っているかを後から調べるため。
+    # `shared_preload_libraries` は image の設定を**置き換える**ので、`timescaledb` を
+    # 必ず先頭に残す（外すと hypertable を持つこの DB は起動後に壊れる）。
+    command: ["postgres", "-c", "max_connections=100", "-c", "timescaledb.telemetry_level=off",
+              "-c", "shared_preload_libraries=timescaledb,pg_stat_statements",
+              "-c", "pg_stat_statements.track=top", "-c", "track_io_timing=on"]
+    # Docker の /dev/shm 既定は 64 MB。PostgreSQL の並列ワーカー（VACUUM も含む）は
+    # 動的共有メモリをここに置くので、既定のままだと "could not resize shared
+    # memory segment … No space left on device" で落ちる。VACUUM が落ちると
+    # 可視性マップが古いままになり、Index Only Scan が行ごとにヒープを読む。
+    shm_size: 1gb
     environment:
       POSTGRES_USER: edr
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-edr_dev_password}
@@ -33,7 +90,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U edr -d edrplatform"]
       interval: 10s
@@ -44,18 +101,22 @@ services:
       - kizashi-internal
 
   nats-1:
+    logging: *capped-logging
     image: nats:2.10-alpine
     container_name: kizashi-nats-1
     restart: unless-stopped
-    command: ["--js", "--sd", "/data", "--cluster_name", "edr-cluster", "-m", "8222",
-              "--cluster", "nats://0.0.0.0:6222",
-              "--routes", "nats://nats-2:6222,nats://nats-3:6222",
+    # クラスタの引数（--cluster / --routes）は CLI に渡さない。渡すと
+    # 設定ファイルのルートの資格を上書きして消す（deploy/nats/nats.conf）。
+    command: ["-c", "/etc/nats-edr/nats.conf", "--js", "--sd", "/data", "-m", "8222",
               "--server_name", "nats-1"]
+    environment:
+      <<: *nats-server-env
     volumes:
       - nats_data_1:/data
+      - ./deploy/nats:/etc/nats-edr:ro
     ports:
-      - "${NATS_PORT:-4222}:4222"
-      - "8222:8222"  # NATS monitoring
+      - "127.0.0.1:${NATS_PORT:-4222}:4222"
+      - "127.0.0.1:8222:8222"  # NATS monitoring
     healthcheck:
       test: ["CMD-SHELL", "wget -q --spider http://localhost:8222/healthz?js-server-only=true || exit 1"]
       interval: 10s
@@ -65,17 +126,21 @@ services:
       - kizashi-internal
 
   nats-2:
+    logging: *capped-logging
     image: nats:2.10-alpine
     container_name: kizashi-nats-2
     restart: unless-stopped
-    command: ["--js", "--sd", "/data", "--cluster_name", "edr-cluster", "-m", "8222",
-              "--cluster", "nats://0.0.0.0:6222",
-              "--routes", "nats://nats-1:6222,nats://nats-3:6222",
+    # クラスタの引数（--cluster / --routes）は CLI に渡さない。渡すと
+    # 設定ファイルのルートの資格を上書きして消す（deploy/nats/nats.conf）。
+    command: ["-c", "/etc/nats-edr/nats.conf", "--js", "--sd", "/data", "-m", "8222",
               "--server_name", "nats-2"]
+    environment:
+      <<: *nats-server-env
     volumes:
       - nats_data_2:/data
+      - ./deploy/nats:/etc/nats-edr:ro
     ports:
-      - "4223:4222"
+      - "127.0.0.1:4223:4222"
     healthcheck:
       test: ["CMD-SHELL", "wget -q --spider http://localhost:8222/healthz?js-server-only=true || exit 1"]
       interval: 10s
@@ -85,17 +150,21 @@ services:
       - kizashi-internal
 
   nats-3:
+    logging: *capped-logging
     image: nats:2.10-alpine
     container_name: kizashi-nats-3
     restart: unless-stopped
-    command: ["--js", "--sd", "/data", "--cluster_name", "edr-cluster", "-m", "8222",
-              "--cluster", "nats://0.0.0.0:6222",
-              "--routes", "nats://nats-1:6222,nats://nats-2:6222",
+    # クラスタの引数（--cluster / --routes）は CLI に渡さない。渡すと
+    # 設定ファイルのルートの資格を上書きして消す（deploy/nats/nats.conf）。
+    command: ["-c", "/etc/nats-edr/nats.conf", "--js", "--sd", "/data", "-m", "8222",
               "--server_name", "nats-3"]
+    environment:
+      <<: *nats-server-env
     volumes:
       - nats_data_3:/data
+      - ./deploy/nats:/etc/nats-edr:ro
     ports:
-      - "4224:4222"
+      - "127.0.0.1:4224:4222"
     healthcheck:
       test: ["CMD-SHELL", "wget -q --spider http://localhost:8222/healthz?js-server-only=true || exit 1"]
       interval: 10s
@@ -107,6 +176,7 @@ services:
   # ── Backend Services ────────────────────────
 
   api:
+    logging: *capped-logging
     image: kizashi-server-api:${IMAGE_TAG:-local}
     build:
       context: .
@@ -116,10 +186,26 @@ services:
         GIT_COMMIT: ${GIT_COMMIT:-unknown}
     container_name: kizashi-api
     restart: unless-stopped
-    user: "0:0"
+    # `user:` は書かない。イメージの入口（server/docker/api-entrypoint.sh）が
+    # 書き込む置き場の持ち主を 10001 に直してから、api-server を 10001 で動かす。
+    # 本流の docker-compose.yml と同じ（見直し B8）。
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      # 既に 10001 の 0700 になった置き場の中を root が読むため（書けない）。
+      - DAC_READ_SEARCH
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
     environment:
       <<: *common-env
-      DATABASE_URL: postgres://edr:${POSTGRES_PASSWORD:-edr_dev_password}@postgres:5432/edrplatform?sslmode=disable
+      # パスワードは DSN に埋めない。pgconn は PGPASSWORD を環境から読み、DSN の
+      # 設定で上書きする。埋めると `@` がホスト名を壊し、`%XX` は黙って別の
+      # パスワードに復号される。
+      PGPASSWORD: ${POSTGRES_PASSWORD:-edr_dev_password}
+      DATABASE_URL: postgres://edr@postgres:5432/edrplatform?sslmode=disable
       # Runtime app connection (non-superuser edr_app) for RLS tenant isolation.
       # Leave empty to fall back to DATABASE_URL (current behavior). To activate,
       # create edr_app's password (migration 325 + operator step) and set:
@@ -127,11 +213,24 @@ services:
       # in .env. See docs/security/マルチテナント分離ハードニング.md 手順2.
       APP_DATABASE_URL: ${APP_DATABASE_URL:-}
       NATS_URL: nats://nats-1:4222,nats://nats-2:4222,nats://nats-3:4222
+      # NATS の資格。commands.> に publish できるのは api だけ（deploy/nats/auth.conf）。
+      # パスワードは環境変数ではなくファイルで渡す（下の secrets。ingestion は
+      # インターネットに面するので、秘密を環境に置かない規則がある）。
+      NATS_USER: api
+      NATS_PASSWORD_FILE: /run/secrets/nats_api_password
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in .env}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD}
       CERT_DIR: /certs
-      HTTP_PORT: 8080
-      GRPC_PORT: 9090
+      # ingestion と同じ値を渡す（台帳 P1-13）。true のとき、サーバが配る
+      # インストーラは CA を持ち TLS で登録する。`.env` に無いときの
+      # legacy-unset は「既存の配備」の印で、平文として読む。
+      INGESTION_TLS_ENABLED: ${INGESTION_TLS_ENABLED:-legacy-unset}
+      # 取り込み口のサーバ証明書を発行してよい名前。api はここに無い名前を断る。
+      INGESTION_TLS_HOSTS: ${INGESTION_TLS_HOSTS:-}
+      # HTTP_PORT / GRPC_PORT は渡しません。実測 (2026-10-12):
+      #   cmd/api は getEnv("API_PORT", "8080") で待ち受け、HTTP_PORT を読まない
+      #   cmd/api に grpc.NewServer は 1 つも無い（gRPC は ingestion の 9091 だけ）
+      # 渡すと「ここを変えれば変わる」ように見えて、実際には何も変わらない。
       RUN_MIGRATIONS: "true"
       # cmd/api はこれを読んで Gatekeeper に渡す。空でも変数そのものは配る ——
       # 配らないと除外リストが空になり、Gatekeeper は除外検査ごとスキップする
@@ -180,12 +279,102 @@ services:
       # これが無いと server-detect は DB のルールしか読まないため何も評価しない。
       # パックが1つも無くても起動は失敗しない（server/internal/rulepack 参照）。
       EDR_RULEPACK_DIR: ${EDR_RULEPACK_DIR:-/rulepacks}
+      # Wazuh から受ける口のトークン（POST /api/v1/ingest/wazuh）。
+      # 空なら口は使えない。送る側（SIEM 転送）はこの版に無い。
+      WAZUH_INGEST_TOKEN: ${WAZUH_INGEST_TOKEN:-}
+      # ── .env.example が「設定できる」と言うのに、公開版の compose が
+      #    渡していなかった欄（2026-11-12 に実測して 13 件足した）──
+      #
+      # **本流の docker-compose.yml は 13 件すべて渡している。**
+      # 2026-09-14 に本流で 18 件を直したとき、overlay は触られなかった
+      # （公開口が #1349 で取り残されたのと同じ形。台帳 P1-21）。
+      # 既定値は本流の行をそのまま写している。
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      # 資格情報は SMTP_USERNAME / SMTP_PASSWORD が正、SMTP_USER / SMTP_PASS は旧名
+      # （どちらでも読める。server/internal/email/env.go）。本流と同じく両方渡す。
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      DIGEST_RECIPIENTS: ${DIGEST_RECIPIENTS:-}
+      # 画面に出す問い合わせ先。空なら宛先を出さない。
+      SUPPORT_EMAIL: ${SUPPORT_EMAIL:-}
+      SALES_EMAIL: ${SALES_EMAIL:-}
+      # ★外へ照会する 3 つ（NVD・DISTRO_FIX・KEV）は、公開版では既定で切る。
+      # README が「既定で外向きの接続を一切開きません」と約束していて、結果を
+      # 見る脆弱性の画面もこの版には無い（本流の既定は true）。
+      NVD_LOOKUP_ENABLED: ${NVD_LOOKUP_ENABLED:-false}
+      NVD_API_KEY: ${NVD_API_KEY:-}
+      TENANT_MASTER_KEY: ${TENANT_MASTER_KEY:-}
+      DARKWEB_ALERT_EMAIL_TO: ${DARKWEB_ALERT_EMAIL_TO:-}
+      DARKWEB_ALERT_SLACK_WEBHOOK_URL: ${DARKWEB_ALERT_SLACK_WEBHOOK_URL:-}
+      DARKWEB_ALERT_WEBHOOK_URL: ${DARKWEB_ALERT_WEBHOOK_URL:-}
+      ENABLE_PPROF: ${ENABLE_PPROF:-false}
+      # ── 本流の docker-compose.yml と同じ欄（台帳 P4-26、2026-12-10）──────
+      # 公開版の Go はこれらを読むのに、この compose が値を入れていなかった。
+      # 既定値は本流と同じ（空なら Go 側の既定が効く）。
+      ADMIN_PASSWORD_RESET: ${ADMIN_PASSWORD_RESET:-}
+      AGENT_CANARY_HOSTS: ${AGENT_CANARY_HOSTS:-}
+      AGENT_ROLLOUT_START: ${AGENT_ROLLOUT_START:-canary}
+      ALERT_AUTO_CLOSE_DAYS: ${ALERT_AUTO_CLOSE_DAYS:-}
+      ALERT_AUTO_CLOSE_MAX_SEVERITY: ${ALERT_AUTO_CLOSE_MAX_SEVERITY:-}
+      ALERT_RETAIN_DAYS: ${ALERT_RETAIN_DAYS:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      AUDIT_RETAIN_DAYS: ${AUDIT_RETAIN_DAYS:-}
+      BRIEFING_EMAIL_FROM: ${BRIEFING_EMAIL_FROM:-}
+      BRIEFING_EMAIL_TO: ${BRIEFING_EMAIL_TO:-}
+      BRIEFING_SLACK_WEBHOOK_URL: ${BRIEFING_SLACK_WEBHOOK_URL:-}
+      BRIEFING_SMTP_HOST: ${BRIEFING_SMTP_HOST:-}
+      BRIEFING_SMTP_PASS: ${BRIEFING_SMTP_PASS:-}
+      BRIEFING_SMTP_PORT: ${BRIEFING_SMTP_PORT:-587}
+      BRIEFING_SMTP_USER: ${BRIEFING_SMTP_USER:-}
+      BRIEFING_WEBHOOK_URL: ${BRIEFING_WEBHOOK_URL:-}
+      CLAUDE_API_KEY: ${CLAUDE_API_KEY:-}
+      DEPLOYMENT_ENV: ${DEPLOYMENT_ENV:-}
+      DISTRO_FIX_CHECK_ENABLED: ${DISTRO_FIX_CHECK_ENABLED:-false}
+      EDR_AGENT_REST_AUTH: ${EDR_AGENT_REST_AUTH:-}
+      EDR_GEOBLOCK_DISABLE: ${EDR_GEOBLOCK_DISABLE:-}
+      EDR_RULES_DIR: /srv/rules
+      EDR_SIGMA_CATEGORY_GATE: ${EDR_SIGMA_CATEGORY_GATE:-1}
+      EDR_SIGMA_DB_RULES: ${EDR_SIGMA_DB_RULES:-}
+      EDR_YARA_INLINE_PRIVATE_RULES: ${EDR_YARA_INLINE_PRIVATE_RULES:-}
+      FORENSICS_JOB_TIMEOUT: ${FORENSICS_JOB_TIMEOUT:-}
+      GEOIP_ASN_DB: ${GEOIP_ASN_DB:-}
+      GEOIP_CITY_DB: ${GEOIP_CITY_DB:-}
+      GEOIP_PROVIDER: ${GEOIP_PROVIDER:-}
+      INCIDENT_AUTO_CLOSE_DAYS: ${INCIDENT_AUTO_CLOSE_DAYS:-}
+      INCIDENT_AUTO_CLOSE_MAX_SEVERITY: ${INCIDENT_AUTO_CLOSE_MAX_SEVERITY:-}
+      KEV_SYNC_ENABLED: ${KEV_SYNC_ENABLED:-false}
+      MIGRATIONS_DIR: ${MIGRATIONS_DIR:-}
+      OTEL_SAMPLE_RATIO: ${OTEL_SAMPLE_RATIO:-}
+      PLATFORM_TENANT_ID: ${PLATFORM_TENANT_ID:-}
+      PLAYBOOK_RETAIN_DAYS: ${PLAYBOOK_RETAIN_DAYS:-}
+      REMEDIATION_OBSERVE_RULES: ${REMEDIATION_OBSERVE_RULES:-}
+      RENEWAL_PROOF: ${RENEWAL_PROOF:-}
+      RESPONSE_ACTION_TIMEOUT: ${RESPONSE_ACTION_TIMEOUT:-}
+      SERVICE_VERSION: ${SERVICE_VERSION:-}
+      UEBA_BASELINE_SAVE_MINUTES: ${UEBA_BASELINE_SAVE_MINUTES:-}
+      UEBA_RETAIN_DAYS: ${UEBA_RETAIN_DAYS:-}
+      VIRUSTOTAL_API_KEY: ${VIRUSTOTAL_API_KEY:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
     volumes:
+      # CA（ca.key を含む）を載せてよいのは api だけ。
       - certs_data:/certs
+      # 署名済みルールバンドル（rules.json / rules.json.sig）の置き場。api は読むだけ。
+      # EDR_RULES_DIR と対（本流と同じ。台帳 P4-21）。
+      - ${EDR_RULES_DIR_HOST:-/srv/rules}:/srv/rules:ro
+      # CA 署名口の共有鍵。api が作り、ingestion が読み取りのみで載せる。
+      - ca_signer:/run/edr-signer
+      # 検知エンジンの DB パスワード（edr_detect）。api が置き、detection が読み取りのみで載せる。
+      # ca_signer とは分ける —— あちらには署名口の共有鍵がある。
+      - detect_db:/run/edr-detect-db
       - ./rulepacks:/rulepacks:ro
     ports:
-      - "${API_PORT:-8080}:8080"
-      - "${GRPC_PORT:-9090}:9090"
+      - "${API_BIND:-127.0.0.1}:${API_PORT:-8080}:8080"
+      # 9090 の公開はやめました。api は gRPC を待ち受けないので、
+      # 繋いでも接続拒否になるだけの口でした（本体の compose では既に無い）。
     depends_on:
       postgres:
         condition: service_healthy
@@ -196,20 +385,18 @@ services:
       interval: 15s
       timeout: 5s
       retries: 5
-      start_period: 60s
+      # 初回は全部のマイグレーションを流してから待ち受けるので、遅い機械では 2 分を超える。
+      # 短いと unhealthy になり `docker compose up` ごと失敗する（2026-12-29 の起動試験）。
+      # 起動が速ければ、その時点で healthy になる（待ち時間は延びない）。
+      start_period: 300s
+    secrets:
+      - nats_api_password
     networks:
       - kizashi-internal
       - kizashi-external
 
-  # Detection consumers scale horizontally: every replica binds the SAME
-  # JetStream durable ("detection-engine"), so NATS load-balances events.>
-  # across them (each event handled by exactly one replica). Because the durable
-  # is shared, DETECTION_CONCURRENCY / DETECTION_MAX_ACK_PENDING MUST be identical
-  # on all replicas — they read the same .env vars below, so they stay in sync.
-  # To add capacity: add a detection-N service extending this one (or set
-  # replicas via `docker compose up -d --scale`-friendly tooling) and bump the
-  # values via .env. MaxAckPending is the TOTAL in-flight cap across all replicas.
-  detection: &detection-base
+  detection:
+    logging: *capped-logging
     image: kizashi-server-detect:${IMAGE_TAG:-local}
     build:
       context: .
@@ -217,16 +404,25 @@ services:
       target: detection
     container_name: kizashi-detection
     restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
       <<: *common-env
-      DATABASE_URL: postgres://edr:${POSTGRES_PASSWORD:-edr_dev_password}@postgres:5432/edrplatform?sslmode=disable
-      # Runtime app connection (non-superuser edr_app) for RLS tenant isolation.
-      # Leave empty to fall back to DATABASE_URL (current behavior). To activate,
-      # create edr_app's password (migration 325 + operator step) and set:
-      #   APP_DATABASE_URL=postgres://edr_app:<pass>@postgres:5432/edrplatform?sslmode=disable
-      # in .env. See docs/security/マルチテナント分離ハードニング.md 手順2.
-      APP_DATABASE_URL: ${APP_DATABASE_URL:-}
+      # **detection に所有者の資格情報は渡さない。** 検知エンジン専用のロール
+      # edr_detect（migration 562。認証・資格情報の表に届かない）で繋ぎ、パスワードは
+      # api が detect_db ボリュームに置いたファイルから読む（cmd/detection/dburl.go）。
+      # 以前はスーパーユーザ edr のパスワード（PGPASSWORD）と edr の DSN を
+      # 持たされていた（実際の接続は edr_app で、使っていなかった）。
+      # envcheck の TestDetectionGetsNoOwnerCredentials が固定している。
+      DETECT_DATABASE_URL: postgres://edr_detect@postgres:5432/edrplatform?sslmode=disable
       NATS_URL: nats://nats-1:4222,nats://nats-2:4222,nats://nats-3:4222
+      # NATS の資格。commands.> に publish できるのは api だけ（deploy/nats/auth.conf）。
+      # パスワードは環境変数ではなくファイルで渡す（下の secrets。ingestion は
+      # インターネットに面するので、秘密を環境に置かない規則がある）。
+      NATS_USER: detection
+      NATS_PASSWORD_FILE: /run/secrets/nats_detection_password
       # 無人対応のキルスイッチ。api にも同じ値を渡すこと（下の api サービス参照）。
       # 隔離は api 側の自動修復エンジンからも実行されるので、detection だけを
       # false にしても止まらない。2026-08-13 にそれで実機が隔離された（P5-36）。
@@ -248,6 +444,8 @@ services:
       # 有効にする場合も AUTO_ISOLATE_MIN_SEVERITY と AUTO_ISOLATE_EXEMPT は効く。
       AI_ANALYSIS_ENABLED: "false"
       EDR_BASE_URL: ${SERVER_URL:-http://localhost:8080}
+      # 通知に載せるコンソールのリンク先。渡さないと .env に書いても既定値のままになる。
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
       # GeoIP destination-country enrichment for network events (ip-api.com,
       # non-blocking, cached). Off by default; requires outbound egress to resolve.
       GEOIP_ENRICH_ENABLED: "${GEOIP_ENRICH_ENABLED:-false}"
@@ -262,52 +460,104 @@ services:
       # out past AckWait before they are processed) that stalls ack progress.
       DETECTION_MAX_ACK_PENDING: ${DETECTION_MAX_ACK_PENDING:-}
       DETECTION_ACK_WAIT_SEC: ${DETECTION_ACK_WAIT_SEC:-60}
+      # ── 本流の docker-compose.yml と同じ欄（台帳 P4-26、2026-12-10）──────
+      # 公開版の Go はこれらを読むのに、この compose が値を入れていなかった。
+      # 既定値は本流と同じ（空なら Go 側の既定が効く）。
+      CLAUDE_API_KEY: ${CLAUDE_API_KEY:-}
+      CLAUDE_MODEL: ${CLAUDE_MODEL:-}
+      CORRELATION_CASE_MAX_AGE_DAYS: ${CORRELATION_CASE_MAX_AGE_DAYS:-}
+      CORRELATION_THRESHOLD: ${CORRELATION_THRESHOLD:-}
+      CORRELATION_WINDOW_MINUTES: ${CORRELATION_WINDOW_MINUTES:-}
+      EDR_BASELINE_ALERTS: ${EDR_BASELINE_ALERTS:-}
+      EDR_BEACON_EXCLUDE_CIDRS: ${EDR_BEACON_EXCLUDE_CIDRS:-}
+      EDR_BEACON_EXCLUDE_IMAGES: ${EDR_BEACON_EXCLUDE_IMAGES:-}
+      EDR_RULE_PLATFORM_GATE: ${EDR_RULE_PLATFORM_GATE:-}
+      EDR_SIGMA_DB_RULES: ${EDR_SIGMA_DB_RULES:-}
+      GEOIP_ASN_DB: ${GEOIP_ASN_DB:-}
+      GEOIP_CITY_DB: ${GEOIP_CITY_DB:-}
+      GEOIP_PROVIDER: ${GEOIP_PROVIDER:-}
+      HEARTBEAT_INTERVAL_MINUTES: ${HEARTBEAT_INTERVAL_MINUTES:-}
+      HEARTBEAT_TIMEOUT_MINUTES: ${HEARTBEAT_TIMEOUT_MINUTES:-}
+      UEBA_RISK_HALF_LIFE_HOURS: "${UEBA_RISK_HALF_LIFE_HOURS:-}"
     depends_on:
       postgres:
         condition: service_healthy
       nats-1:
         condition: service_healthy
+    volumes:
+      # edr_detect のパスワード。api が置き、detection は読み取りのみ。
+      - detect_db:/run/edr-detect-db:ro
+    secrets:
+      - nats_detection_password
     networks:
       - kizashi-internal
+      # ★通知・SOAR・エンリッチの送信元は detection であって api ではない。
+      # kizashi-internal は internal:true なので既定ゲートウェイが無く、
+      # ここに置いたままだと SMTP も webhook も Slack も届かない。
+      - kizashi-external
 
-  # Second detection replica. Inherits everything from `detection` via the YAML
-  # anchor, overriding only container_name so the two run side by side and share
-  # the durable consumer group. Add detection-3, -4… the same way as load grows.
-  detection-2:
-    <<: *detection-base
-    container_name: kizashi-detection-2
+  # ★detection は 1 台で動かす。2 台目を置かない。
+  #
+  # 2 台は JetStream の durable "detection-engine" を共有し、**メッセージを
+  # 振り分け合う**。同じ端末のイベントが 2 台に散るので、回数で数える検知は 1 台が
+  # 約半分しか見ず（見逃しの方向）、順序で見る検知は段階が別の台に届くと成立しない。
+  # 以前はここに detection-2 があった（本流は 2026-10 にやめている）。古い
+  # コンテナは `docker compose up -d --remove-orphans` で消える。
 
   ingestion:
+    logging: *capped-logging
     image: kizashi-server-ingest:${IMAGE_TAG:-local}
     build:
       context: .
       dockerfile: server/Dockerfile
       target: ingestion
     container_name: kizashi-ingestion
-    user: "0:0"
+    # イメージの既定（nobody）で動かす。どこにも書かず、能力も要らない（見直し B8）。
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     environment:
       <<: *common-env
-      DATABASE_URL: postgres://edr:${POSTGRES_PASSWORD:-edr_dev_password}@postgres:5432/edrplatform?sslmode=disable
-      # Runtime app connection (non-superuser edr_app) for RLS tenant isolation.
-      # Leave empty to fall back to DATABASE_URL (current behavior). To activate,
-      # create edr_app's password (migration 325 + operator step) and set:
-      #   APP_DATABASE_URL=postgres://edr_app:<pass>@postgres:5432/edrplatform?sslmode=disable
-      # in .env. See docs/security/マルチテナント分離ハードニング.md 手順2.
-      APP_DATABASE_URL: ${APP_DATABASE_URL:-}
+      # ★**所有者（スーパーユーザ edr）の資格情報はこのコンテナに渡さない。**
+      # ingestion は 9091 でインターネットに面している。以前はここに
+      # PGPASSWORD（edr のパスワード）と edr の DATABASE_URL を渡しており、乗っ取られれば
+      # RLS も権限も無意味だった。いまは専用の最小権限ロール edr_ingest
+      # （migration 560）で繋ぎ、パスワードは api が ca_signer ボリュームに置いた
+      # ファイルから読む（INGEST_DB_PASSWORD_FILE、既定 /run/edr-signer/ingest-db-password）。
+      # envcheck の契約テストが、ここに所有者の資格情報が戻らないことを固定している。
+      INGEST_DATABASE_URL: postgres://edr_ingest@postgres:5432/edrplatform?sslmode=disable
       NATS_URL: nats://nats-1:4222,nats://nats-2:4222,nats://nats-3:4222
+      # NATS の資格。commands.> に publish できるのは api だけ（deploy/nats/auth.conf）。
+      # パスワードは環境変数ではなくファイルで渡す（下の secrets。ingestion は
+      # インターネットに面するので、秘密を環境に置かない規則がある）。
+      NATS_USER: ingestion
+      NATS_PASSWORD_FILE: /run/secrets/nats_ingestion_password
       GRPC_PORT: 9091
       # 隔離中も到達させるアドレス（IPv4 の単一アドレスまたは CIDR、カンマ区切り）。
       # 隔離コマンドを組み立てるのは ingestion なので、**このサービスに配らないと
       # 効きません**。
       ISOLATION_ALLOW_IPS: ${ISOLATION_ALLOW_IPS:-}
-      TLS_ENABLED: "false"
-      TLS_CERT_FILE: ""
-      TLS_KEY_FILE: ""
-      CA_CERT_FILE: "/certs/ca.crt"
-      CA_KEY_FILE: "/certs/ca.key"
+      # 端末へのコマンドを送り箱で待たせる期限（見直し B11。空なら 15m）。
+      # api の RESPONSE_ACTION_TIMEOUT と同じ値にすること（.env.example）。
+      INGESTION_COMMAND_TTL: ${INGESTION_COMMAND_TTL:-}
+      # エージェントとの mTLS（台帳 P1-13）。**新しい配備の既定は mTLS**
+      # （.env.example が INGESTION_TLS_ENABLED=true を持つ）。`.env` に値が無い
+      # 既存の配備には legacy-unset が渡り、警告して平文を続ける（以前はここが
+      # "false" 固定で、mTLS にする手段が無かった）。平文は false を明示したときだけ。
+      TLS_ENABLED: ${INGESTION_TLS_ENABLED:-legacy-unset}
+      INGESTION_TLS_HOSTS: ${INGESTION_TLS_HOSTS:-}
+      # 空なら起動時に鍵を作り、api の署名口からサーバ証明書を受け取る。
+      TLS_CERT_FILE: ${INGESTION_TLS_CERT_FILE:-}
+      TLS_KEY_FILE: ${INGESTION_TLS_KEY_FILE:-}
+      # CA の秘密鍵はこのコンテナに渡さない（9091 を公開している）。
+      # 端末証明書の署名は api の内部署名口（:8092、ホストには公開しない）に依頼する。
+      CA_SIGNER_URL: http://api:8092
     volumes:
-      - certs_data:/certs:ro
+      - ca_signer:/run/edr-signer:ro
+      # 運用者が用意したサーバ証明書を置く場合だけ使う（TLS_CERT_FILE=/tls/...）。
+      - ingestion_tls:/tls:ro
     ports:
       - "${INGESTION_PORT:-9091}:9091"
     depends_on:
@@ -315,6 +565,8 @@ services:
         condition: service_healthy
       nats-1:
         condition: service_healthy
+    secrets:
+      - nats_ingestion_password
     networks:
       - kizashi-internal
       - kizashi-external
@@ -322,6 +574,7 @@ services:
   # ── Frontend ────────────────────────────────
 
   frontend:
+    logging: *capped-logging
     image: kizashi-frontend:${IMAGE_TAG:-local}
     build:
       context: ./frontend
@@ -331,33 +584,44 @@ services:
         API_URL: http://api:8080
     container_name: edr-frontend
     restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
       <<: *common-env
       NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8080}
       API_URL: http://api:8080
       NODE_ENV: production
     ports:
-      - "${FRONTEND_PORT:-3000}:3000"
+      - "${FRONTEND_BIND:-127.0.0.1}:${FRONTEND_PORT:-3000}:3000"
     depends_on:
       api:
         condition: service_healthy
+    # 内部網（kizashi-internal）には置かない（2026-12-18 見直し A1）。frontend が
+    # 話す相手は api（API_URL=http://api:8080）だけで、api は外側の網にも居る。
+    # 内部網に居ると、frontend の 1 つの脆弱性から NATS・postgres へ直接届く。
     networks:
-      - kizashi-internal
       - kizashi-external
 
   # ── Observability ────────────────────────────
 
   prometheus:
+    logging: *capped-logging
     image: prom/prometheus:v2.52.0
     container_name: edr-prometheus
     restart: unless-stopped
     command:
-      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--config.file=/etc/prometheus/config/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
       - '--storage.tsdb.retention.time=30d'
       - '--web.enable-lifecycle'
     volumes:
-      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # ★設定本体も**ディレクトリごと**配る（P4-25）。以前は
+      # `./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro` の単一ファイル
+      # mount で、`git checkout` がファイルを置き換えるとコンテナは古い実体を
+      # 掴んだままになり、`/-/reload` では直らなかった（実測 2026-11-12、検証EC2）。
+      - ./deploy/prometheus/config:/etc/prometheus/config:ro
       # prometheus.yml の rule_files は /etc/prometheus/rules/*.yml を参照するが、
       # この rules ディレクトリが未マウントだったため EDR アラートルール
       # (検知insert失敗 / パイプライン沈黙 / curate inert・隔離整合 等)が全て
@@ -365,13 +629,14 @@ services:
       - ./deploy/prometheus/rules:/etc/prometheus/rules:ro
       - prometheus_data:/prometheus
     ports:
-      - "${PROMETHEUS_PORT:-9095}:9090"
+      - "127.0.0.1:${PROMETHEUS_PORT:-9095}:9090"
     depends_on:
       - api
     networks:
       - kizashi-internal
 
   grafana:
+    logging: *capped-logging
     image: grafana/grafana:10.4.2
     container_name: edr-grafana
     restart: unless-stopped
@@ -379,12 +644,19 @@ services:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
       GF_USERS_ALLOW_SIGN_UP: "false"
+      # 外への定期通信を止める（利用統計の送信・更新確認・ニュース）。
+      # 2026-10-27 実測: grafana が 34.120.177.193:443 へ 1 日 145 回つなぎ、C2 ビーコン
+      # 疑いを 1 日 20 件前後鳴らしていた（監視用 compose・デモ用は既に止めてあった）。
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
     volumes:
       - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana_data:/var/lib/grafana
     ports:
-      - "${GRAFANA_PORT:-3001}:3000"
+      - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"
     depends_on:
       - prometheus
     networks:
@@ -405,6 +677,19 @@ volumes:
   prometheus_data:
   grafana_data:
   certs_data:
+  ca_signer:
+  detect_db:
+  ingestion_tls:
+
+# NATS の資格をファイル（/run/secrets/<名前>）で渡す。元は .env の値。
+# 未設定のまま上がらないことは nats-1〜3 の environment（`:?`）が保証する。
+secrets:
+  nats_api_password:
+    environment: NATS_API_PASSWORD
+  nats_ingestion_password:
+    environment: NATS_INGESTION_PASSWORD
+  nats_detection_password:
+    environment: NATS_DETECTION_PASSWORD
 
 networks:
   kizashi-internal:

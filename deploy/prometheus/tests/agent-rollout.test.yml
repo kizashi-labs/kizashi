@@ -1,0 +1,71 @@
+# 段階配布のルール（edr-alerts.yml の edr_agent_rollout）の単体試験。
+#
+# 回し方: scripts/check-prometheus-rule-tests.sh（#1371 で入る。本番と同じ
+# prom/prometheus:v2.52.0 の promtool を Docker で使い、この置き場の
+# *.test.yml を全部回す）。ALERTS をラベルで照合する理由は
+# endpoint-health.test.yml の冒頭を参照。
+
+rule_files:
+  - ../rules/edr-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: カナリアの段でカナリアが 0 台なら NoCanaryHosts が鳴る
+    interval: 1m
+    input_series:
+      - series: 'edr_agent_rollout_canary_hosts{job="edr-api",instance="api:8080",version="1.4.22",stage="canary"}'
+        values: '0x60'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="EDRAgentRolloutNoCanaryHosts",alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="EDRAgentRolloutNoCanaryHosts",alertstate="firing"}'
+        eval_time: 40m
+        exp_samples:
+          - labels: 'ALERTS{alertname="EDRAgentRolloutNoCanaryHosts",alertstate="firing",severity="warning",team="platform",version="1.4.22"}'
+            value: 1
+
+  - name: 全台へ昇格した版はカナリアが 0 台でも鳴らない
+    interval: 1m
+    input_series:
+      - series: 'edr_agent_rollout_canary_hosts{job="edr-api",instance="api:8080",version="1.4.22",stage="all"}'
+        values: '0x60'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"EDRAgentRollout.*"}'
+        eval_time: 40m
+        exp_samples: []
+
+  - name: カナリアのまま 24 時間を超えたら AwaitingPromotion が鳴る
+    interval: 1m
+    input_series:
+      # 時刻 0 にカナリアへ入った
+      - series: 'edr_agent_rollout_stage_since_timestamp_seconds{job="edr-api",instance="api:8080",version="1.4.22",stage="canary"}'
+        values: '0x1600'
+      - series: 'edr_agent_rollout_canary_hosts{job="edr-api",instance="api:8080",version="1.4.22",stage="canary"}'
+        values: '2x1600'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="EDRAgentRolloutAwaitingPromotion",alertstate="firing"}'
+        eval_time: 23h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="EDRAgentRolloutAwaitingPromotion",alertstate="firing"}'
+        eval_time: 25h
+        exp_samples:
+          - labels: 'ALERTS{alertname="EDRAgentRolloutAwaitingPromotion",alertstate="firing",severity="info",team="platform",version="1.4.22"}'
+            value: 1
+      # カナリアが居ないときは NoCanaryHosts の役目なので、こちらは鳴らさない
+      - expr: 'ALERTS{alertname="EDRAgentRolloutNoCanaryHosts"}'
+        eval_time: 25h
+        exp_samples: []
+
+  - name: カナリアが 0 台のまま 24 時間経っても、鳴るのは NoCanaryHosts だけ
+    interval: 1m
+    input_series:
+      - series: 'edr_agent_rollout_stage_since_timestamp_seconds{job="edr-api",instance="api:8080",version="1.4.22",stage="canary"}'
+        values: '0x1600'
+      - series: 'edr_agent_rollout_canary_hosts{job="edr-api",instance="api:8080",version="1.4.22",stage="canary"}'
+        values: '0x1600'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="EDRAgentRolloutAwaitingPromotion"}'
+        eval_time: 25h
+        exp_samples: []

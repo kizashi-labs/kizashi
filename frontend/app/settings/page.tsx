@@ -3,10 +3,12 @@
 import React, { useState, useEffect } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiFetch } from '@/lib/api'
+import { useAuth } from '@/lib/auth'
 import { Settings, Key, Brain, Shield, RefreshCw, Check, Users, Smartphone, Copy, Download, Eye, EyeOff, ClipboardList, ChevronDown, ChevronUp, Link, Activity, CheckCircle2, XCircle, Radio, ArrowRight, Bell } from 'lucide-react'
 import NextLink from 'next/link'
 import { PageDataUnavailable } from '@/components/PageDataUnavailable'
 import { PageSaveFailed } from '@/components/PageSaveFailed'
+import { LegacyEnrollmentTokenPanel } from '@/components/EnrollmentTokens'
 
 import { QRCodeSVG } from 'qrcode.react'
 
@@ -18,6 +20,9 @@ interface SettingsMap {
   google_api_key?: string
   ollama_url?: string
   auto_response_enabled?: string
+  // ★サーバが計算して返す読み取り専用の鍵（settings 表には無い）。
+  // 配備が AUTO_RESPONSE_ENABLED=false で起動しているとき 'true'。
+  auto_response_pinned_off_by_deployment?: string
   enrollment_token?: string
   server_grpc_url?: string
   data_retention_days?: string
@@ -183,13 +188,18 @@ interface WazuhStatus {
 
 export default function SettingsPage() {
   const qc = useQueryClient()
+  const { user } = useAuth()
+  const isAdmin = user?.role === 'admin'
   const [saved, setSaved] = useState(false)
   const [form, setForm] = useState<SettingsMap | null>(null)
   const [providerTab, setProviderTab] = useState<string>('anthropic')
 
+  // /api/v1/settings は router.go で group ごと adminMiddleware() 付き。
+  // admin 以外で投げると 403 になり、PageDataUnavailable の帯だけが出る。
   const { data: settings, isLoading } = useQuery<SettingsMap>({
     queryKey: ['settings'],
     queryFn: () => apiFetch<SettingsMap>('/api/v1/settings'),
+    enabled: isAdmin,
   })
 
   useEffect(() => {
@@ -226,7 +236,7 @@ export default function SettingsPage() {
   const set = (key: keyof SettingsMap, value: string) =>
     setForm(prev => ({ ...prev, [key]: value }))
 
-  if (isLoading) {
+  if (isAdmin && isLoading) {
     return (
       <div className="p-6 flex items-center justify-center">
         <div className="animate-spin rounded-full h-8 w-8 border-t-2 border-blue-500" />
@@ -244,6 +254,7 @@ export default function SettingsPage() {
           <h1 className="text-2xl font-bold text-white">設定</h1>
           <p className="text-[#8899aa] text-sm mt-1">システム設定とインテグレーションの管理</p>
         </div>
+        {isAdmin && (
         <button
           onClick={() => update.mutate(current)}
           disabled={update.isPending}
@@ -252,8 +263,12 @@ export default function SettingsPage() {
           {saved ? <Check className="w-4 h-4" /> : <Settings className="w-4 h-4" />}
           {saved ? '保存しました' : '変更を保存'}
         </button>
+        )}
       </div>
 
+      {/* ここから Wazuh までは /api/v1/settings に依存する管理者向け設定。
+          二要素認証だけは利用者ごとの機能なので、この塊の外に置いてある。 */}
+      {isAdmin && (<>
       {/* AI Settings */}
       <Section icon={Brain} title="AI分析設定">
         <Field label="AI分析">
@@ -364,12 +379,39 @@ export default function SettingsPage() {
             onChange={v => set('auto_response_enabled', v ? 'true' : 'false')}
             label="ルールに基づく自動対応（隔離・プロセス終了）を有効化"
           />
+          {/* ★配備が切っているときは、入にしても効かないことを言う。
+              このスイッチは「切る方向にだけ」効くため（サーバの
+              isolation.Config.UnattendedSwitch）。言わないと、
+              「入にしたのに何も起きない」が残る。 */}
+          {current.auto_response_pinned_off_by_deployment === 'true' && (
+            <p className="mt-2 text-xs text-amber-400 leading-relaxed">
+              ★この配備は <code>AUTO_RESPONSE_ENABLED=false</code> で起動しているため、
+              <strong>ここで「有効」にしても自動対応は行われません</strong>。
+              このスイッチは切る方向にだけ効きます（戻すには配備の設定を変えて再起動してください）。
+            </p>
+          )}
+          <p className="mt-2 text-xs text-[#5a6a7a] leading-relaxed">
+            切ると、ルール・プレイブック・AI トリアージ・修復エンジンからの
+            <strong className="text-[#8899aa]">無人の</strong>隔離が止まります。
+            <strong className="text-[#8899aa]">手動の隔離は止まりません</strong>（人の意思は対象外です）。
+            反映は 30 秒以内です。
+          </p>
         </Field>
       </Section>
 
       {/* Agent Enrollment */}
       <Section icon={Key} title="エージェント登録">
-        <Field label="登録トークン">
+        <Field label="発行する登録トークン（推奨）">
+          <p className="text-[#8899aa] text-xs">
+            期限と使用回数の付いたトークンは「
+            <NextLink href="/admin/installer" className="text-blue-400 hover:underline">エージェントインストーラー</NextLink>
+            」で発行・失効します。発行・使用・失効は監査ログに残ります。
+          </p>
+        </Field>
+        <Field label="共通の登録トークン（移行期間）">
+          <div className="mb-2">
+            <LegacyEnrollmentTokenPanel />
+          </div>
           <div className="flex gap-2">
             <input
               type="text"
@@ -387,7 +429,7 @@ export default function SettingsPage() {
             </button>
           </div>
           <p className="text-[#5a6a7a] text-xs mt-1">
-            新しいエージェントの登録に使用します。定期的に更新してください。
+            期限も回数の上限も無い、全テナント共通の 1 本です。作り直すと、配布済みでまだ登録していない端末はこれで登録できなくなります（登録済みの端末と証明書の更新には影響しません）。
           </p>
         </Field>
         <Field label="gRPC サーバーURL (エージェント接続先)">
@@ -472,7 +514,9 @@ export default function SettingsPage() {
             />
           </div>
           <p className="text-xs text-[#5a6a7a] mt-1">
-            Wazuh ossec.conf の hook_url に <code className="text-blue-400">?token=このトークン</code> を追加
+            Wazuh ossec.conf の <code className="text-blue-400">&lt;api_key&gt;</code> にこのトークンを設定（hook_url の
+            <code className="text-blue-400">?token=</code> は逆プロキシのログに残るので使わない。
+            連携スクリプト <code className="text-blue-400">custom-edr-platform</code> は最新版に入れ替える）
           </p>
         </Field>
         <Field label="最低アラートレベル (0-15)">
@@ -497,7 +541,8 @@ export default function SettingsPage() {
           <pre className="text-xs text-green-400 font-mono whitespace-pre-wrap">{
 `<integration>
   <name>custom-edr-platform</name>
-  <hook_url>http://[EDRサーバーIP]:8080/api/v1/ingest/wazuh?token=[トークン]</hook_url>
+  <hook_url>http://[EDRサーバーIP]:8080/api/v1/ingest/wazuh</hook_url>
+  <api_key>[トークン]</api_key>
   <level>${current.wazuh_min_level ?? '7'}</level>
   <alert_format>json</alert_format>
 </integration>`
@@ -515,12 +560,16 @@ WAZUH_SKIP_TLS=${current.wazuh_skip_tls || 'true'}`
           }</pre>
         </div>
       </Section>
+      </>)}
 
-      {/* MFA */}
+      {/* MFA — 利用者ごとの設定。/api/v1/auth/mfa/* と /api/v1/users/me は
+          adminMiddleware() が無く、非 admin が自分で使う。admin ゲートに
+          巻き込むと、viewer/analyst が自分の TOTP を設定できなくなる。 */}
       <Section icon={Smartphone} title="二要素認証 (TOTP)">
         <MFASettings />
       </Section>
 
+      {isAdmin && (<>
       {/* Audit Log */}
       <Section icon={ClipboardList} title="監査ログ">
         <AuditLog />
@@ -543,7 +592,10 @@ WAZUH_SKIP_TLS=${current.wazuh_skip_tls || 'true'}`
         </div>
       </Section>
 
-      {/* Notification Channels link */}
+      {/* Notification Channels link — admin only.
+          リンク先 /notifications が叩く `/api/v1/notifications/channels` は
+          adminMiddleware() 付き (SMTP パスワードが config に平文で入るため)
+          なので、admin 以外に見せるとボタンは押せるのに必ず 403 になる。 */}
       <Section icon={Bell} title="通知チャンネル">
         <p className="text-[#8899aa] text-sm">
           Slack、Microsoft Teams、メール、Webhook などの通知チャンネルを設定します。アラート発生時に自動通知されます。
@@ -569,6 +621,7 @@ WAZUH_SKIP_TLS=${current.wazuh_skip_tls || 'true'}`
           <UserManagement />
         </div>
       </Section>
+      </>)}
 
       <style jsx>{`
         .input-field {

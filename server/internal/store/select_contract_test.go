@@ -195,12 +195,9 @@ var knownBrokenSelects = map[string]string{
 	// ── tables no migration creates, or that were consolidated away ──────────
 
 	// ── columns whose data does not exist anywhere, under any name ───────────
-	// These three are not renames in disguise. Each was checked against the
-	// migrated schema and against what the pipeline actually writes, and in
-	// every case the value the query wants is produced by nothing.
-	"internal/scheduler/hunt_scheduler.go: [42703] column \"scheduled\" does not exist": "" +
-		"saved_hunt_queries に scheduled はありません。列を足しても真にする書き手が" +
-		"どこにも無く、定期ハントは1件も起動しません",
+	// The last one here was hunt_scheduler.go's saved_hunt_queries.scheduled.
+	// Scheduled hunts now read saved_hunts' own columns (migration 550), so the
+	// entry was removed with the code that needed it.
 }
 
 // isConcatenationArm reports whether the literal ending at end (the index just
@@ -255,7 +252,14 @@ func staticSelects(t *testing.T) (sites []selectSite, fragments int) {
 		if err != nil {
 			return nil
 		}
+		// ★**区切りを `/` に正規化します。** 台帳（`knownBrokenSelects` /
+		// `knownUnresolvableStatements` など）の鍵は `/` で書かれているので、
+		// Windows の `\` をそのまま使うと鍵が合わず、**同じ項目を「新しい
+		// 指摘」と「もう無いので台帳から消せ」の両方で同時に報告します**
+		// （実測 2026-10-20: この 2 本が Windows でだけ落ちていた。CI は
+		// Linux なので緑のままで、手元で回せないことに気づきにくい）。
 		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
 		src := string(b)
 		// **コメントの中の SQL は SQL ではありません。** この走査は生の
 		// テキストを見るので、説明のために `SELECT … finding` のように

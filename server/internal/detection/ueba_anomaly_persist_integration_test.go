@@ -91,3 +91,65 @@ func TestSaveUEBAAnomalyPersists(t *testing.T) {
 		t.Errorf("score=%v z_score=%v — 同じ値が入るべきです", score, zScore)
 	}
 }
+
+// TestSaveUEBAAnomalyDedupsWithinTheHour は、同じ (利用者, メトリクス) の異常が
+// 1時間に1行までしか残らないことを固定する。
+//
+// INSERT には最初から `ON CONFLICT DO NOTHING` が付いていたが、この表の一意制約は
+// PK (gen_random_uuid()) だけだったので**衝突は原理的に起きず、重複排除している
+// ように読めて何もしていなかった**。migration 462 の
+// (user_key, metric_name, dedup_bucket) 一意インデックスと、Go 側が入れる
+// dedup_bucket が揃って初めて効く。片方だけでは効かないので、実 DB で確かめる。
+func TestSaveUEBAAnomalyDedupsWithinTheHour(t *testing.T) {
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		t.Skip("DATABASE_URL not set — skipping UEBA anomaly dedup test")
+	}
+	ctx := context.Background()
+
+	pool, err := pgxpool.New(ctx, dbURL)
+	if err != nil {
+		t.Skipf("cannot connect to DATABASE_URL: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	if err := pool.Ping(ctx); err != nil {
+		t.Skipf("DB ping failed: %v", err)
+	}
+
+	const user = "ueba-dedup-user"
+	t.Cleanup(func() {
+		if _, err := pool.Exec(ctx,
+			`DELETE FROM ueba_anomalies WHERE user_key = $1`, user); err != nil {
+			t.Errorf("後片付けに失敗しました: %v", err)
+		}
+	})
+
+	// dedup_bucket 列そのものが無い DB では検査が成立しない。
+	// **黙って通さない** — 「重複排除が効いた」ではなく「まだ移行していない」なので。
+	var hasCol bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM information_schema.columns
+		 WHERE table_name = 'ueba_anomalies' AND column_name = 'dedup_bucket')`).Scan(&hasCol); err != nil {
+		t.Fatalf("列の確認に失敗しました: %v", err)
+	}
+	if !hasCol {
+		t.Fatal("ueba_anomalies.dedup_bucket がありません。migration 462 が適用されていません")
+	}
+
+	p := &AlertPipeline{pool: pool}
+	for i := 0; i < 5; i++ {
+		p.saveUEBAAnomaly(ctx, user, "exec_hour",
+			AnomalyResult{Baseline: 2, Actual: float64(i), ZScore: 9, Severity: "critical"},
+			map[string]interface{}{})
+	}
+
+	var n int
+	if err := pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM ueba_anomalies WHERE user_key = $1`, user).Scan(&n); err != nil {
+		t.Fatalf("件数の読み出しに失敗しました: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("同一時間帯の5回の保存で %d 行。want 1 —— "+
+			"ON CONFLICT の対象が実在する一意制約と一致していません", n)
+	}
+}

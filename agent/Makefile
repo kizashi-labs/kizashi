@@ -121,14 +121,33 @@ EBPF_BINDINGS := \
 # .bpf.c fix it was supposed to carry.
 #
 # Requires clang and a kernel with BTF (for vmlinux.h).
+#
+# EBPF_TARGET_ARCH は kprobe/uprobe が引数を読むレジスタ配置（libbpf の
+# PT_REGS_*）を決める。committed の .o は x86。linux/arm64 のリリースだけが
+# arm64 で作り直す（release.yml）。x86 で作った .o を arm64 に積むと、ロードは
+# 通るが FileMonitor / NetworkMonitor / LibraryMonitor が x86 の pt_regs の
+# オフセットから引数を読み、でたらめなパスやソケットを報告する。
+#
+# arm64 には arm64 の vmlinux.h が要る（BPF_KPROBE が arm64 専用の
+# struct user_pt_regs を参照し、x86 カーネルの BTF にはその型が無い）。
+# x86 ランナーでは `make vmlinux-arm64` で固定版を取ってくること。
+EBPF_TARGET_ARCH ?= x86
 .PHONY: generate-ebpf
 generate-ebpf: ebpf/vmlinux.h
+	@if [ "$(EBPF_TARGET_ARCH)" = arm64 ] && ! grep -q '^struct user_pt_regs {' ebpf/vmlinux.h; then \
+	  echo "ebpf/vmlinux.h は arm64 のものではありません（struct user_pt_regs が無い）。" >&2; \
+	  echo "x86 ホストでは先に 'make vmlinux-arm64' を実行してください。" >&2; \
+	  exit 1; fi
+	@if [ "$(EBPF_TARGET_ARCH)" = x86 ] && grep -q '^struct user_pt_regs {' ebpf/vmlinux.h; then \
+	  echo "ebpf/vmlinux.h は arm64 のものです（'make vmlinux-arm64' の残りか、arm64 ホストで dump したもの）。" >&2; \
+	  echo "x86 向けに作るには削除して作り直してください: rm ebpf/vmlinux.h && make generate-ebpf" >&2; \
+	  exit 1; fi
 	@cd internal/platform/linux && \
 	  for spec in $(EBPF_BINDINGS); do \
 	    stem=$${spec%%:*}; src=$${spec#*:}; \
 	    echo "bpf2go: $$stem <- ebpf/$$src.bpf.c"; \
 	    GOPACKAGE=linux go run github.com/cilium/ebpf/cmd/bpf2go \
-	      -tags ebpf -cc clang -cflags "-O2 -g -target bpf -D__TARGET_ARCH_x86" \
+	      -tags ebpf -cc clang -cflags "-O2 -g -target bpf -D__TARGET_ARCH_$(EBPF_TARGET_ARCH)" \
 	      $$stem ../../../ebpf/$$src.bpf.c || exit 1; \
 	  done
 	@echo "regenerated: $(foreach s,$(EBPF_BINDINGS),$(firstword $(subst :, ,$(s))))"
@@ -152,6 +171,24 @@ ebpf/vmlinux.h:
 	  exit 1; }
 	bpftool btf dump file /sys/kernel/btf/vmlinux format c > ebpf/vmlinux.h
 	@wc -l ebpf/vmlinux.h
+
+# arm64 向けの vmlinux.h を固定版で取ってくる（x86 ランナーで linux/arm64 の
+# バインディングを作るため。release.yml と ci.yml が使う）。
+#
+# 出どころは libbpf/vmlinux.h（libbpf 公式の、アーキテクチャ別に BTF から
+# dump した開発用ヘッダ）。コミットと sha256 の両方で固定する。リポジトリには
+# 置かない: カーネル由来の生成物で、ビルド時にしか使わない。
+#
+# CO-RE なので、フィールドのオフセットはロード時に実機カーネルの BTF で
+# 付け直される。このヘッダの版（6.19）が実機と違っても問題になるのは、型や
+# フィールドがこのヘッダに無い場合だけ。
+VMLINUX_ARM64_URL    := https://raw.githubusercontent.com/libbpf/vmlinux.h/c32912840154a82205530cd6d498b346ac73a6d1/include/aarch64/vmlinux_6.19.h
+VMLINUX_ARM64_SHA256 := 600769a5eb243d0e4f81f1a4517281214eae8bf04d3f888b6951a3a954e34d88
+.PHONY: vmlinux-arm64
+vmlinux-arm64:
+	curl -fsSL --retry 3 -o ebpf/vmlinux.h.tmp $(VMLINUX_ARM64_URL)
+	echo "$(VMLINUX_ARM64_SHA256)  ebpf/vmlinux.h.tmp" | sha256sum -c -
+	mv ebpf/vmlinux.h.tmp ebpf/vmlinux.h
 
 test:
 	@go test ./... -count=1 -json > /tmp/agent-test.json; status=$$?; \

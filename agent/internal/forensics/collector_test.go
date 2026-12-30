@@ -355,3 +355,22 @@ func TestCollectMemoryDump_ValidPID_ReturnsJSON(t *testing.T) {
 		t.Error("\"platform\"フィールドがない")
 	}
 }
+
+// Collect は結果を返すだけで、送信はしない（送るのは CommandAck）。
+func TestCollect_ReturnsDataAndRejectsUnknownTypes(t *testing.T) {
+	c := New("", "agent-x", "")
+	data, err := c.Collect(context.Background(), &JobRequest{JobID: "fj-1", Type: "process_list"})
+	if err != nil {
+		t.Fatalf("process_list: %v", err)
+	}
+	var v map[string]any
+	if json.Unmarshal(data, &v) != nil || v["processes"] == nil {
+		t.Fatalf("process_list の結果が JSON の一覧ではありません: %s", data)
+	}
+	if _, err := c.Collect(context.Background(), &JobRequest{Type: "disk_image"}); err == nil {
+		t.Fatal("未知の種類を受けました")
+	}
+	if _, err := c.Collect(context.Background(), &JobRequest{Type: "memory_dump"}); err == nil {
+		t.Fatal("PID の無いメモリダンプを受けました")
+	}
+}

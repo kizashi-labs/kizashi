@@ -146,7 +146,7 @@
         "macos"
       ],
       "severity": 6,
-      "content": "title: At Job Scheduling (DB)\ndescription: Detects use of the legacy at.exe scheduler to run an executable, batch file, or command interpreter, an older execution/persistence technique that predates schtasks and is often used to evade task-based monitoring.\nstatus: stable\nlevel: medium\ntags:\n  - attack.t1053.002\n  - attack.execution\n  - attack.persistence\nlogsource:\n  category: process_creation\ndetection:\n  at_job:\n    CommandLine|contains|all:\n      - \"at.exe\"\n    CommandLine|contains:\n      - \".exe\"\n      - \".bat\"\n      - \"cmd\"\n      - \"powershell\"\n  condition: at_job\nfalsepositives:\n  - Legacy administration scripts still using at\n",
+      "content": "title: At Job Scheduling (DB)\ndescription: Detects use of the legacy at.exe scheduler to run an executable, batch file, or command interpreter, an older execution/persistence technique that predates schtasks and is often used to evade task-based monitoring.\nstatus: stable\nlevel: medium\ntags:\n  - attack.t1053.002\n  - attack.execution\n  - attack.persistence\nlogsource:\n  category: process_creation\ndetection:\n  at_job:\n    Image|endswith:\n      - '\\at.exe'\n    CommandLine|contains:\n      - \".exe\"\n      - \".bat\"\n      - \"cmd\"\n      - \"powershell\"\n  condition: at_job\nfalsepositives:\n  - Legacy administration scripts still using at\n# 2026-11-03: 以前は CommandLine に \"at.exe\" を含むだけで当たり、netstat.exe（\"netst*at.exe*\"）の\n# 起動で T1053.002 が出ていた（ENDPOINT-02 の CI 計測、14:54:09）。Image の末尾で at.exe 本体に限る\n# （Go の builtin「At.exe Legacy Job Scheduling」と同じ条件）。\n",
       "description": "Two-engine parity: at.exe legacy job scheduling",
       "source": "builtin-parity",
       "mitre_tags": [
@@ -314,7 +314,7 @@
         "macos"
       ],
       "severity": 8,
-      "content": "title: Clear Windows Event Logs (DB)\nstatus: stable\nlevel: high\ntags:\n  - attack.t1070.001\n  - attack.defense_evasion\nlogsource:\n  category: process_creation\ndetection:\n  wevtutil_cl:\n    CommandLine|contains|all:\n      - \"wevtutil\"\n      - \"cl\"\n  ps_clear:\n    CommandLine|contains: \"Clear-EventLog\"\n  condition: wevtutil_cl or ps_clear\nfalsepositives:\n  - Legitimate log management automation\n",
+      "content": "title: Clear Windows Event Logs (DB)\nstatus: stable\nlevel: high\ntags:\n  - attack.t1070.001\n  - attack.defense_evasion\nlogsource:\n  category: process_creation\ndetection:\n  # builtin（sigma_builtins.go）と同じ一致論理にする (#672)。以前は\n  # CommandLine|contains|all: [wevtutil, cl] で、\"cl\" を部分文字列として含めば\n  # 何でも鳴った（install-manifest のパスの \"Include\"、epl の \"clone\" など）。\n  # wevtutil の消去は短い動詞 \"cl\" と長い形 \"clear-log\" の 2 つ。\n  wevtutil_cl:\n    Image|contains: wevtutil\n    CommandLine|contains:\n      - \" cl \"\n      - clear-log\n  ps_clear:\n    CommandLine|contains:\n      - Clear-EventLog\n      - Remove-EventLog\n  condition: wevtutil_cl or ps_clear\nfalsepositives:\n  - Legitimate log management automation\n",
       "description": "Two-engine parity: Windows event log clearing (wevtutil/Clear-EventLog)",
       "source": "builtin-parity",
       "mitre_tags": [
@@ -416,7 +416,7 @@
         "macos"
       ],
       "severity": 7,
-      "content": "title: Cloud Instance Metadata Service Access (DB)\ndescription: Detects a process querying the cloud instance metadata service (169.254.169.254 / metadata.google.internal / computeMetadata / Metadata-Flavor header), commonly abused to steal instance credentials and role tokens via SSRF or on-host access.\nstatus: stable\nlevel: high\ntags:\n  - attack.t1552.005\n  - attack.credential_access\nlogsource:\n  category: process_creation\ndetection:\n  metadata_endpoint:\n    CommandLine|contains:\n      - \"169.254.169.254\"\n      - \"metadata.google.internal\"\n      - \"100.100.100.200\"\n      - \"/latest/meta-data\"\n      - \"/computeMetadata/\"\n      - \"Metadata-Flavor\"\n  condition: metadata_endpoint\nfalsepositives:\n  - Legitimate cloud-init / instance bootstrap tooling\n",
+      "content": "title: Cloud Instance Metadata Service Access (DB)\ndescription: Detects a process querying the cloud instance metadata service (169.254.169.254 / metadata.google.internal / computeMetadata / Metadata-Flavor header), commonly abused to steal instance credentials and role tokens via SSRF or on-host access.\nstatus: stable\nlevel: high\ntags:\n  - attack.t1552.005\n  - attack.credential_access\nlogsource:\n  category: process_creation\ndetection:\n  fetch_tool:\n    Image|endswith:\n      - \"/curl\"\n      - \"/wget\"\n      - \"/python\"\n      - \"/python3\"\n      - \"/perl\"\n      - \"/ruby\"\n      - \"/php\"\n      - \"/node\"\n      - \"/busybox\"\n      - \"/nc\"\n      - \"/ncat\"\n      - \"/socat\"\n      - '\\powershell.exe'\n      - '\\pwsh.exe'\n      - '\\curl.exe'\n      - '\\certutil.exe'\n      - '\\bitsadmin.exe'\n  metadata_endpoint:\n    CommandLine|contains:\n      - \"169.254.169.254\"\n      - \"metadata.google.internal\"\n      - \"100.100.100.200\"\n      - \"/latest/meta-data\"\n      - \"/computeMetadata/\"\n      - \"Metadata-Flavor\"\n  cloud_agent:\n    AncestorImages|contains:\n      - \"/var/lib/amazon/ssm/\"\n      - \"/usr/bin/amazon-ssm-agent\"\n      - \"/snap/amazon-ssm-agent/\"\n      - \"/var/lib/cloud/\"\n      - \"/opt/aws/amazon-cloudwatch-agent\"\n  condition: fetch_tool and metadata_endpoint and not cloud_agent\nfalsepositives:\n  - Legitimate cloud-init / instance bootstrap tooling\n  - AWS SSM Patch Manager (AWS-RunPatchBaseline) shells out to curl for the\n    instance role on every run\n",
       "description": "Two-engine parity: cloud instance metadata credential theft",
       "source": "builtin-parity",
       "mitre_tags": [
@@ -484,7 +484,7 @@
         "macos"
       ],
       "severity": 5,
-      "content": "title: Compile After Delivery (DB)\ndescription: Detects on-host compilation by gcc/g++/clang/csc from a temporary directory — building payloads on the victim to evade signature detection.\nstatus: experimental\nlevel: medium\ntags:\n  - attack.t1027.004\n  - attack.defense_evasion\nlogsource:\n  category: process_creation\ndetection:\n  compiler:\n    CommandLine|contains:\n      - \"gcc\"\n      - \"g++\"\n      - \"clang\"\n      - \"csc.exe\"\n  temp_src:\n    CommandLine|contains:\n      - \"/tmp/\"\n      - \"/dev/shm/\"\n      - \"/var/tmp/\"\n  condition: compiler and temp_src\nfalsepositives:\n  - Build systems that compile in temporary directories\n",
+      "content": "title: Compile After Delivery (DB)\ndescription: Detects on-host compilation by gcc/g++/clang/csc from a temporary directory — building payloads on the victim to evade signature detection.\nstatus: experimental\nlevel: medium\ntags:\n  - attack.t1027.004\n  - attack.defense_evasion\nlogsource:\n  category: process_creation\ndetection:\n  compiler:\n    CommandLine|re: '(?i)(?:^|[^a-z0-9=])(?:gcc|g\\+\\+|clang(?:\\+\\+)?|csc\\.exe)(?:$|[^a-z0-9._=])'\n  temp_src:\n    CommandLine|contains:\n      - \"/tmp/\"\n      - \"/dev/shm/\"\n      - \"/var/tmp/\"\n  condition: compiler and temp_src\nfalsepositives:\n  - Build systems that compile in temporary directories\n",
       "description": "Two-engine parity: compile after delivery (compiler in temp dir)",
       "source": "builtin-parity",
       "mitre_tags": [
@@ -603,7 +603,7 @@
         "macos"
       ],
       "severity": 7,
-      "content": "title: Cryptocurrency Mining (DB)\ndescription: Detects coin-mining software or mining-pool connection patterns (stratum protocol, donate-level) — resource-hijacking impact.\nstatus: stable\nlevel: high\ntags:\n  - attack.t1496\n  - attack.impact\nlogsource:\n  category: process_creation\ndetection:\n  tool:\n    CommandLine|contains:\n      - \"xmrig\"\n      - \"minerd\"\n      - \"cpuminer\"\n      - \"xmr-stak\"\n      - \"nbminer\"\n      - \"phoenixminer\"\n  cmd:\n    CommandLine|contains:\n      - \"stratum+tcp\"\n      - \"stratum+ssl\"\n      - \"--donate-level\"\n      - \"--cpu-priority\"\n      - \"nicehash\"\n      - \"nanopool\"\n  condition: tool or cmd\nfalsepositives:\n  - Sanctioned mining on dedicated hardware\n",
+      "content": "title: Cryptocurrency Mining (DB)\ndescription: Detects coin-mining software or mining-pool connection patterns (stratum protocol, donate-level) — resource-hijacking impact.\nstatus: stable\nlevel: high\ntags:\n  - attack.t1496\n  - attack.impact\nlogsource:\n  category: process_creation\ndetection:\n  tool:\n    CommandLine|re: '(?i)(?:^|[^a-z0-9])(?:xmrig|minerd|cpuminer|xmr-stak|nbminer|phoenixminer)'\n  cmd:\n    CommandLine|contains:\n      - \"stratum+tcp\"\n      - \"stratum+ssl\"\n      - \"--donate-level\"\n      - \"--cpu-priority\"\n      - \"nicehash\"\n      - \"nanopool\"\n  condition: tool or cmd\nfalsepositives:\n  - Sanctioned mining on dedicated hardware\n",
       "description": "Two-engine parity: cryptocurrency mining (resource hijacking)",
       "source": "builtin-parity",
       "mitre_tags": [
@@ -671,7 +671,7 @@
         "macos"
       ],
       "severity": 8,
-      "content": "title: Data Destruction via Wiping Utility (DB)\ndescription: Detects secure-wipe/data-destruction tooling overwriting files or free space (cipher /w, sdelete, shred).\nstatus: stable\nlevel: high\ntags:\n  - attack.t1485\n  - attack.impact\nlogsource:\n  category: process_creation\ndetection:\n  cipher:\n    CommandLine|contains|all:\n      - \"cipher\"\n      - \"/w\"\n  sdelete:\n    CommandLine|contains: \"sdelete\"\n  shred:\n    CommandLine|contains:\n      - \"shred -\"\n      - \"shred --\"\n  condition: cipher or sdelete or shred\nfalsepositives:\n  - Authorised secure deletion of sensitive data\n",
+      "content": "title: Data Destruction via Wiping Utility (DB)\ndescription: Detects secure-wipe/data-destruction tooling overwriting files or free space (cipher /w, sdelete, shred).\nstatus: stable\nlevel: high\ntags:\n  - attack.t1485\n  - attack.impact\nlogsource:\n  category: process_creation\ndetection:\n  cipher:\n    CommandLine|re: '(?i)(?:^|[^a-z0-9])cipher(?:\\.exe)?\"?\\s(?:.*\\s)?/w(?:$|[^a-z0-9/._-])'\n  sdelete:\n    CommandLine|contains: \"sdelete\"\n  shred:\n    CommandLine|contains:\n      - \"shred -\"\n      - \"shred --\"\n  condition: cipher or sdelete or shred\nfalsepositives:\n  - Authorised secure deletion of sensitive data\n",
       "description": "Two-engine parity: data destruction via wiping utility",
       "source": "builtin-parity",
       "mitre_tags": [
@@ -688,7 +688,7 @@
         "macos"
       ],
       "severity": 6,
-      "content": "title: Data Staged in Password-Protected Archive (DB)\ndescription: Detects rar/7z creating password-protected archives — staging data before exfiltration.\nstatus: stable\nlevel: medium\ntags:\n  - attack.t1560.001\n  - attack.collection\nlogsource:\n  category: process_creation\ndetection:\n  tool:\n    CommandLine|contains:\n      - \"rar\"\n      - \"7z\"\n  protect:\n    CommandLine|contains:\n      - \" -hp\"\n      - \" -p\"\n      - \"-hp\"\n  condition: tool and protect\nfalsepositives:\n  - Legitimate password-protected backups\n",
+      "content": "title: Data Staged in Password-Protected Archive (DB)\ndescription: Detects rar/7z creating password-protected archives — staging data before exfiltration.\nstatus: stable\nlevel: medium\ntags:\n  - attack.t1560.001\n  - attack.collection\nlogsource:\n  category: process_creation\ndetection:\n  tool:\n    CommandLine|re: '(?i)(?:^|[^a-z0-9])(?:(?:win|un)?rar|7z[agrz]?)(?:$|[^a-z0-9])'\n  protect:\n    CommandLine|contains:\n      - \" -hp\"\n      - \" -p\"\n      - \"-hp\"\n  condition: tool and protect\nfalsepositives:\n  - Legitimate password-protected backups\n",
       "description": "Two-engine parity: data staged in password-protected archive (rar/7z)",
       "source": "builtin-parity",
       "mitre_tags": [
@@ -705,7 +705,7 @@
         "macos"
       ],
       "severity": 5,
-      "content": "title: Deobfuscate Decode via Base64 (DB)\ndescription: Detects base64 decode piped to a shell (base64 -d / --decode / | base64) — command obfuscation and payload expansion.\nstatus: stable\nlevel: medium\ntags:\n  - attack.t1140\n  - attack.defense_evasion\nlogsource:\n  category: process_creation\ndetection:\n  selection:\n    CommandLine|contains:\n      - \"base64 -d\"\n      - \"base64 --decode\"\n      - \"| base64\"\n  condition: selection\nfalsepositives:\n  - Legitimate deployment scripts\n",
+      "content": "title: Deobfuscate Decode via Base64 (DB)\ndescription: Detects base64 decode piped to a shell (base64 -d / --decode / | base64) — command obfuscation and payload expansion.\nstatus: stable\nlevel: medium\ntags:\n  - attack.t1140\n  - attack.defense_evasion\nlogsource:\n  category: process_creation\ndetection:\n  selection:\n    CommandLine|contains:\n      - \"base64 -d\"\n      - \"base64 --decode\"\n      - \"| base64\"\n  filter_apt_key:\n    AncestorImages|contains: /usr/bin/apt-key\n  filter_apt_gpgv:\n    AncestorImages|contains: /usr/lib/apt/methods/gpgv\n  condition: selection and not (filter_apt_key and filter_apt_gpgv)\nfalsepositives:\n  - apt-key（apt の gpgv 経由）が ASCII 形式の鍵を読むときの base64 -d。先祖に apt-key と gpgv の両方がいるときだけ除外する（2026-11-05 検証 EC2: 自動更新と Patch Manager で 1 日 1〜2 回）\n  - Legitimate deployment scripts\n",
       "description": "Two-engine parity: deobfuscate/decode via base64",
       "source": "builtin-parity",
       "mitre_tags": [
@@ -858,7 +858,7 @@
         "macos"
       ],
       "severity": 6,
-      "content": "title: FTP TFTP Exfiltration Channel (DB)\ndescription: Detects scripted FTP/TFTP uploads used as an exfiltration channel (ftp with an -s script file, tftp put, curl -T to an ftp URL, WinSCP/pscp scripted transfer).\nstatus: stable\nlevel: medium\ntags:\n  - attack.t1071.002\n  - attack.exfiltration\nlogsource:\n  category: process_creation\ndetection:\n  ftp_scripted:\n    CommandLine|contains:\n      - \"ftp -s:\"\n      - \"ftp -n -s\"\n  tftp_put:\n    CommandLine|contains|all:\n      - \"tftp\"\n      - \" put \"\n  curl_ftp_upload:\n    CommandLine|contains|all:\n      - \"ftp://\"\n      - \"-T \"\n  winscp_pscp:\n    CommandLine|contains:\n      - \"winscp.com /command\"\n      - \"winscp.exe /command\"\n      - \"pscp -\"\n  condition: ftp_scripted or tftp_put or curl_ftp_upload or winscp_pscp\nfalsepositives:\n  - Legitimate scripted FTP/SFTP backups or deployments\n",
+      "content": "title: FTP TFTP Exfiltration Channel (DB)\ndescription: Detects scripted FTP/TFTP uploads used as an exfiltration channel (ftp with an -s script file, tftp put, curl -T to an ftp URL, WinSCP/pscp scripted transfer).\nstatus: stable\nlevel: medium\ntags:\n  - attack.t1071.002\n  - attack.exfiltration\nlogsource:\n  category: process_creation\ndetection:\n  ftp_scripted:\n    CommandLine|contains:\n      - \"ftp -s:\"\n      - \"ftp -n -s\"\n  tftp_put:\n    CommandLine|contains|all:\n      - \"tftp\"\n      - \" put \"\n  curl_ftp_upload:\n    CommandLine|contains|all:\n      - \"ftp://\"\n      - \"-T \"\n  winscp_pscp:\n    CommandLine|contains:\n      - \"winscp.com /command\"\n      - \"winscp.exe /command\"\n  pscp:\n    CommandLine|re: '(?i)(?:^|[^a-z0-9])pscp(?:\\.exe)?\\s+-'\n  condition: ftp_scripted or tftp_put or curl_ftp_upload or winscp_pscp or pscp\nfalsepositives:\n  - Legitimate scripted FTP/SFTP backups or deployments\n",
       "description": "Two-engine parity: FTP/TFTP exfiltration channel",
       "source": "builtin-parity",
       "mitre_tags": [
@@ -960,7 +960,7 @@
         "macos"
       ],
       "severity": 5,
-      "content": "title: Hidden Window Execution (DB)\ndescription: Detects PowerShell launched with a hidden window (-w hidden / -WindowStyle Hidden / -w 1) to conceal interactive execution from the user, a common defense-evasion wrapper around a malicious payload.\nstatus: stable\nlevel: medium\ntags:\n  - attack.t1564.003\n  - attack.defense_evasion\nlogsource:\n  category: process_creation\ndetection:\n  hidden:\n    CommandLine|contains:\n      - \" -w hidden\"\n      - \" -w 1 \"\n      - \"-windowstyle hidden\"\n      - \"-windowstyle 1\"\n  condition: hidden\nfalsepositives:\n  - Some legitimate maintenance scripts run hidden\n",
+      "content": "title: Hidden Window Execution (DB)\ndescription: Detects PowerShell launched with a hidden window (-w hidden / -WindowStyle Hidden / -w 1) to conceal interactive execution from the user, a common defense-evasion wrapper around a malicious payload.\nstatus: stable\nlevel: medium\ntags:\n  - attack.t1564.003\n  - attack.defense_evasion\nlogsource:\n  category: process_creation\ndetection:\n  hidden:\n    CommandLine|contains:\n      - \" -w hidden\"\n      - \"-windowstyle hidden\"\n      - \"-windowstyle 1\"\n  short_number:\n    CommandLine|contains: \" -w 1 \"\n  ps_image:\n    Image|endswith:\n      - '\\powershell.exe'\n      - '\\pwsh.exe'\n      - '/pwsh'\n  ps_cmd:\n    CommandLine|contains:\n      - \"powershell\"\n      - \"pwsh\"\n  condition: hidden or (short_number and (ps_image or ps_cmd))\nfalsepositives:\n  - Some legitimate maintenance scripts run hidden\n# 2026-12-25: \" -w 1 \" だけでは、nc や ping の待ち時間の指定（nc -w 1 host 22）でも当たるので、\n# 数字の短い形は PowerShell の起動に限る。\n",
       "description": "Two-engine parity: hidden window execution",
       "source": "builtin-parity",
       "mitre_tags": [
@@ -1352,7 +1352,7 @@
         "macos"
       ],
       "severity": 7,
-      "content": "title: Netcat Reverse Shell or Relay (DB)\ndescription: Detects netcat/ncat used for reverse shells or port forwarding — non-application-layer C2.\nstatus: stable\nlevel: high\ntags:\n  - attack.t1095\n  - attack.command_and_control\nlogsource:\n  category: process_creation\ndetection:\n  explicit_tool:\n    CommandLine|contains:\n      - \"ncat\"\n      - \"netcat\"\n      - \"nc.traditional\"\n  nc_flags:\n    CommandLine|contains|all:\n      - \"nc \"\n    CommandLine|contains:\n      - \" -e \"\n      - \" -e/\"\n      - \"-lvp\"\n      - \"-lnvp\"\n      - \"-nvlp\"\n      - \"-lp \"\n  condition: explicit_tool or nc_flags\nfalsepositives:\n  - Authorised network debugging\n",
+      "content": "title: Netcat Reverse Shell or Relay (DB)\ndescription: Detects netcat/ncat used for reverse shells or port forwarding — non-application-layer C2.\nstatus: stable\nlevel: high\ntags:\n  - attack.t1095\n  - attack.command_and_control\nlogsource:\n  category: process_creation\ndetection:\n  explicit_tool:\n    CommandLine|re: '(?i)(?:^|[^a-z0-9])(?:ncat|netcat|nc\\.traditional)(?:$|[^a-z0-9])'\n  nc_flags:\n    CommandLine|re: '(?i)(?:^|[^a-z0-9])nc\\s'\n    CommandLine|contains:\n      - \" -e \"\n      - \" -e/\"\n      - \"-lvp\"\n      - \"-lnvp\"\n      - \"-nvlp\"\n      - \"-lp \"\n  condition: explicit_tool or nc_flags\nfalsepositives:\n  - Authorised network debugging\n",
       "description": "Two-engine parity: netcat reverse shell or relay",
       "source": "builtin-parity",
       "mitre_tags": [
@@ -1369,7 +1369,7 @@
         "macos"
       ],
       "severity": 5,
-      "content": "title: Network Service Scanning (DB)\ndescription: Detects active network service/port scanning (nmap/masscan/zmap/rustscan, nc -z) used for recon and lateral-movement targeting.\nstatus: stable\nlevel: medium\ntags:\n  - attack.t1046\n  - attack.discovery\nlogsource:\n  category: process_creation\ndetection:\n  scanners:\n    CommandLine|contains:\n      - \"nmap\"\n      - \"masscan\"\n      - \"zmap\"\n      - \"rustscan\"\n  ncscan:\n    CommandLine|contains|all:\n      - \"nc \"\n      - \"-z\"\n  condition: scanners or ncscan\nfalsepositives:\n  - Authorised vulnerability scanning / asset inventory\n",
+      "content": "title: Network Service Scanning (DB)\ndescription: Detects active network service/port scanning (nmap/masscan/zmap/rustscan, nc -z) used for recon and lateral-movement targeting.\nstatus: stable\nlevel: medium\ntags:\n  - attack.t1046\n  - attack.discovery\nlogsource:\n  category: process_creation\ndetection:\n  scanners:\n    CommandLine|re: '(?i)(?:^|[^a-z0-9])(?:nmap|masscan|zmap|rustscan)(?:$|[^a-z0-9])'\n  ncscan:\n    CommandLine|re: '(?i)(?:^|[^a-z0-9])(?:nc(?:\\.traditional|\\.openbsd)?|ncat|netcat)\\s(?:[^|;&]*\\s)?-[a-z0-9]*z'\n  condition: scanners or ncscan\nfalsepositives:\n  - Authorised vulnerability scanning / asset inventory\n",
       "description": "Two-engine parity: network service scanning",
       "source": "builtin-parity",
       "mitre_tags": [
@@ -1573,7 +1573,7 @@
         "macos"
       ],
       "severity": 6,
-      "content": "title: Protocol Tunneling Tool Execution (DB)\ndescription: Detects known tunneling/port-forwarding utilities (ngrok, chisel client/server, frp frpc/frps, plink reverse/local/dynamic forwarding) used for C2 or network pivoting to reach otherwise unreachable internal hosts.\nstatus: stable\nlevel: medium\ntags:\n  - attack.t1572\n  - attack.command_and_control\nlogsource:\n  category: process_creation\ndetection:\n  ngrok:\n    CommandLine|contains: \"ngrok\"\n  chisel:\n    CommandLine|contains|all:\n      - \"chisel\"\n    CommandLine|contains:\n      - \"client\"\n      - \"server\"\n  frp:\n    CommandLine|contains:\n      - \"frpc\"\n      - \"frps\"\n  plink:\n    CommandLine|contains|all:\n      - \"plink\"\n    CommandLine|contains:\n      - \" -R\"\n      - \" -L\"\n      - \" -D\"\n  condition: ngrok or chisel or frp or plink\nfalsepositives:\n  - Authorised remote-access or debugging tunnels\n",
+      "content": "title: Protocol Tunneling Tool Execution (DB)\ndescription: Detects known tunneling/port-forwarding utilities (ngrok, chisel client/server, frp frpc/frps, plink reverse/local/dynamic forwarding) used for C2 or network pivoting to reach otherwise unreachable internal hosts.\nstatus: stable\nlevel: medium\ntags:\n  - attack.t1572\n  - attack.command_and_control\nlogsource:\n  category: process_creation\ndetection:\n  ngrok:\n    CommandLine|re: '(?i)(?:^|[^a-z0-9])ngrok'\n  chisel:\n    CommandLine|contains|all:\n      - \"chisel\"\n    CommandLine|contains:\n      - \"client\"\n      - \"server\"\n  frp:\n    CommandLine|re: '(?i)(?:^|[^a-z0-9])frp[cs](?:$|[^a-z0-9])'\n  plink:\n    CommandLine|contains|all:\n      - \"plink\"\n    CommandLine|contains:\n      - \" -R\"\n      - \" -L\"\n      - \" -D\"\n  condition: ngrok or chisel or frp or plink\nfalsepositives:\n  - Authorised remote-access or debugging tunnels\n",
       "description": "Two-engine parity: protocol tunneling tools (ngrok/chisel/frp/plink)",
       "source": "builtin-parity",
       "mitre_tags": [
@@ -1862,7 +1862,7 @@
         "macos"
       ],
       "severity": 4,
-      "content": "title: Security Software Discovery (DB)\ndescription: Detects enumeration of host EDR/AV/audit tooling by name — fingerprinting defenses before evasion.\nstatus: stable\nlevel: low\ntags:\n  - attack.t1518.001\n  - attack.discovery\nlogsource:\n  category: process_creation\ndetection:\n  selection:\n    CommandLine|contains:\n      - \"falcon-sensor\"\n      - \"crowdstrike\"\n      - \"sentinelone\"\n      - \"carbon-black\"\n      - \"cbagent\"\n      - \"osqueryd\"\n      - \"clamscan\"\n      - \"wazuh\"\n      - \"ossec\"\n  condition: selection\nfalsepositives:\n  - Monitoring agents performing self health-checks\n",
+      "content": "title: Security Software Discovery (DB)\ndescription: Detects enumeration of host EDR/AV/audit tooling by name — fingerprinting defenses before evasion.\nstatus: stable\nlevel: low\ntags:\n  - attack.t1518.001\n  - attack.discovery\nlogsource:\n  category: process_creation\ndetection:\n  selection:\n    CommandLine|contains:\n      - \"falcon-sensor\"\n      - \"crowdstrike\"\n      - \"sentinelone\"\n      - \"carbon-black\"\n      - \"cbagent\"\n      - \"osqueryd\"\n      - \"clamscan\"\n      - \"wazuh\"\n      - \"ossec\"\n  go_toolchain:\n    Image|re: '(?i)[/\\\\]pkg[/\\\\]tool[/\\\\][a-z0-9_]+[/\\\\](?:compile|link|asm|cgo|vet|cover)(?:\\.exe)?$'\n  condition: selection and not go_toolchain\nfalsepositives:\n  - Monitoring agents performing self health-checks\n",
       "description": "Two-engine parity: security software discovery",
       "source": "builtin-parity",
       "mitre_tags": [
@@ -2070,7 +2070,7 @@
       "mitre_tags": [
         "T1546.003"
       ],
-      "enabled": true
+      "enabled": false
     },
     {
       "name": "WMIC Process Call Create (DB)",

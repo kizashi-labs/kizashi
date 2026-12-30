@@ -180,7 +180,7 @@ CASES = [
     # 印が無ければ、動く 232 と見分けがつきません。
     (BP, 'const NAV_PENDING = 0', '  const NAV_PENDING = 300',
      'サイドバーに出ている準備中の上限を上げる'),
-    (BP, 'const NAV_PENDING = 0', '  const NAV_PENDING = 10',
+    (BP, 'const NAV_PENDING = 0', '  const NAV_PENDING = 1',
      '上限が実測を下回っても言わなくなる、の逆確認（サイドバー）'),
     (SB, '              const pending = isBackendPending(href)',
          '              const pending = false',
@@ -188,11 +188,13 @@ CASES = [
      '同じ顔で並びます）'),
 
     # ── 宛先の上限 ─────────────────────────────────────────────────────────
-    (SRO, 'const UNROUTED_READ_CEILING = 129', 'const UNROUTED_READ_CEILING = 300',
+    # **上限を動かしたら、ここも一緒に動かすこと。**
+    # 当たらない変異仕様は、走らせるたびに全 SKIP で緑を返す。
+    (SRO, 'const UNROUTED_READ_CEILING = 1', 'const UNROUTED_READ_CEILING = 300',
      'ルートの無い読み取りの上限を上げる'),
-    (SRO, 'const UNROUTED_READ_CEILING = 129', 'const UNROUTED_READ_CEILING = 50',
+    (SRO, 'const UNROUTED_READ_CEILING = 1', 'const UNROUTED_READ_CEILING = 0',
      '上限が実測を下回っても言わなくなる、の逆確認（読み取り）'),
-    (SRO, 'const UNROUTED_WRITE_CEILING = 17', 'const UNROUTED_WRITE_CEILING = 400',
+    (SRO, 'const UNROUTED_WRITE_CEILING = 13', 'const UNROUTED_WRITE_CEILING = 400',
      'ルートの無い書き込みの上限を上げる'),
 
     # ── 走査の広さ（狭めると件数は「下がる」）──────────────────────────
@@ -218,10 +220,17 @@ CASES = [
      '囲みを1段も遡らなくなる（USE_MOCK の外側の守りが見えなくなる）'),
 
     # ── 作り物の数値 ───────────────────────────────────────────────────────
-    (FD, 'const RANDOM_VALUE_CEILING = 1', 'const RANDOM_VALUE_CEILING = 100',
+    (FD, 'const RANDOM_VALUE_CEILING = 0', 'const RANDOM_VALUE_CEILING = 100',
      'Math.random() の上限を上げる'),
-    (FD, 'const RANDOM_VALUE_CEILING = 1', 'const RANDOM_VALUE_CEILING = 5',
+    (FD, 'const RANDOM_VALUE_CEILING = 0', 'const RANDOM_VALUE_CEILING = 5',
      '上限が実測を下回っても言わなくなる、の逆確認（乱数）'),
+    # ★**除外を広げるのは走査を弱める方向。**
+    # `Math.random().toString(36)`（短い id を作る定型）だけを除外に
+    # 足した。並びを崩して「Math.random() を含む行なら何でも除外」に
+    # すると、表示する値の乱数が 1 件も見えなくなる。
+    (FD, "    .filter(line => !/Math\\.random\\(\\)\\.toString\\(36\\)/.test(line)).length",
+         "    .filter(line => !/Math\\.random/.test(line)).length",
+     'id の除外を「乱数なら何でも」に広げる（表示する値が見えなくなる）'),
     (FD, 'const FALLBACK_FILE_CEILING = 0', 'const FALLBACK_FILE_CEILING = 10',
      'FALLBACK_* を持つファイル数の上限を0から上げる'),
     (FD, 'const UNGUARDED_RANDOM_CEILING = 0', 'const UNGUARDED_RANDOM_CEILING = 10',
@@ -234,8 +243,8 @@ CASES = [
     (BP, '    if (!announced.full.has(route) && !announced.partial.has(route)) {',
          '    if (false) {',
      '告知の無い死んだ画面を、言わなくなる'),
-    (BP, '      return calls.length > 0 && calls.every(c => isUnrouted(c, routes))',
-         '      return calls.length > 0 && calls.some(c => isUnrouted(c, routes))',
+    (BP, '    .filter(({ calls }) => calls.length > 0 && calls.every(c => isUnrouted(c, routes)))',
+         '    .filter(({ calls }) => calls.length > 0 && calls.some(c => isUnrouted(c, routes)))',
      '1本でも届かなければ「API がすべて届かない画面」に数える'),
 ]
 

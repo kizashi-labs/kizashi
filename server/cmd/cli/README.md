@@ -53,11 +53,6 @@ edr-cli users invite analyst@example.com --role analyst
 edr-cli users set-role <user-id> admin
 edr-cli users deactivate <user-id>
 
-# バックアップ
-edr-cli backup create
-edr-cli backup list
-edr-cli backup restore <backup-id>
-
 # システム状態
 edr-cli status
 
@@ -65,3 +60,4 @@ edr-cli status
 edr-cli alerts list -o json
 edr-cli agents list -o csv
 ```
+

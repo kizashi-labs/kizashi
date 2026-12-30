@@ -30,6 +30,7 @@ func seedNotification(t *testing.T, db *store.DB, channel, status string) {
 		Subject:     "probe",
 		Body:        "probe",
 		Status:      status,
+		TenantID:    "00000000-0000-0000-0000-000000000001",
 	}); err != nil {
 		t.Fatalf("Insert(%s): %v", status, err)
 	}
@@ -48,7 +49,7 @@ func TestNotificationStatsCountsSentAndFailed(t *testing.T) {
 		"DELETE FROM notification_history WHERE channel_name = $1", channel)
 
 	s := store.NewNotificationHistoryStore(db)
-	before, err := s.Stats(ctx, 7)
+	before, err := s.Stats(ctx, "00000000-0000-0000-0000-000000000001", 7)
 	if err != nil {
 		t.Fatalf("Stats: %v", err)
 	}
@@ -61,7 +62,7 @@ func TestNotificationStatsCountsSentAndFailed(t *testing.T) {
 		seedNotification(t, db, channel, "failed")
 	}
 
-	after, err := s.Stats(ctx, 7)
+	after, err := s.Stats(ctx, "00000000-0000-0000-0000-000000000001", 7)
 	if err != nil {
 		t.Fatalf("Stats: %v", err)
 	}
@@ -102,6 +103,8 @@ func TestOnlySentAndFailedCanBeStored(t *testing.T) {
 	s := store.NewNotificationHistoryStore(db)
 	if err := s.Insert(ctx, &store.NotificationHistoryEntry{
 		ChannelName: "stats-probe-unknown", Status: "pending",
+		// テナントを入れておかないと 23502（NOT NULL）で落ち、CHECK を試せない。
+		TenantID: "00000000-0000-0000-0000-000000000001",
 	}); err == nil {
 		_, _ = db.Pool().Exec(ctx,
 			"DELETE FROM notification_history WHERE channel_name = 'stats-probe-unknown'")

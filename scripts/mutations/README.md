@@ -102,3 +102,48 @@ CI には `--check`（pattern が当たるかだけ、数秒）だけを置い�
 この表は手で書いています。件数がずれても何も落ちません —— 落ちるのは
 `--check` の側で、そちらは仕様書を直接読みます。**`prometheus_rules` は
 16 と書いたまま 39 まで増えていました。**
+
+## DB が要る仕様書（47 本中 31 本）
+
+`./internal/store/` や `./internal/api/handlers/` を対象にしている仕様書は、
+`TEST_DATABASE_URL` が無いと**検査そのものが skip します。** skip した検査は
+何も捕まえないので、変異は全部「SURVIVED」と出ます —— **それは「ゲートが
+効かない」ではなく「確かめていない」です。**
+
+実測 (2026-09-06) の例:
+
+```
+suppression_flags   DB 無し → survived=5   (CANNOT-VERIFY)
+suppression_flags   DB あり → killed=5     ゲートに欠陥は無かった
+```
+
+**CI はこれを拾いません。** `ci.yml` の Mutation Harness は `--check` しか
+走らせないので、変異を実際に走らせるのは手元だけです。手元で誤読すると、
+それを正す機会はどこにもありません。
+
+### 手順（Windows / Docker Desktop）
+
+migration 適用済みの Postgres と、Linux の Go を容器で用意します。ホストの
+Go で回すと Defender が test バイナリを検疫します。
+
+```bash
+docker run -d --name edrtest-pg --network edrtest \
+  -e POSTGRES_USER=edr -e POSTGRES_PASSWORD=edr -e POSTGRES_DB=edrplatform_test \
+  timescale/timescaledb:latest-pg16
+docker run -d --name edrtest-go --network edrtest -e GOTOOLCHAIN=auto \
+  golang:1.26 sleep infinity
+```
+
+migration を流したあと（`internal/store/migrate.go` と同じ順序。**2回流す**
+—— 依存の前後で1回目に落ちるものがあります）、ソースを容器へ入れて走らせます。
+bind mount からの `docker cp` は 40 分を超えるので、tar を流します:
+
+```bash
+git archive HEAD | docker exec -i edrtest-go sh -c 'rm -rf /work && mkdir -p /work && tar -x -C /work'
+docker exec -e TEST_DATABASE_URL='postgres://edr:edr@edrtest-pg:5432/edrplatform_test?sslmode=disable' \
+  edrtest-go sh -c 'cd /work && python3 scripts/mutations/suppression_flags.py'
+```
+
+`docker exec -w /work/...` は使えません —— Git Bash が `/work` を
+`C:/work` に書き換えて `Cwd must be an absolute path` で落ちます。
+`sh -c 'cd ... && ...'` にしてください。

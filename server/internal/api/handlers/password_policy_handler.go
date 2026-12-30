@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"net/http"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/edr-platform/server/internal/store"
 	"github.com/gin-gonic/gin"
@@ -123,25 +124,7 @@ func (h *PasswordPolicyHandler) Update(c *gin.Context) {
 			return
 		}
 
-		// Validate bounds
-		if req.MinLength < 8 {
-			req.MinLength = 8
-		}
-		if req.MinLength > 128 {
-			req.MinLength = 128
-		}
-		if req.LockoutAttempts < 3 {
-			req.LockoutAttempts = 3
-		}
-		if req.LockoutAttempts > 20 {
-			req.LockoutAttempts = 20
-		}
-		if req.MaxAgeDays < 30 {
-			req.MaxAgeDays = 30
-		}
-		if req.MaxAgeDays > 365 {
-			req.MaxAgeDays = 365
-		}
+		normalizePolicyBounds(&req)
 
 		ctx := c.Request.Context()
 		_, err := h.pool.Exec(ctx,
@@ -165,9 +148,9 @@ func (h *PasswordPolicyHandler) Update(c *gin.Context) {
 		userID, _ := c.Get("user_id")
 		userIDStr, _ := userID.(string)
 		if _, err := h.pool.Exec(ctx,
-			`INSERT INTO audit_logs (user_id, action, ip_address, status_code)
-				 VALUES ($1, 'password_policy_update', $2, 200)`,
-			userIDStr, c.ClientIP(),
+			`INSERT INTO audit_logs (user_id, action, ip_address, status_code, tenant_id)
+				 VALUES ($1, 'password_policy_update', $2, 200, `+store.AuditTenantValue("$3", "$1")+`)`,
+			userIDStr, c.ClientIP(), c.GetString("tenant_id"),
 		); !WriteOK(c, err) {
 			return
 		}
@@ -209,6 +192,35 @@ func (h *PasswordPolicyHandler) Update(c *gin.Context) {
 	c.JSON(http.StatusOK, updated)
 }
 
+// normalizePolicyBounds は保存するときと同じ範囲に寄せます。試験（ValidatePassword
+// の policy）でも同じ寄せ方をしないと、「試すと通るが保存すると変わる」になります。
+func normalizePolicyBounds(p *passwordPolicyRow) {
+	if p.MinLength < 8 {
+		p.MinLength = 8
+	}
+	if p.MinLength > 128 {
+		p.MinLength = 128
+	}
+	if p.LockoutAttempts < 3 {
+		p.LockoutAttempts = 3
+	}
+	if p.LockoutAttempts > 20 {
+		p.LockoutAttempts = 20
+	}
+	// 0 は「無期限」（期限で変更を求めない）。以前は 0 も 30 に寄せていたので、
+	// 画面で「無期限」を選べても保存すると 30 日になりました。定期的な強制変更を
+	// 求めない運用（NIST SP 800-63B の推奨）を選べるようにします。
+	if p.MaxAgeDays < 0 {
+		p.MaxAgeDays = 0
+	}
+	if p.MaxAgeDays > 0 && p.MaxAgeDays < 30 {
+		p.MaxAgeDays = 30
+	}
+	if p.MaxAgeDays > 365 {
+		p.MaxAgeDays = 365
+	}
+}
+
 // UpdatePolicy is an alias for Update (legacy router compatibility).
 func (h *PasswordPolicyHandler) UpdatePolicy(c *gin.Context) {
 	h.Update(c)
@@ -219,9 +231,30 @@ func (h *PasswordPolicyHandler) UpdatePolicy(c *gin.Context) {
 func (h *PasswordPolicyHandler) ValidatePassword(c *gin.Context) {
 	var req struct {
 		Password string `json:"password" binding:"required"`
+		// Policy は**保存前の**ポリシーで試すときに渡します（管理画面）。保存は
+		// しません。以前は画面がこれを送っても読まず、保存済みのポリシーで
+		// 判定していたので、編集中の設定で「通る」と出ても保存すると違いました。
+		//
+		// ★管理者の口（/admin/password-policy/validate、プラットフォーム運用者のみ）
+		// でだけ効きます。認証前の口（/auth/password-policy/validate）は別の
+		// ハンドラ（保存済みのポリシーだけ）が受けるので、ここは通りません。
+		Policy *passwordPolicyRow `json:"policy"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "password フィールドが必要です"})
+		return
+	}
+
+	if h.pool != nil && req.Policy != nil {
+		p := *req.Policy
+		normalizePolicyBounds(&p)
+		violations := validatePasswordAgainstPolicy(req.Password, p)
+		c.JSON(http.StatusOK, gin.H{
+			"valid":      len(violations) == 0,
+			"violations": violations,
+			// どのポリシーで判定したか（保存前のもの）。
+			"policy_source": "draft",
+		})
 		return
 	}
 
@@ -324,13 +357,19 @@ func (h *PasswordPolicyHandler) GetHistory(c *gin.Context) {
 func validatePasswordAgainstPolicy(password string, p passwordPolicyRow) []string {
 	var violations []string
 
-	if len(password) < p.MinLength {
+	// 文字数は文字で数える（len はバイト数。日本語を混ぜると最低文字数を素通りする）。
+	chars := utf8.RuneCountInString(password)
+	if chars < p.MinLength {
 		violations = append(violations,
 			"パスワードは最低"+ppItoa(p.MinLength)+"文字必要です")
 	}
-	if p.MaxLength > 0 && len(password) > p.MaxLength {
+	if p.MaxLength > 0 && chars > p.MaxLength {
 		violations = append(violations,
 			"パスワードは最大"+ppItoa(p.MaxLength)+"文字までです")
+	}
+	if len(password) > store.BcryptMaxPasswordBytes && (p.MaxLength == 0 || chars <= p.MaxLength) {
+		violations = append(violations,
+			"パスワードは"+ppItoa(store.BcryptMaxPasswordBytes)+"バイト以下にしてください（日本語は 1 文字 3 バイトです）")
 	}
 
 	var hasUpper, hasLower, hasDigit bool

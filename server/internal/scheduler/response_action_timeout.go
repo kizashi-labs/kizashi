@@ -34,6 +34,35 @@ type ResponseActionTimeoutWorker struct {
 	actions  *store.ResponseActionStore
 	timeout  time.Duration
 	interval time.Duration
+
+	// フォレンジックのジョブも同じ「端末から結果が返らない指示」なので、
+	// 同じ見回りで畳む（WithForensicsJobs）。メモリダンプは時間がかかるので
+	// 期限は別に持つ。
+	forensics        *store.ForensicsJobStore
+	forensicsTimeout time.Duration
+}
+
+// DefaultForensicsJobTimeout は、フォレンジックのジョブの結果を待つ既定の期限です。
+const DefaultForensicsJobTimeout = time.Hour
+
+// minForensicsJobTimeout は期限の下限です（メモリダンプは数分かかる）。
+const minForensicsJobTimeout = 10 * time.Minute
+
+// WithForensicsJobs は、結果の返らないフォレンジックのジョブも同じ見回りで
+// 失敗にするようにします。timeout が 0 以下なら既定（1 時間）、下限
+// （minForensicsJobTimeout）を下回れば下限に丸めます —— 設定ミスで、端末が
+// 答えられる前に全部のジョブを失敗にしないように。
+func (w *ResponseActionTimeoutWorker) WithForensicsJobs(s *store.ForensicsJobStore, timeout time.Duration) *ResponseActionTimeoutWorker {
+	if timeout <= 0 {
+		timeout = DefaultForensicsJobTimeout
+	}
+	if timeout < minForensicsJobTimeout {
+		slog.Warn("フォレンジックのジョブの期限が短すぎるため下限に丸めます",
+			"指定", timeout, "下限", minForensicsJobTimeout)
+		timeout = minForensicsJobTimeout
+	}
+	w.forensics, w.forensicsTimeout = s, timeout
+	return w
 }
 
 // NewResponseActionTimeoutWorker creates the worker.
@@ -75,6 +104,7 @@ func (w *ResponseActionTimeoutWorker) Run(ctx context.Context) {
 }
 
 func (w *ResponseActionTimeoutWorker) sweep(ctx context.Context) {
+	w.sweepForensics(ctx)
 	n, err := w.actions.ExpireStale(ctx, w.timeout)
 	if err != nil {
 		// 畳めなかった回。ログだけでは「期限切れが 0 件だった」と
@@ -88,5 +118,20 @@ func (w *ResponseActionTimeoutWorker) sweep(ctx context.Context) {
 		// 健全性を示す指標になる。
 		slog.Warn("結果が返らなかった対応アクションを期限切れにしました",
 			"件数", n, "期限", w.timeout)
+	}
+}
+
+// sweepForensics は結果の返らないフォレンジックのジョブを失敗にします。
+func (w *ResponseActionTimeoutWorker) sweepForensics(ctx context.Context) {
+	if w.forensics == nil {
+		return
+	}
+	n, err := w.forensics.ExpireStale(ctx, w.forensicsTimeout)
+	switch {
+	case err != nil:
+		fail(ctx, err, "フォレンジックのジョブの期限切れ処理に失敗しました")
+	case n > 0:
+		slog.Warn("結果が返らなかったフォレンジックのジョブを失敗にしました",
+			"件数", n, "期限", w.forensicsTimeout)
 	}
 }

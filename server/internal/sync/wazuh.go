@@ -7,13 +7,16 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/edr-platform/server/internal/tick"
@@ -248,10 +251,24 @@ func (c *WazuhClient) SyncVulnerabilities(ctx context.Context, pool *pgxpool.Poo
 		}
 
 		// Get our internal agent ID by hostname
+		//
+		// **Wazuh 側にしかいないホストは普通にある**ので、行が無ければ次の
+		// ホストへ進みます。**読めなかったのはそれと違います（P4-23）** ——
+		// 以前は同じ扱いで黙って飛ばしていたので、DB が不調な間は「同期しました」
+		// と返りながら、その端末の脆弱性が更新されませんでした。届かなかった
+		// 端末と同じく数えて、呼び手に返します。
 		var agentID string
-		_ = pool.QueryRow(ctx,
+		if err := pool.QueryRow(ctx,
 			`SELECT id::text FROM agents WHERE hostname = $1 LIMIT 1`, wa.Name).
-			Scan(&agentID)
+			Scan(&agentID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue
+			}
+			tick.Fail(ctx, err, "Wazuh: 端末をホスト名で引き当てられませんでした",
+				"wazuh_agent", wa.ID)
+			failed++
+			continue
+		}
 		if agentID == "" {
 			continue
 		}
@@ -275,8 +292,10 @@ func (c *WazuhClient) SyncVulnerabilities(ctx context.Context, pool *pgxpool.Poo
 			sev := normalizeSeverity(v.Severity)
 			_, err := pool.Exec(ctx, `
 				INSERT INTO vulnerabilities
-					(agent_id, cve_id, title, severity, cvss_score, affected_package, affected_version, status, source)
-				VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, 'open', 'wazuh')
+					(agent_id, tenant_id, cve_id, title, severity, cvss_score, affected_package, affected_version, status, source)
+				VALUES ($1::uuid,
+				        (SELECT a.tenant_id FROM agents a WHERE a.id = $1::uuid),
+				        $2, $3, $4, $5, $6, $7, 'open', 'wazuh')
 				ON CONFLICT (agent_id, cve_id, affected_package) DO UPDATE SET
 					severity      = EXCLUDED.severity,
 					cvss_score    = EXCLUDED.cvss_score,
@@ -334,16 +353,77 @@ func firstNonEmpty(vals ...string) string {
 type WazuhSyncer struct {
 	client *WazuhClient
 	pool   *pgxpool.Pool
+	// running は手動同期の多重起動を防ぎます。定期同期と重なっても upsert
+	// なので壊れませんが、連打すると Wazuh Manager に同じ問い合わせが並びます。
+	running atomic.Bool
 }
 
 func NewWazuhSyncer(cfg WazuhConfig, pool *pgxpool.Pool) *WazuhSyncer {
 	return &WazuhSyncer{client: NewWazuhClient(cfg), pool: pool}
 }
 
+// ErrSyncAlreadyRunning は手動同期が既に走っていることを表します。
+var ErrSyncAlreadyRunning = errors.New("同期が既に実行中です")
+
+// SyncNow は画面の「今すぐ同期」から呼ばれ、定期同期と同じ処理をその場で
+// 1 回走らせます。
+//
+// **返すのは実際に同期できた件数です。** 以前この画面は 2 秒待ってから
+// 「エージェント 24件, アラート 156件」と固定値を出していました(#1047 で撤去)。
+// 件数まで出るので、同期が動いている証拠として読めてしまいます。
+//
+// エラーは握り潰しません。片方だけ失敗した場合も、成功した件数と一緒に
+// 何が失敗したかを返します —— **「一部だけ死んでいる」を成功と読ませない**
+// ためです。
+func (s *WazuhSyncer) SyncNow(ctx context.Context) (agents int, vulns int, err error) {
+	if !s.running.CompareAndSwap(false, true) {
+		return 0, 0, ErrSyncAlreadyRunning
+	}
+	defer s.running.Store(false)
+
+	actx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	agents, aerr := s.client.SyncAgents(actx, s.pool)
+	cancel()
+
+	vctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	var verr error
+	vulns, verr = s.client.SyncVulnerabilities(vctx, s.pool)
+	cancel()
+
+	switch {
+	case aerr != nil && verr != nil:
+		err = fmt.Errorf("エージェント同期: %w / 脆弱性同期: %v", aerr, verr)
+	case aerr != nil:
+		err = fmt.Errorf("エージェント同期: %w", aerr)
+	case verr != nil:
+		err = fmt.Errorf("脆弱性同期: %w", verr)
+	}
+	return agents, vulns, err
+}
+
+// Ping は Wazuh Manager に到達できるかを確かめます。
+//
+// 画面の「接続テスト」はこれを使います。**以前は DB に入っている件数を
+// 数えて返すだけで、Wazuh に一度も触っていませんでした** —— Manager が
+// 落ちていても「接続成功」と出ます。
+func (s *WazuhSyncer) Ping(ctx context.Context) error {
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return s.client.authenticate(pctx)
+}
+
+// 周期は `Register` と `NewTicker` の両方がこの 1 つを使います。
+const (
+	wazuhAgentInterval = 5 * time.Minute
+	wazuhVulnInterval  = 1 * time.Hour
+)
+
 // Run starts the sync loop. Call in a goroutine.
 func (s *WazuhSyncer) Run(ctx context.Context) {
-	agentTicker := time.NewTicker(5 * time.Minute)
-	vulnTicker := time.NewTicker(1 * time.Hour)
+	tick.Register("wazuh_sync_agents", wazuhAgentInterval)
+	tick.Register("wazuh_sync_vulns", wazuhVulnInterval)
+	agentTicker := time.NewTicker(wazuhAgentInterval)
+	vulnTicker := time.NewTicker(wazuhVulnInterval)
 	defer agentTicker.Stop()
 	defer vulnTicker.Stop()
 

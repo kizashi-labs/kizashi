@@ -2,7 +2,8 @@
 
 import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { apiFetch, apiFetchList } from '@/lib/api'
+import { adoptReissuedToken, apiFetch, apiFetchList } from '@/lib/api'
+import { inEdition } from '@/lib/edition'
 import {
   User, Lock, ShieldCheck, ShieldOff, Eye, EyeOff,
   CheckCircle, AlertCircle, KeyRound, Pencil, X, Check,
@@ -11,6 +12,7 @@ import {
 } from 'lucide-react'
 
 import { PageDataUnavailable } from '@/components/PageDataUnavailable'
+import { FetchFailedNotice, ListPlaceholder } from '@/components/FetchFailedNotice'
 import { PageSaveFailed } from '@/components/PageSaveFailed'
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -36,6 +38,8 @@ interface APIKey {
   created_at: string
   last_used_at?: string
   expires_at?: string
+  /** 一覧は失効した鍵も返す。 */
+  revoked?: boolean
 }
 
 interface LoginEvent {
@@ -62,7 +66,7 @@ interface NotificationPref {
   in_app: boolean
 }
 
-const TABS = [
+const ALL_TABS = [
   { id: 'profile',       label: 'プロフィール',  icon: User },
   { id: 'security',      label: 'セキュリティ',  icon: Lock },
   { id: 'mfa',           label: 'MFA',           icon: ShieldCheck },
@@ -70,7 +74,9 @@ const TABS = [
   { id: 'activity',      label: 'アクティビティ', icon: Activity },
   { id: 'notifications', label: '通知設定',       icon: Bell },
 ] as const
-type TabID = typeof TABS[number]['id']
+type TabID = typeof ALL_TABS[number]['id']
+// API キーの無い版では、開いても必ず取得に失敗するタブになるので出さない。
+const TABS = ALL_TABS.filter(t => t.id !== 'api-keys' || inEdition('api_keys'))
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -102,12 +108,21 @@ export default function ProfilePage() {
   const qc = useQueryClient()
   const [tab, setTab] = useState<TabID>('profile')
 
-  const { data: profile, isLoading } = useQuery<UserProfile>({
+  const { data: profile, error: profileError } = useQuery<UserProfile>({
     queryKey: ['me'],
     queryFn: () => apiFetch<UserProfile>('/api/v1/users/me'),
   })
 
-  if (isLoading || !profile) {
+  // 読めないときに読み込み中の印を回し続けない。
+  if (!profile && profileError) {
+    return (
+      <div className="min-h-screen bg-[#070d19] flex items-center justify-center">
+        <FetchFailedNotice what="プロフィール" error={profileError} />
+      </div>
+    )
+  }
+
+  if (!profile) {
     return (
       <div className="min-h-screen bg-[#070d19] flex items-center justify-center">
         <div className="animate-spin rounded-full h-8 w-8 border-t-2 border-[#e8002d]" />
@@ -334,7 +349,12 @@ function SecurityTab({ profile }: { profile: UserProfile }) {
         body: JSON.stringify({ current_password: form.current, password: form.next }),
       })
     },
-    onSuccess: () => {
+    onSuccess: (res) => {
+      // 変える前のトークンはもう通らない。返ってきた新しいトークンに替える。
+      if (!adoptReissuedToken(res)) {
+        window.location.href = '/login'
+        return
+      }
       setSuccess(true)
       setForm({ current: '', next: '', confirm: '' })
       setTimeout(() => setSuccess(false), 4000)
@@ -500,6 +520,13 @@ function MFATab({ profile, qc }: { profile: UserProfile; qc: ReturnType<typeof u
 
 // ── Tab: API Keys ──────────────────────────────────────────────────────────
 
+/** 使えない鍵の印。以前は失効しても一覧の見た目が変わらず、効いたか分からなかった。 */
+function keyState(k: APIKey): string | null {
+  if (k.revoked) return '失効済み'
+  if (k.expires_at && new Date(k.expires_at).getTime() < Date.now()) return '期限切れ'
+  return null
+}
+
 function APIKeysTab() {
   const qc = useQueryClient()
   const [showCreate, setShowCreate] = useState(false)
@@ -507,10 +534,14 @@ function APIKeysTab() {
   const [newKeyValue, setNewKeyValue] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
 
-  const { data: keys = [], isLoading } = useQuery<APIKey[]>({
+  const { data: keys = [], error: keysError, isSuccess, isRefetchError } = useQuery<APIKey[]>({
     queryKey: ['my-api-keys'],
     queryFn: () => apiFetchList<APIKey>('/api/v1/api-keys'),
   })
+
+  const keysReady = isSuccess || isRefetchError
+  // プラン対象外なら、作成もサーバが 402 で断る。
+  const planBlocked = (keysError as { status?: number } | null)?.status === 402
 
   const createKey = useMutation({
     mutationFn: () =>
@@ -546,7 +577,8 @@ function APIKeysTab() {
         </div>
         <button
           onClick={() => { setShowCreate(true); setNewKeyValue(null) }}
-          className="flex items-center gap-1.5 px-3 py-1.5 bg-[#e8002d] text-white text-sm rounded-lg hover:bg-[#c40026] transition-colors"
+          disabled={planBlocked}
+          className="disabled:opacity-50 flex items-center gap-1.5 px-3 py-1.5 bg-[#e8002d] text-white text-sm rounded-lg hover:bg-[#c40026] transition-colors"
         >
           <Plus className="w-4 h-4" />
           新規作成
@@ -613,12 +645,9 @@ function APIKeysTab() {
         </div>
       )}
 
-      {isLoading ? (
-        <div className="flex justify-center py-8">
-          <div className="animate-spin rounded-full h-6 w-6 border-t-2 border-[#e8002d]" />
-        </div>
-      ) : keys.length === 0 ? (
-        <p className="text-[#7d92b0] text-sm text-center py-8">API キーがありません</p>
+      {isRefetchError && <FetchFailedNotice what="API キーの一覧" stale className="mb-4" />}
+      {keys.length === 0 ? (
+        <ListPlaceholder what="API キーの一覧" error={keysError} ready={keysReady}>API キーがありません</ListPlaceholder>
       ) : (
         <div className="space-y-3">
           {keys.map(k => (
@@ -626,7 +655,12 @@ function APIKeysTab() {
               className="flex items-center justify-between p-3 bg-[#070d19] rounded-lg border border-[#1e2d42]"
             >
               <div>
-                <p className="text-white text-sm font-medium">{k.name}</p>
+                <p className="text-white text-sm font-medium">
+                  {k.name}
+                  {keyState(k) && (
+                    <span className="ml-2 text-xs px-2 py-0.5 rounded-full bg-[#1e2d42] text-[#7d92b0]">{keyState(k)}</span>
+                  )}
+                </p>
                 <p className="text-[#7d92b0] text-xs font-mono mt-0.5">
                   {k.key_prefix}••••••••••••
                 </p>
@@ -637,14 +671,14 @@ function APIKeysTab() {
                   )}
                 </p>
               </div>
-              <button
+              {!k.revoked && <button
                 onClick={() => revokeKey.mutate(k.id)}
                 disabled={revokeKey.isPending}
                 className="p-1.5 text-red-400 hover:text-red-300 hover:bg-red-900/20 rounded-lg transition-colors disabled:opacity-50"
                 title="失効"
               >
                 <Trash2 className="w-4 h-4" />
-              </button>
+              </button>}
             </div>
           ))}
         </div>
@@ -656,12 +690,12 @@ function APIKeysTab() {
 // ── Tab: Activity ──────────────────────────────────────────────────────────
 
 function ActivityTab() {
-  const { data: loginHistory = [], isLoading: loadingLogin } = useQuery<LoginEvent[]>({
+  const { data: loginHistory = [], error: loginError, isSuccess: loginLoaded, isRefetchError: loginStale } = useQuery<LoginEvent[]>({
     queryKey: ['login-history'],
     queryFn: () => apiFetchList<LoginEvent>('/api/v1/users/me/login-history?limit=20'),
   })
 
-  const { data: apiCalls = [], isLoading: loadingApi } = useQuery<APICallEvent[]>({
+  const { data: apiCalls = [], error: apiError, isSuccess: apiLoaded, isRefetchError: apiStale } = useQuery<APICallEvent[]>({
     queryKey: ['api-activity'],
     queryFn: () => apiFetchList<APICallEvent>('/api/v1/users/me/api-activity?limit=20'),
   })
@@ -674,12 +708,13 @@ function ActivityTab() {
           <h2 className="text-white font-medium">ログイン履歴</h2>
           <span className="text-[#7d92b0] text-xs ml-1">(直近 20 件)</span>
         </div>
-        {loadingLogin ? (
-          <div className="flex justify-center py-8">
-            <div className="animate-spin rounded-full h-6 w-6 border-t-2 border-[#e8002d]" />
-          </div>
-        ) : loginHistory.length === 0 ? (
-          <p className="text-[#7d92b0] text-sm text-center py-8">ログイン履歴がありません</p>
+        {loginStale && <FetchFailedNotice what="ログイン履歴" stale className="mb-4" />}
+        {loginHistory.length === 0 ? (
+          <ListPlaceholder what="ログイン履歴" error={loginError} ready={loginLoaded || loginStale}>
+            <p>ログイン履歴の記録はありません</p>
+            {/* 口は action = 'login' の行を探すが、成功したログインをその名前で書く処理が無い。 */}
+            <p className="mt-1 text-xs">成功したログインをここに記録する処理は未実装です。ログインが無かったという意味ではありません</p>
+          </ListPlaceholder>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
@@ -720,14 +755,11 @@ function ActivityTab() {
         <div className="flex items-center gap-2 mb-5">
           <Activity className="w-4 h-4 text-[#7d92b0]" />
           <h2 className="text-white font-medium">最近の API 呼び出し</h2>
-          <span className="text-[#7d92b0] text-xs ml-1">(直近 20 件)</span>
+          <span className="text-[#7d92b0] text-xs ml-1">(直近 20 件。閲覧だけの操作は記録されません)</span>
         </div>
-        {loadingApi ? (
-          <div className="flex justify-center py-8">
-            <div className="animate-spin rounded-full h-6 w-6 border-t-2 border-[#e8002d]" />
-          </div>
-        ) : apiCalls.length === 0 ? (
-          <p className="text-[#7d92b0] text-sm text-center py-8">API 呼び出し履歴がありません</p>
+        {apiStale && <FetchFailedNotice what="API 呼び出しの履歴" stale className="mb-4" />}
+        {apiCalls.length === 0 ? (
+          <ListPlaceholder what="API 呼び出しの履歴" error={apiError} ready={apiLoaded || apiStale}>API 呼び出し履歴がありません</ListPlaceholder>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
@@ -798,12 +830,26 @@ function NotificationsTab() {
   const qc = useQueryClient()
   const [prefs, setPrefs] = useState<NotificationPref[]>(DEFAULT_PREFS)
   const [saved, setSaved] = useState(false)
+  // 利用者が切り替えた後は、取り直した値で上書きしない。
+  const [dirty, setDirty] = useState(false)
 
-  const { data: serverPrefs } = useQuery<NotificationPref[]>({
+  // サーバは素の配列 [{ event_type, label, email, in_app }] を返す。
+  const { data: serverPrefs, isPending: prefsLoading, isError: prefsError, isSuccess: prefsSuccess } = useQuery<NotificationPref[]>({
     queryKey: ['notif-prefs-me'],
     queryFn: () => apiFetchList<NotificationPref>('/api/v1/users/me/notification-prefs'),
-    onSuccess: (data: NotificationPref[]) => { if (data && data.length) setPrefs(data) },
-  } as any)
+  })
+  // サーバの event_type（incidents / agent_offline / critical_alerts / reports）は
+  // DEFAULT_PREFS と違う。サーバの一覧が届く前に保存すると既定値で上書きするので、
+  // 中身のある一覧が届くまでは切り替えも保存もさせない。
+  const prefsLoaded = prefsSuccess && !!serverPrefs && serverPrefs.length > 0
+
+  // v5 の useQuery は onSuccess を呼ばないので、保存済みの設定が画面に入らず
+  // DEFAULT_PREFS のまま保存され、本来の設定を上書きしていた。
+  const [syncedPrefs, setSyncedPrefs] = useState<NotificationPref[]>()
+  if (serverPrefs !== syncedPrefs) {
+    setSyncedPrefs(serverPrefs)
+    if (!dirty && serverPrefs && serverPrefs.length) setPrefs(serverPrefs)
+  }
 
   const saveMutation = useMutation({
     mutationFn: () =>
@@ -812,6 +858,7 @@ function NotificationsTab() {
         body: JSON.stringify({ prefs }),
       }),
     onSuccess: () => {
+      setDirty(false)
       qc.invalidateQueries({ queryKey: ['notif-prefs-me'] })
       setSaved(true)
       setTimeout(() => setSaved(false), 3000)
@@ -819,6 +866,8 @@ function NotificationsTab() {
   })
 
   const toggle = (idx: number, field: 'email' | 'in_app') => {
+    if (!prefsLoaded) return
+    setDirty(true)
     setPrefs(p => p.map((item, i) => i === idx ? { ...item, [field]: !item[field] } : item))
   }
 
@@ -831,7 +880,8 @@ function NotificationsTab() {
         </div>
         <button
           onClick={() => saveMutation.mutate()}
-          disabled={saveMutation.isPending}
+          // 読み込み前・読み込み失敗のまま保存すると既定値で上書きするので、届くまで押せなくする。
+          disabled={saveMutation.isPending || !prefsLoaded}
           className="flex items-center gap-1.5 px-3 py-1.5 bg-[#e8002d] text-white text-sm rounded-lg hover:bg-[#c40026] transition-colors disabled:opacity-50"
         >
           {saveMutation.isPending
@@ -848,6 +898,18 @@ function NotificationsTab() {
         </div>
       )}
 
+      {!prefsLoaded && !prefsLoading && (
+        <div className="mb-4 flex items-center gap-2 text-red-400 text-sm bg-red-900/20 border border-red-700/50 rounded-lg px-3 py-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          {prefsError
+            ? '通知設定を読み込めませんでした。保存すると既存の設定を上書きするため、保存できません。'
+            : '通知設定が空で返りました。保存すると既存の設定を上書きするため、保存できません。'}
+        </div>
+      )}
+      {prefsLoading && (
+        <p className="mb-4 text-[#7d92b0] text-sm">通知設定を読み込んでいます…</p>
+      )}
+
       {/* Table header */}
       <div className="grid grid-cols-[1fr_auto_auto] gap-4 text-xs text-[#7d92b0] pb-2 border-b border-[#1e2d42] mb-2">
         <span>イベント</span>
@@ -855,8 +917,9 @@ function NotificationsTab() {
         <span className="text-center w-16">アプリ内</span>
       </div>
 
+      {/* 読み込めていない間は既定値の一覧を出さない（サーバの項目と違うので、出すと誤解を招く）。 */}
       <div className="space-y-1">
-        {prefs.map((pref, idx) => (
+        {prefsLoaded && prefs.map((pref, idx) => (
           <div
             key={pref.event_type}
             className="grid grid-cols-[1fr_auto_auto] gap-4 items-center py-2 px-1 hover:bg-[#070d19] rounded-lg transition-colors"
@@ -865,6 +928,7 @@ function NotificationsTab() {
             <div className="flex justify-center w-16">
               <button
                 onClick={() => toggle(idx, 'email')}
+                disabled={!prefsLoaded}
                 className={`w-8 h-5 rounded-full transition-colors relative ${
                   pref.email ? 'bg-[#e8002d]' : 'bg-[#1e2d42]'
                 }`}
@@ -877,6 +941,7 @@ function NotificationsTab() {
             <div className="flex justify-center w-16">
               <button
                 onClick={() => toggle(idx, 'in_app')}
+                disabled={!prefsLoaded}
                 className={`w-8 h-5 rounded-full transition-colors relative ${
                   pref.in_app ? 'bg-[#e8002d]' : 'bg-[#1e2d42]'
                 }`}

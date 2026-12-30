@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+
+	"github.com/edr-platform/server/internal/safego"
 )
 
 // rateLimitDisabled bypasses all token-bucket rate limiters when set. Intended
@@ -69,7 +71,7 @@ func newIPRateLimiter(maxTokens, refillRate float64) *ipRateLimiter {
 		maxTokens:  maxTokens,
 		refillRate: refillRate,
 	}
-	go rl.cleanup()
+	safego.Loop("middleware.ipRateLimiter.cleanup", func() { rl.cleanup() })
 	return rl
 }
 
@@ -123,33 +125,43 @@ func RateLimit(maxTokens, refillRate float64) gin.HandlerFunc {
 	}
 }
 
+// 適用中のレート制限。**画面（Presets）とミドルウェアが同じ値を使います。**
+// 写しを置くと片方だけ変わって、画面が嘘をつきます。
+const (
+	strictBurst, strictRefill             = 5, 0.1 // 5 burst, 1 req/10sec steady
+	apiBurst, apiRefill                   = 100, 10
+	heavyBurst, heavyRefill               = 3, 1.0 / 60 // 1 req/min steady
+	liveResponseBurst, liveResponseRefill = 10, 2
+	bulkWriteBurst, bulkWriteRefill       = 20, 5
+)
+
 // StrictRateLimit is a stricter limiter for sensitive endpoints (auth, etc.)
 func StrictRateLimit() gin.HandlerFunc {
-	return RateLimit(5, 0.1) // 5 burst, 1 req/10sec steady
+	return RateLimit(strictBurst, strictRefill)
 }
 
 // APIRateLimit is for general API endpoints.
 func APIRateLimit() gin.HandlerFunc {
-	return RateLimit(100, 10) // 100 burst, 10 req/sec steady
+	return RateLimit(apiBurst, apiRefill)
 }
 
 // HeavyOperationRateLimit limits CPU/IO-intensive operations such as report
 // generation, data exports, and forensics collection.
 // Allows 3 concurrent bursts, refilling at 1 request per minute.
 func HeavyOperationRateLimit() gin.HandlerFunc {
-	return RateLimit(3, 1.0/60) // 3 burst, 1 req/min steady
+	return RateLimit(heavyBurst, heavyRefill)
 }
 
 // LiveResponseRateLimit limits live-response command submission to prevent
 // accidental or malicious command flooding against managed endpoints.
 // Allows 10 burst, refilling at 2 requests per second.
 func LiveResponseRateLimit() gin.HandlerFunc {
-	return RateLimit(10, 2) // 10 burst, 2 req/sec steady
+	return RateLimit(liveResponseBurst, liveResponseRefill)
 }
 
 // BulkWriteRateLimit limits bulk write operations (mass alert updates, bulk
 // quarantine, batch tag assignment, etc.).
 // Allows 20 burst, refilling at 5 requests per second.
 func BulkWriteRateLimit() gin.HandlerFunc {
-	return RateLimit(20, 5) // 20 burst, 5 req/sec steady
+	return RateLimit(bulkWriteBurst, bulkWriteRefill)
 }

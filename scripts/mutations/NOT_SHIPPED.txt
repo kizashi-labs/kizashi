@@ -9,14 +9,19 @@ agent/internal/collector/process_stats_linux.go
 agent/internal/hostmetrics/cpu_darwin.go
 agent/internal/platform/darwin/auth_collector.go
 agent/internal/platform/darwin/sensor_status.go
+docs/ops/パフォーマンスチューニング.md
 frontend/app/settings/webhooks/page.tsx
+frontend/tests/lib/executive-demo-constants.test.ts
+frontend/tests/lib/raw-fetch.test.ts
 frontend/tests/lib/silent-writes.test.ts
+server/internal/api/handlers/agent_rollout_handler.go
 server/internal/api/handlers/agent_tag_handler.go
 server/internal/api/handlers/alert_enrichment_pipeline.go
 server/internal/api/handlers/answered_with_a_value_test.go
 server/internal/api/handlers/asset_criticality_handler.go
 server/internal/api/handlers/audit_export_handler.go
 server/internal/api/handlers/audit_sign_handler.go
+server/internal/api/handlers/backup_handler.go
 server/internal/api/handlers/bas_handler.go
 server/internal/api/handlers/campaigns_handler.go
 server/internal/api/handlers/claimed_success_test.go
@@ -60,6 +65,7 @@ server/internal/api/handlers/software_vulnerability_handler.go
 server/internal/api/handlers/system_updates_handler.go
 server/internal/api/handlers/table_probe_test.go
 server/internal/api/handlers/training_handler.go
+server/internal/api/handlers/update_handler.go
 server/internal/api/handlers/vulnerabilities_handler.go
 server/internal/api/handlers/zero_trust_handler.go
 server/internal/billing/handler.go
@@ -73,24 +79,19 @@ server/internal/processtree/builder.go
 server/internal/reports/generator.go
 server/internal/reports/scheduler.go
 server/internal/scheduler/api_key_rotator.go
-server/internal/scheduler/backup_scheduler.go
 server/internal/scheduler/billing_grace_worker.go
 server/internal/scheduler/compliance_scorer.go
 server/internal/scheduler/insider_threat_detector.go
-server/internal/scheduler/network_anomaly_detector.go
 server/internal/scheduler/threat_feed_importer.go
 server/internal/shipper/elasticsearch.go
 server/internal/siem/connector.go
 server/internal/threatintel/feed.go
 server/internal/updater/applier.go
-case:answered_for_work_not_done|`metrics.BackgroundFailed` の件数を留めなくなる
-case:background_failed|箇所の数を留めなくなる
+case:agent_rest_auth|ハートビート以外の 1 本から認証を外す
 case:frontend_routes|mobile の床を 0 にする（消えても言わなくなります）
 case:frontend_routes|ルートの無い読み取りの上限を上げる
 case:frontend_routes|上限が実測を下回っても言わなくなる、の逆確認（読み取り）
-case:no_caller_reports|件数を留めなくなる
 case:the_last_nine_writes|**一覧の経路を消す**（元の姿。gin は 404 を返し、画面は「資産が1台も無い」として出ます）
-case:the_last_nine_writes|`metrics.BackgroundFailed` の件数を留めなくなる
 run:TestABrokenHandlerFileIsAFailureNotAnAbsence
 run:TestACommandThatDidNotReachTheEndpointIsNotAnsweredWithSuccess
 run:TestAFailedCurateStampDoesNotLeaveTheRunLookingSuccessful
@@ -103,6 +104,7 @@ run:TestAProperDeltaIsReported
 run:TestAStampFailureOutsideARunStillCounts
 run:TestAStoredManualScoreIsUsedAndAComputedOneIsNot
 run:TestAddCallsTheBodyValidator
+run:TestAgentRESTRoutes_
 run:TestAnUnmeasurableDiskIsNotReportedAsZero
 run:TestAnUnmeasurableMemoryIsNotReported
 run:TestAnUnmeasuredSnapshotOmitsItsFields
@@ -137,8 +139,13 @@ run:TestFailuresAreNotAnsweredWithAValue
 run:TestFeatureNotInstalledDoesNotLookLikeSuccess
 run:TestGoneProcessesLandInSkippedGone
 run:TestHandlersDoNotDiscardStoreErrors
+run:TestHeartbeat_SelfMemoryIsWrittenOnlyWhenAuthenticated
 run:TestImpossibleIdleGrowthOmitsCPU
+run:TestInstallerAcceptsIssuedEnrollmentTokens
+run:TestIntervalFromEnvIsTheOneReading
 run:TestIsEmittedWebhookEventSaysNo
+run:TestIssueAgentRESTTokenIfAbsent_
+run:TestIssueEnrollmentToken_
 run:TestListResponsesReportThePageSizeTheyActuallyUsed
 run:TestMacSensorFailuresAreReported
 run:TestMarkCSVIncompleteWritesSomethingUnmistakable
@@ -167,12 +174,17 @@ run:TestProbeAnswerStillReportsRealAbsence
 run:TestQuarantineOffset
 run:TestReadOKAnswersOnlyWhatItCanAnswer
 run:TestReconcileIsolationGoesBothWays
+run:TestRegenerateToken_GoesThroughTheAuditedStore
 run:TestReportsDoesNotProbeTablesOnItsOwn
 run:TestReturnExceptionCountIsPinned
+run:TestRevokeEnrollmentToken_
 run:TestRowsErrIsReportedTellsLoggingFromReturning
 run:TestRuntimeDDLScanCanSee
 run:TestScanFailureClosesTheResultSetInPgx
 run:TestScanPidMapsClassifiesAMissingPID
+run:TestScheduleReportsWhatIsActuallyInEffect
+run:TestSetLegacyEnrollmentDeadline
+run:TestSettingsUpdate_SkipsManagedEnrollmentKeys
 run:TestSilentDownloadTruncationIsRecognised
 run:TestSkippedRowsAreNotSilent
 run:TestSplitDownloadSitesSeparatesTheViolations
@@ -217,8 +229,12 @@ run:TestTheSystemMetadataWriteScanRecognisesTheRealThing
 run:TestTheTableProbeDetectorRecognisesTheRealThing
 run:TestTheTierLadderScanRecognisesTheRealThing
 run:TestTheWriteClassificationRuleActuallyFires
+run:TestUninstaller
 run:TestValidateCommentBody
 run:TestValidatePlaybookActionCount
+run:TestViewerCanReach
+run:TestViewerReadOnlyMiddleware
 run:TestWhatSetManualScoreWritesIsReadBackAsManual
 run:TestWindowsResourceReadersAreImplemented
+run:TestWindowsUninstaller
 run:TestWriteOKDoesNotForgiveAnything

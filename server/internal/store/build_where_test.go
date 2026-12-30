@@ -4,14 +4,22 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/edr-platform/server/internal/agentstatus"
 )
 
 // ─── buildAlertWhere ──────────────────────────────────────────────────────────
 
 func TestBuildAlertWhere_EmptyFilter(t *testing.T) {
+	// ★**空フィルターでも WHERE 句は空にならない。** 退役端末を除く述語を
+	// 無条件に足しているため（2026-11-20、PR で経緯）。引数は増えない
+	// （述語は定数で、プレースホルダを使わない）。
 	clause, args := buildAlertWhere(AlertFilter{})
-	if clause != "" {
-		t.Errorf("空フィルターのWHERE句は空文字列のはず: got %q", clause)
+	if !strings.Contains(clause, agentstatus.AlertNotOfGoneAgentSQL) {
+		t.Errorf("退役端末を除く述語がありません: got %q", clause)
+	}
+	if rest := whereBeyondGoneExclusion(clause); rest != "" {
+		t.Errorf("空フィルターなのに条件が足されています: %q（全体 %q）", rest, clause)
 	}
 	if len(args) != 0 {
 		t.Errorf("空フィルターの引数は空のはず: got %v", args)

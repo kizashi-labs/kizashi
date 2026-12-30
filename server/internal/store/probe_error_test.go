@@ -50,7 +50,7 @@ func TestNoExistenceProbeThrowsAwayItsError(t *testing.T) {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		rel := filepath.ToSlash(strings.TrimPrefix(path, probeRoot+string(filepath.Separator)))
+		rel := strings.TrimPrefix(filepath.ToSlash(path), filepath.ToSlash(probeRoot)+"/")
 		if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
 			return nil
 		}

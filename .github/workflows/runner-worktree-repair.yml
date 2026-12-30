@@ -1,0 +1,293 @@
+name: Runner Worktree Repair
+
+# セルフホストランナーの作業ツリーを、**ランナーに入らずに**測って直す。
+#
+# ## なぜ要るか
+#
+# 2026-10-27、軽量ランナー `edr-ci-light` の作業ツリーが壊れた。`actions/checkout`
+# は success を報告するのに、ジョブから見えるディスクに追跡ファイルの 95% が無い。
+# 症状と床は `deploy/ci-runner/README.md`、原因は PR #1642 が実測で確定した
+# （sparse-checkout が index に残した `skip-worktree` ビット。欠けた本数と
+# ビットの本数が一致）。
+#
+# ★**そこまで分かっても、直すには人手が要るとされていた。** 床はログに数字を出す
+# だけで、`actions/checkout` は何度走ってもビットを落とさない。復旧手順は
+# 「コンテナに `docker exec` で入って git を叩く」「`work-light` ボリュームを捨てる」
+# の 2 本で、**どちらも実機に手が届く人しか実行できない。**
+#
+# **その前提が間違っている。** 壊れているのはランナー自身の `_work` の中なので、
+# **そのランナーに来たジョブが自分で直せる。** 要るのは checkout しないことだけ
+# （checkout は壊れた木を直さず、むしろ後述のとおり再発させる側）。
+# これは `ci.yml` の `ci-verdict` が既に使っている形で、壊れた `edr-ci-light` の
+# 上で正常に動くことも実測されている。
+#
+# ## 機構（手元で再現して測った。`deploy/ci-runner/README.md` の「原因」節と同じ）
+#
+# 当初は「`actions/checkout` が `git sparse-checkout disable` を実行しているのに
+# ビットが落ちていない」と見られていた。**落ちている。** 落ちたあとに、checkout 自身が
+# 戻している。git 2.43 で再現した順番:
+#
+#     壊れた木                                    missing=4  skip-worktree=4
+#     git sparse-checkout disable                 missing=0  skip-worktree=0   ← 直る
+#     git config --local --unset-all extensions.worktreeConfig
+#     git checkout --force HEAD                   missing=4  skip-worktree=4   ← 戻る
+#
+# `disable` は `core.sparseCheckout=true` を `.git/config` に残したまま、**生きている
+# 値を `.git/config.worktree` 側（sparse 無効）へ移す**。`actions/checkout` は続けて
+# `extensions.worktreeConfig` を unset するので、**git は `.git/config.worktree` を
+# 読まなくなり、`.git/config` に残った `core.sparseCheckout=true` と
+# `.git/info/sparse-checkout` のパターンが生き返る。** 以後どの checkout も木を
+# 狭め直す。だから**枝を問わず、再実行を何度しても同じ赤が出続けた。**
+#
+# ★**この順番が成立するのは、`core.sparseCheckout` が `.git/config` 側にあるとき
+# だけ。** `git sparse-checkout set` で掛けると値は `.git/config.worktree` に入り、
+# unset しても生き返るものが無いので**戻らない**（手元で両方測った）。
+# **`actions/checkout` は `.git/config` 側に書く** —— job 122027975522
+# (2026-10-27T05:29:20Z) のログに `git config core.sparseCheckout true`
+# （`--worktree` 無し）が残っている。だから実機ではこの順番が成立する。
+# 手元で `sparse-checkout set` を使って再現しようとすると再現しない。
+#
+# ★**この機構の帰結として、指定を消さない直し方は 1 ジョブしか持たない。**
+# `disable` もビットの直接落としも、`core.sparseCheckout` とパターンファイルを
+# 残す。実測:
+#
+#     解除だけ → 直後 missing=0 → **次のジョブの checkout で missing=4 に戻る**
+#
+# **手で直して `ls` で確かめた人は「直った」と読む。** 次の CI で赤に戻る
+# （README の手動の案にも、指定を消す行を足してある）。ボリュームを捨てる案が
+# 効くのは、指定ごと消えるから。
+#
+# 下のジョブは、だから**指定とパターンファイルごと**消す。それで次の checkout が
+# 狭め直さないことも実測済み（修復後に checkout を 2 回模して missing=0 のまま）。
+#
+# ## 使い方
+#
+#   - 壊れたら: Actions から `workflow_dispatch`（`runner` でラベル、`apply` で
+#     診断のみに切り替え）
+#   - このファイルを触る PR では自動で走る（壊れたランナーの上で実際に直せることを
+#     その PR で見せるため。健全な木では何も変えない）
+#
+# **冪等。** 健全な木では「直すものが無い」と言って終わる（手元で確認済み）。
+# 壊れていて直せなかったときだけ落ちる。
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        # ★**既定を空にしておくこと。** ここにラベルを書くと、下の `runs-on` の
+        # `inputs.runner || vars.CI_RUNNER_LIGHT || vars.CI_RUNNER` の連鎖で
+        # **常に左端が勝ち**、リポジトリ変数が効かなくなる。変数が別のラベルに
+        # 付け替えられた日に、既定の dispatch が**どのランナーも持たないラベル**を
+        # 指してキューに残り続ける（`timeout-minutes` はキューの時間を見ない）。
+        description: 直すランナーのラベル。空なら vars.CI_RUNNER_LIGHT → vars.CI_RUNNER
+        required: false
+        default: ''
+      apply:
+        description: 直すか。false なら測るだけ
+        required: false
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - .github/workflows/runner-worktree-repair.yml
+
+permissions:
+  contents: read
+
+jobs:
+  repair:
+    name: セルフホストの作業ツリーを測って直す
+    # ★ checkout しないので、ここは「壊れた木の上でも動くジョブ」になる。
+    runs-on: ${{ inputs.runner || vars.CI_RUNNER_LIGHT || vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      # ★**`actions/checkout` を置かないこと。** 2 つの理由がある。
+      #   1. 測る前に checkout すると、測っているのが「checkout 後の木」になる
+      #   2. checkout は上の機構でむしろ狭め直す側で、直しはしない
+      - name: 測る（checkout せず、前のジョブが残した木をそのまま見る）
+        id: measure
+        run: |
+          set -uo pipefail
+          echo "ランナー: ${RUNNER_NAME:-不明} / 作業ディレクトリ: $PWD"
+
+          if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            echo "state=absent" >> "$GITHUB_OUTPUT"
+
+            # ★**ここで無条件に緑を返すと、嘘になる場合がある。**
+            #
+            # `vars.CI_RUNNER_LIGHT` も `vars.CI_RUNNER` も空だと、`runs-on` は
+            # `ubuntu-latest` に落ちる。そこには checkout していない空の作業
+            # ディレクトリしか無いので「直すものがありません」で**緑**になり、
+            # **直したい当のセルフホストの木は壊れたまま**になる。README の
+            # 「案 0 なら success がそのまま証拠になる」が、その回だけ嘘になる。
+            #
+            # GitHub ホストかどうかは `RUNNER_ENVIRONMENT` で分かる
+            # （`github-hosted` / `self-hosted`）。分からないときは、落とすより
+            # 警告にとどめる（古いランナーでこの変数が無い場合がある）。
+            if [ "${RUNNER_ENVIRONMENT:-unknown}" = "github-hosted" ]; then
+              echo "::error::GitHub ホストのランナー（${RUNNER_NAME:-名前不明}）で走っています。**セルフホストの木は直っていません。** vars.CI_RUNNER_LIGHT / vars.CI_RUNNER が空か、workflow_dispatch の runner に届かないラベルを渡した可能性があります"
+              echo "GitHub ホストのランナーに来たので、**何も直していません**（セルフホストの木は壊れたままです）" \
+                >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+
+            # ここはセルフホストで、まだ一度も checkout されていない場合。
+            # **直すものが無い**ので落とさないが、どのランナーを見たかは残す。
+            echo "::warning::${RUNNER_NAME:-名前不明} に git のリポジトリがありません（まだ一度も checkout されていない）。直すものはありませんが、**直したかったランナーがこれで合っているか**を確かめてください"
+            echo "\`${RUNNER_NAME:-名前不明}\` に git のリポジトリがありません（初回）。直すものはありません" \
+              >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          tracked=$(git ls-files | wc -l)
+          if [ "$tracked" -eq 0 ]; then
+            # index が読めない。ビットの話ではないので、ここで直さない
+            # （README の「0 なら別の原因」）。名指しして落とす。
+            echo "state=no-index" >> "$GITHUB_OUTPUT"
+            echo "::error::git ls-files が 0 本です。index が読めていません。**skip-worktree ではない別の原因**です（work ボリュームの容量・マウントを見てください: deploy/ci-runner/README.md）"
+            exit 1
+          fi
+
+          missing=0
+          names=""
+          while IFS= read -r -d '' p; do
+            if [ ! -e "$p" ]; then
+              missing=$((missing + 1))
+              if [ "$missing" -le 10 ]; then names="$names
+            - $p"; fi
+            fi
+          done < <(git ls-files -z)
+          skipped=$(git ls-files -v | awk '$1 == "S"' | wc -l)
+
+          {
+            echo "## 測った値"
+            echo
+            echo "| 項目 | 本数 |"
+            echo "|---|---|"
+            echo "| index が挙げる追跡ファイル | $tracked |"
+            echo "| うちディスクに無いもの | $missing |"
+            echo "| skip-worktree が立っているもの | $skipped |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "追跡 $tracked 本 / 欠け $missing 本 / skip-worktree $skipped 本"
+          echo "sparse の指定:"
+          git config --list --local --show-origin | awk 'tolower($0) ~ /sparse|worktreeconfig/' || true
+          echo "パターンファイル: $([ -e .git/info/sparse-checkout ] && echo あり || echo なし)"
+
+          echo "tracked=$tracked" >> "$GITHUB_OUTPUT"
+          echo "missing=$missing" >> "$GITHUB_OUTPUT"
+          echo "skipped=$skipped" >> "$GITHUB_OUTPUT"
+
+          if [ "$missing" -eq 0 ] && [ "$skipped" -eq 0 ]; then
+            echo "state=healthy" >> "$GITHUB_OUTPUT"
+            echo "作業ツリーは健全です（追跡 $tracked 本すべてがディスクに在る / skip-worktree 0）"
+            exit 0
+          fi
+
+          # **欠けた本数と skip-worktree が一致するか**で、2026-10-27 と同じ
+          # 残りビットかを見分ける（README の診断と同じ判定）。
+          if [ "$missing" -gt 0 ] && [ "$missing" -ne "$skipped" ]; then
+            echo "::warning::欠け $missing 本と skip-worktree $skipped 本が一致しません。2026-10-27 の残りビットとは別の原因が混ざっている可能性があります。下の修復はビットの分しか戻しません"
+          fi
+          echo "state=broken" >> "$GITHUB_OUTPUT"
+          echo "::warning::作業ツリーが欠けています（$missing 本）。欠けているもの（先頭 10 本）:$names"
+
+      # 壊れているときだけ走る。`workflow_dispatch` で `apply: false` を選んだ回は
+      # 測るだけで止める（何が起きているか先に見たいとき用）。
+      - name: 直す（指定とパターンファイルごと消す）
+        id: fix
+        if: >-
+          steps.measure.outputs.state == 'broken' &&
+          (github.event_name != 'workflow_dispatch' || inputs.apply)
+        run: |
+          set -uo pipefail
+
+          # ★ 順番に意味がある。**ビットを落とすだけでは足りない** ——
+          # `core.sparseCheckout` とパターンファイルが残ると、次の
+          # `actions/checkout` が狭め直す（ヘッダの実測）。指定を先に消す。
+          echo "1) sparse の指定を消す"
+          git sparse-checkout disable || true
+          git config --local --unset-all core.sparseCheckout 2>/dev/null || true
+          git config --local --unset-all extensions.worktreeConfig 2>/dev/null || true
+          rm -f .git/info/sparse-checkout .git/config.worktree
+
+          echo "2) skip-worktree を全パスから落とす"
+          git ls-files -z | xargs -0 --no-run-if-empty git update-index --no-skip-worktree
+
+          echo "3) 木を index に合わせて展開する"
+          git reset --hard HEAD
+
+          echo "直しました。残っている指定:"
+          git config --list --local --show-origin | awk 'tolower($0) ~ /sparse|worktreeconfig/' || true
+          echo "パターンファイル: $([ -e .git/info/sparse-checkout ] && echo あり || echo なし)"
+
+      # ★**直したと言う前に、もう一度測る。** 上のステップは `|| true` を含むので、
+      # 終了コードだけでは直ったことの証明にならない。
+      #
+      # ★**`always()` が要る。** 直すステップは `bash -e` なので、`git reset --hard`
+      # や `update-index` が落ちた回（`work-light` が容量切れ —— README が挙げている
+      # もう 1 つの原因 —— ならこれが起きる）には、`if` が条件だけだと**この判定が
+      # 丸ごと飛ばされる**。残るのは生の git のエラー 1 行だけで、次に何をすれば
+      # よいか（案 4: ボリュームごと捨てる）が出ない。
+      - name: 測り直して判定する
+        if: always() && steps.measure.outputs.state == 'broken'
+        run: |
+          set -uo pipefail
+
+          # ★ 直すステップが落ちた回もここに来る。git にすら聞けない状態が
+          # ありうるので、まず聞けるかを見る（聞けないまま 0 を数えて
+          # 「直った」と言わないため）。
+          if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            echo "::error::git に聞けません。**直ったかどうかを判定できません。** 修復のステップが途中で落ちた可能性があります。ボリュームごと捨てる手順が要ります: deploy/ci-runner/README.md の案 4"
+            exit 1
+          fi
+
+          tracked=$(git ls-files | wc -l)
+          missing=0
+          while IFS= read -r -d '' p; do
+            [ -e "$p" ] || missing=$((missing + 1))
+          done < <(git ls-files -z)
+          skipped=$(git ls-files -v | awk '$1 == "S"' | wc -l)
+
+          {
+            echo
+            echo "## 修復後に測り直した値"
+            echo
+            echo "| 項目 | 前 | 後 |"
+            echo "|---|---|---|"
+            echo "| ディスクに無いもの | ${{ steps.measure.outputs.missing }} | $missing |"
+            echo "| skip-worktree | ${{ steps.measure.outputs.skipped }} | $skipped |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # 直すステップの結末で、言うことが変わる。**3 つを区別すること** ——
+          # どれも「欠けたまま」に見えるが、次にすることが違う。
+          case "${{ steps.fix.outcome }}" in
+            skipped)
+              echo "::error::作業ツリーは欠けたままです（$missing 本）。apply=false で測るだけにしたので直していません"
+              exit 1
+              ;;
+            failure)
+              # ★ 二重引用符の中にバッククォートを書かない（コマンド置換になる）。
+              echo "::error::修復のコマンドが落ちました（欠け $missing 本 / skip-worktree $skipped 本）。**ディスクの容量やマウントを見てください** —— reset --hard や update-index が落ちるのは、残りビットとは別の原因です。ボリュームごと捨てる手順: deploy/ci-runner/README.md の案 4"
+              exit 1
+              ;;
+          esac
+
+          if [ "$missing" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            echo "::error::直りませんでした（欠け $missing 本 / skip-worktree $skipped 本）。**ボリュームごと捨てる手順**が要ります: deploy/ci-runner/README.md の案 4"
+            exit 1
+          fi
+
+          # 指定が残っていると次の checkout で戻る。**ここを見ないと「直った」が
+          # 1 ジョブしか持たない**（ヘッダの実測）。
+          left=$(git config --list --local | awk 'tolower($0) ~ /sparse/' | wc -l)
+          if [ "$left" -ne 0 ] || [ -e .git/info/sparse-checkout ]; then
+            echo "::error::木は戻りましたが sparse の指定が残っています。**次の checkout で狭め直されます**"
+            git config --list --local --show-origin | awk 'tolower($0) ~ /sparse|worktreeconfig/' || true
+            exit 1
+          fi
+
+          echo "直りました（追跡 $tracked 本すべてがディスクに在る / skip-worktree 0 / sparse の指定なし）"
+          # ★ここはバッククォートを書かない。二重引用符の中ではコマンド置換になる。
+          echo '次に **Workflow Lint** と **Gitleaks — Secret Scanning** を再実行して、**両方**緑になることを確かめてください（片方だけを見ないこと）' \
+            >> "$GITHUB_STEP_SUMMARY"

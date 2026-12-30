@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/edr-platform/server/internal/urlredact"
 )
 
 // SlackSender sends alert notifications to a Slack channel via Incoming Webhook.
@@ -85,7 +87,7 @@ func (s *SlackSender) Send(ctx context.Context, n *AlertNotification) error {
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("slack APIリクエスト失敗: %w", err)
+		return fmt.Errorf("slack APIリクエスト失敗: %w", urlredact.Err(err))
 	}
 	defer resp.Body.Close()
 

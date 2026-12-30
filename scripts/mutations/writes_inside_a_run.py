@@ -84,13 +84,13 @@ CASES = [
      '**閉じられていても毎回報告する**（回が常に失敗になります）'),
     (RS, '\t\t\tif _, err := s.pool.Exec(ctx, `\n'
          '\t\t\t\tUPDATE scheduled_reports SET last_run=$2, next_run=$3, updated_at=NOW() WHERE id=$1`,\n'
-         '\t\t\t\tr.ID, now, nextRun); err != nil {\n'
+         '\t\t\t\tr.ID, lastRun, nextRun); err != nil {\n'
          '\t\t\t\ttick.Fail(ctx, err, "scheduler: 実行時刻を記録できませんでした。再起動後に同じレポートをもう一度送ります",\n'
          '\t\t\t\t\t"id", r.ID)\n'
          '\t\t\t}\n',
          '\t\t\t_, _ = s.pool.Exec(ctx, `\n'
          '\t\t\t\tUPDATE scheduled_reports SET last_run=$2, next_run=$3, updated_at=NOW() WHERE id=$1`,\n'
-         '\t\t\t\tr.ID, now, nextRun)\n',
+         '\t\t\t\tr.ID, lastRun, nextRun)\n',
      'レポートの実行時刻が残らない（**元の実装。再起動後に同じ期間の'
      'レポートをもう一度送ります**）'),
     (TF, '\t\t`, feedID, imported); err != nil {\n'

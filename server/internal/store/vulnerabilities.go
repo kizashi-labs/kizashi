@@ -75,6 +75,7 @@ func vulnListWhere(f VulnFilter) (string, []interface{}) {
 	if f.Search != "" {
 		where += fmt.Sprintf(" AND (v.cve_id ILIKE $%d OR v.title ILIKE $%d OR v.affected_package ILIKE $%d)", i, i, i)
 		args = append(args, "%"+f.Search+"%")
+		//lint:ignore SA4006 最後の絞り込みなので i は読まれない。消すと次に足す人が番号を 1 つ飛ばす
 		i++
 	}
 
@@ -128,7 +129,7 @@ func (s *VulnStore) List(ctx context.Context, f VulnFilter) ([]*Vulnerability, i
 		`+where+fmt.Sprintf(`
 		ORDER BY
 		  CASE v.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END,
-		  v.detected_at DESC
+		  v.detected_at DESC, v.id
 		LIMIT $%d OFFSET $%d`, i, i+1),
 		args...,
 	)
@@ -171,11 +172,16 @@ func agentIDArg(s *string) interface{} {
 
 func (s *VulnStore) Insert(ctx context.Context, v *Vulnerability) (string, error) {
 	var id string
+	// **tenant_id は agents から写します** (migration 465)。端末が見えなければ
+	// 副問い合わせが NULL を返し、NOT NULL 制約が 23502 で落とします ——
+	// 静かに他テナントの行を作ったり、書けないまま成功を返したりしません。
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO vulnerabilities
-		  (agent_id, cve_id, title, description, severity, cvss_score,
+		  (agent_id, tenant_id, cve_id, title, description, severity, cvss_score,
 		   affected_package, affected_version, fixed_version, status, notes)
-		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		VALUES ($1::uuid,
+		        (SELECT a.tenant_id FROM agents a WHERE a.id = $1::uuid),
+		        $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		RETURNING id`,
 		agentIDArg(v.AgentID),
 		v.CVEID, v.Title, v.Description, v.Severity, v.CVSSScore,

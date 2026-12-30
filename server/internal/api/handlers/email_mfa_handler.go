@@ -5,9 +5,10 @@ import (
 	"context"
 	"fmt"
 	"github.com/edr-platform/server/internal/mailhdr"
+	"github.com/edr-platform/server/internal/safego"
+	"github.com/edr-platform/server/internal/smtpx"
 	"html/template"
 	"net/http"
-	"net/smtp"
 
 	"github.com/edr-platform/server/internal/store"
 	"github.com/gin-gonic/gin"
@@ -82,11 +83,8 @@ func (s *SMTPOTPSender) SendOTP(ctx context.Context, toEmail, toName, otp string
 		template.HTMLEscapeString(otp),
 	)
 
-	addr := s.cfg.SMTPHost + ":" + s.cfg.SMTPPort
-	auth := smtp.PlainAuth("", s.cfg.Username, s.cfg.Password, s.cfg.SMTPHost)
-
 	var msg bytes.Buffer
-	msg.WriteString(fmt.Sprintf("From: EDR Platform <%s>\r\n", mailhdr.Sanitize(s.cfg.From)))
+	msg.WriteString("From: " + mailhdr.From("EDR Platform", s.cfg.From) + "\r\n")
 	msg.WriteString(fmt.Sprintf("To: %s\r\n", mailhdr.Sanitize(toEmail)))
 	msg.WriteString(fmt.Sprintf("Subject: %s\r\n", mailhdr.Sanitize(subject)))
 	msg.WriteString("MIME-Version: 1.0\r\n")
@@ -95,9 +93,16 @@ func (s *SMTPOTPSender) SendOTP(ctx context.Context, toEmail, toName, otp string
 	msg.WriteString(body)
 
 	done := make(chan error, 1)
-	go func() {
-		done <- smtp.SendMail(addr, auth, s.cfg.From, []string{toEmail}, msg.Bytes())
-	}()
+	safego.Go("handlers.SMTPOTPSender.SendOTP", func() {
+		// SMTP 送信は internal/smtpx に寄せた。既定の安全側はそのまま。
+		done <- smtpx.Send(
+			smtpx.Config{
+				Host: s.cfg.SMTPHost, Port: s.cfg.SMTPPort,
+				User: s.cfg.Username, Pass: s.cfg.Password,
+			},
+			s.cfg.From, []string{toEmail}, msg.Bytes(),
+		)
+	})
 
 	select {
 	case <-ctx.Done():

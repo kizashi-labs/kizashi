@@ -153,3 +153,52 @@ func TestTheDrainRuleReadsConditions(t *testing.T) {
 		}
 	}
 }
+
+// drainBuffer が「batchSize より少なかった＝吐き切った」で戻らないこと、
+// 読めなかったときに戻らず読み直すこと（技術見直し 2026-12-18 の B12）。
+//
+// ReadBatch は、後ろの segment が一時的に読めないとき、そこまでの分だけを返す。
+// 少なかったことで戻ると、残りは次に繋がり直すまで送られない。これも形の検査
+// （上と同じ理由で、失敗する buffer を drainBuffer に差し込めない）。ReadBatch
+// の側の約束（送るものが残っているのに何も返せないときは誤りを返す）は
+// buffer_drain_stall_test.go が実際に動かして確かめている。
+func TestDrainDoesNotStopOnAShortBatchOrAReadFailure(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "grpc_client.go", nil, 0)
+	if err != nil {
+		t.Fatalf("grpc_client.go を読めません: %v", err)
+	}
+	var fn *ast.FuncDecl
+	for _, d := range f.Decls {
+		if d, ok := d.(*ast.FuncDecl); ok && d.Name.Name == "drainBuffer" {
+			fn = d
+		}
+	}
+	if fn == nil {
+		t.Fatal("drainBuffer が見つかりません")
+	}
+	sawErrBranch := false
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		is, ok := n.(*ast.IfStmt)
+		if !ok {
+			return true
+		}
+		cond := condText(fset, is.Cond)
+		if strings.Contains(cond, "len(rawBatch) < batchSize") {
+			t.Error("drainBuffer が「batchSize より少なかった」で戻っています。" +
+				"後ろが一時的に読めなかった回を吐き切ったと読みます")
+		}
+		if cond == "err != nil" && is.Init == nil { // ReadBatch の直後の分岐（他は if err := …; の形）
+			for _, st := range is.Body.List {
+				if _, ok := st.(*ast.BranchStmt); ok {
+					sawErrBranch = true // continue で読み直す
+				}
+			}
+		}
+		return true
+	})
+	if !sawErrBranch {
+		t.Error("ReadBatch の失敗の分岐が continue で読み直していません。" +
+			"戻ると、次に繋がり直すまで吐き出しが止まります")
+	}
+}

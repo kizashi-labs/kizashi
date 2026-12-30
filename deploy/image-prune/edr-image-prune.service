@@ -1,0 +1,38 @@
+# 使われていない古い edr-platform のイメージを決まった基準で片付け、結果を
+# node-exporter の textfile に書く。edr-image-prune.timer が 1 日 1 回起こす。
+# 警報は edr-infra-alerts.yml の edr_image_prune。
+#
+# ★**これは人が手で打っていたものを置き換える。** 道具（scripts/ec2-image-prune.sh）
+# は 2026-11 からあり、基準も記録も実装済みだったが、**起こす人が居なかった**:
+#
+#	2026-11-05   78 タグ / 24GB   （9 月分だけが溜まっていた）
+#	2026-11-25   63 タグ /  9GB
+#	2026-12-02  133 タグ / 18GB   ← ディスク 74%、DiskSpaceLow が鳴っていた
+#
+# 20 日・7 日の間隔で、誰かが気づいたときだけ打たれていた。**ビルドキャッシュには
+# 日次タイマーがあるのに、イメージには無かった**ので、同じ形にする。
+#
+# ★**消す基準はこのユニットでは変えない。** 本体の既定（新しい 3 世代・3 日以内・
+# .env が指す・コンテナが使用中は残す）がそのまま効く。タイマー化で変わるのは
+# 「いつ誰が起こすか」だけ。基準を緩めると、タイマーが人より乱暴になる。
+#
+# 持ち主・作業ツリー・出力先は install.sh が drop-in（…service.d/repo.conf）に書く。
+[Unit]
+Description=EDR の古いイメージの片付け（1 日 1 回）
+Documentation=file:///usr/local/lib/edr/ec2-image-prune.sh
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+Environment=EDR_IMAGE_PRUNE_OUT=/var/lib/edr-drift/edr_image_prune.prom
+# 実機確認の印があったときは 3 で抜ける。失敗ではないので systemd には成功として
+# 見せる（見送りは kizashi_image_prune_skipped の側で出し、警報が拾う）。
+# それ以外の失敗は失敗として残す。
+SuccessExitStatus=3
+ExecStart=/bin/bash /usr/local/lib/edr/ec2-image-prune.sh apply edr-image-prune.timer
+UMask=0022
+NoNewPrivileges=yes
+PrivateTmp=yes
+# docker rmi は 133 タグで数十秒だった（2026-12-02 実測）。余裕を見て 15 分。
+TimeoutStartSec=15min

@@ -24,9 +24,14 @@ type AgentPolicy struct {
 	MemLimitMB          int      `json:"mem_limit_mb"`
 	MonitorNetwork      bool     `json:"monitor_network"`
 	MonitorDNS          bool     `json:"monitor_dns"`
-	LogLevel            string   `json:"log_level"`
-	CreatedAt           string   `json:"created_at"`
-	UpdatedAt           string   `json:"updated_at"`
+	// ★ 収集の切り替え（台帳 P5-43 の移植）。既定は TRUE —— 既存の行に
+	// FALSE が入ると、次の配布でプロセス収集が止まる。
+	MonitorProcess  bool   `json:"monitor_process"`
+	MonitorFile     bool   `json:"monitor_file"`
+	MonitorRegistry bool   `json:"monitor_registry"`
+	LogLevel        string `json:"log_level"`
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
 }
 
 const defaultPolicyID = "00000000-0000-0000-0000-000000000002"
@@ -48,6 +53,7 @@ const policySelectCols = `
 	monitored_extensions, excluded_paths,
 	cpu_limit_pct, mem_limit_mb,
 	monitor_network, monitor_dns,
+	monitor_process, monitor_file, monitor_registry,
 	log_level,
 	created_at, updated_at`
 
@@ -60,6 +66,7 @@ func scanPolicy(row pgx.Row) (*AgentPolicy, error) {
 		&p.MonitoredExtensions, &p.ExcludedPaths,
 		&p.CPULimitPct, &p.MemLimitMB,
 		&p.MonitorNetwork, &p.MonitorDNS,
+		&p.MonitorProcess, &p.MonitorFile, &p.MonitorRegistry,
 		&p.LogLevel,
 		&createdAt, &updatedAt,
 	)
@@ -130,6 +137,9 @@ type CreatePolicyInput struct {
 	MemLimitMB          int
 	MonitorNetwork      bool
 	MonitorDNS          bool
+	MonitorProcess      bool
+	MonitorFile         bool
+	MonitorRegistry     bool
 	LogLevel            string
 }
 
@@ -154,14 +164,16 @@ func (s *AgentPolicyStore) Create(ctx context.Context, in CreatePolicyInput) (*A
 			monitored_extensions, excluded_paths,
 			cpu_limit_pct, mem_limit_mb,
 			monitor_network, monitor_dns,
+			monitor_process, monitor_file, monitor_registry,
 			log_level
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 		RETURNING %s`, policySelectCols),
 		in.Name, in.Description, tenantID,
 		in.ScanIntervalMin, in.FullScanHour,
 		in.MonitoredExtensions, in.ExcludedPaths,
 		in.CPULimitPct, in.MemLimitMB,
 		in.MonitorNetwork, in.MonitorDNS,
+		in.MonitorProcess, in.MonitorFile, in.MonitorRegistry,
 		in.LogLevel,
 	)
 	return scanPolicy(row)
@@ -179,6 +191,9 @@ type UpdatePolicyInput struct {
 	MemLimitMB          int
 	MonitorNetwork      bool
 	MonitorDNS          bool
+	MonitorProcess      bool
+	MonitorFile         bool
+	MonitorRegistry     bool
 	LogLevel            string
 }
 
@@ -203,7 +218,10 @@ func (s *AgentPolicyStore) Update(ctx context.Context, id string, in UpdatePolic
 			mem_limit_mb         = $9,
 			monitor_network      = $10,
 			monitor_dns          = $11,
-			log_level            = $12,
+			monitor_process      = $12,
+			monitor_file         = $13,
+			monitor_registry     = $14,
+			log_level            = $15,
 			updated_at           = NOW()
 		WHERE id = $1
 		RETURNING %s`, policySelectCols),
@@ -213,6 +231,7 @@ func (s *AgentPolicyStore) Update(ctx context.Context, id string, in UpdatePolic
 		in.MonitoredExtensions, in.ExcludedPaths,
 		in.CPULimitPct, in.MemLimitMB,
 		in.MonitorNetwork, in.MonitorDNS,
+		in.MonitorProcess, in.MonitorFile, in.MonitorRegistry,
 		in.LogLevel,
 	)
 	p, err := scanPolicy(row)

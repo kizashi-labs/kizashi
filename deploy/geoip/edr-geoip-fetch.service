@@ -1,0 +1,27 @@
+# GeoIP の mmdb（DB-IP Lite）を取り直す。edr-geoip-fetch.timer が月に 1 回起こす。
+#
+# 置き場所は install.sh が drop-in（edr-geoip-fetch.service.d/dest.conf）の
+# GEOIP_DEST に書く。.env の GEOIP_DIR_HOST と同じ場所であること。
+#
+# 置き換えは geoip-fetch.sh が mv で一発で行い、api / detection は 1 時間以内に
+# 新しい版を開き直す（internal/geoip の mmdbReloadEvery）。作り直しは要らない。
+[Unit]
+Description=EDR GeoIP mmdb (DB-IP Lite) の取り直し
+Documentation=file:///usr/local/lib/edr/geoip-fetch.sh
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=GEOIP_DEST=/opt/edr-platform/data/geoip
+ExecStart=/bin/bash /usr/local/lib/edr/geoip-fetch.sh ${GEOIP_DEST}
+# 置き場所の持ち主で動かす（install.sh が drop-in で User= を書く）。
+UMask=0022
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+# 書けるのは置き場所だけ。ReadWritePaths= は環境変数を展開しないので、
+# install.sh が drop-in に実パスで書く（GEOIP_DEST と同じ場所）。
+# 取りに行く先は download.db-ip.com だけ。失敗しても古い版がそのまま残る。
+TimeoutStartSec=15min

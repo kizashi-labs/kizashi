@@ -113,6 +113,41 @@ func TestProcessesThatMerelyExitedAreNotABlindSpot(t *testing.T) {
 	}
 }
 
+// 保護プロセス（PPL）は、断られた数とは別に数えること。
+//
+// 実測（2026-11-16、ENDPOINT-01）: 開けなかった 12 件は 12 件すべて保護
+// プロセスだった。断られた数に混ぜると、全 Windows 端末が恒常的に failed
+// になる（P1-22 項目 6）。
+func TestProtectedProcessesAreCountedApart(t *testing.T) {
+	var st MemoryScanStats
+	if !st.countSkip(skipProtected) {
+		t.Fatal("保護プロセスを飛ばしていません")
+	}
+	if st.SkippedProtected != 1 || st.SkippedUnreadable != 0 {
+		t.Errorf("protected=%d unreadable=%d。保護プロセスは断られた数に入れません",
+			st.SkippedProtected, st.SkippedUnreadable)
+	}
+	if !st.countSkip(skipDenied) || st.SkippedUnreadable != 1 {
+		t.Errorf("断られたプロセスが SkippedUnreadable に入っていません（%d）", st.SkippedUnreadable)
+	}
+	if !st.countSkip(skipGone) || st.SkippedGone != 1 {
+		t.Errorf("終了したプロセスが SkippedGone に入っていません（%d）", st.SkippedGone)
+	}
+	if st.countSkip(skipNone) {
+		t.Error("走査できたプロセスを飛ばしています")
+	}
+}
+
+// 保護プロセスしか開けなかったのなら、赤くしないこと。
+func TestProtectedProcessesAloneDoNotTurnTheEndpointRed(t *testing.T) {
+	clearMemScanTelemetry(t)
+	MemoryScanStats{ProcessesEnumerated: 113, ProcessesScanned: 101, SkippedProtected: 12}.report()
+	if st, ok := memScanTelemetry(); ok {
+		t.Errorf("保護プロセス 12 件だけで %q になっています (%s)。全 Windows 端末が赤くなります",
+			st.Mode, st.Reason)
+	}
+}
+
 // 健全なら、登録しないこと。
 func TestAHealthyMemoryScanRegistersNothing(t *testing.T) {
 	clearMemScanTelemetry(t)

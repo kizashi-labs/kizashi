@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -8,41 +9,53 @@ import (
 // ─── TokenBlocklist ────────────────────────────────────────────────────────────
 
 func TestBlocklist_RevokedTokenIsRevoked(t *testing.T) {
-	b := NewTokenBlocklist()
+	b := NewTokenBlocklist(nil)
 	exp := time.Now().Add(time.Hour)
-	b.Revoke("jti-1", exp)
+	// 保存先が nil なので error は返るが、メモリには入る。
+
+	// **失効は「効きすぎる」方が安全側**という判断をここで固定する。
+
+	_ = b.Revoke(context.Background(), "jti-1", exp)
 	if !b.IsRevoked("jti-1") {
 		t.Error("失効済みJTIは IsRevoked=true を返すべきです")
 	}
 }
 
 func TestBlocklist_UnknownJTINotRevoked(t *testing.T) {
-	b := NewTokenBlocklist()
+	b := NewTokenBlocklist(nil)
 	if b.IsRevoked("nonexistent") {
 		t.Error("未登録のJTIは IsRevoked=false を返すべきです")
 	}
 }
 
 func TestBlocklist_EmptyJTINotRevoked(t *testing.T) {
-	b := NewTokenBlocklist()
+	b := NewTokenBlocklist(nil)
 	if b.IsRevoked("") {
 		t.Error("空JTIは IsRevoked=false を返すべきです")
 	}
 }
 
 func TestBlocklist_ExpiredEntryNotRevoked(t *testing.T) {
-	b := NewTokenBlocklist()
+	b := NewTokenBlocklist(nil)
 	// 過去の有効期限でRevokeしてもIsRevokedはfalseになる（自然失効済み）
-	b.Revoke("jti-old", time.Now().Add(-time.Second))
+	// 保存先が nil なので error は返るが、メモリには入る。
+
+	// **失効は「効きすぎる」方が安全側**という判断をここで固定する。
+
+	_ = b.Revoke(context.Background(), "jti-old", time.Now().Add(-time.Second))
 	if b.IsRevoked("jti-old") {
 		t.Error("自然失効済みトークンのJTIは IsRevoked=false を返すべきです")
 	}
 }
 
 func TestBlocklist_PruneRemovesExpired(t *testing.T) {
-	b := NewTokenBlocklist()
-	b.Revoke("stale", time.Now().Add(-time.Second))
-	b.Revoke("live", time.Now().Add(time.Hour))
+	b := NewTokenBlocklist(nil)
+	// 保存先が nil なので error は返るが、メモリには入る。
+
+	// **失効は「効きすぎる」方が安全側**という判断をここで固定する。
+
+	_ = b.Revoke(context.Background(), "stale", time.Now().Add(-time.Second))
+	_ = b.Revoke(context.Background(), "live", time.Now().Add(time.Hour))
 
 	b.pruneExpired()
 
@@ -60,11 +73,15 @@ func TestBlocklist_PruneRemovesExpired(t *testing.T) {
 }
 
 func TestBlocklist_MultipleRevocations(t *testing.T) {
-	b := NewTokenBlocklist()
+	b := NewTokenBlocklist(nil)
 	for i := 0; i < 100; i++ {
-		b.Revoke(time.Now().String()+string(rune(i)), time.Now().Add(time.Hour))
+		_ = b.Revoke(context.Background(), time.Now().String()+string(rune(i)), time.Now().Add(time.Hour))
 	}
-	b.Revoke("target", time.Now().Add(time.Hour))
+	// 保存先が nil なので error は返るが、メモリには入る。
+
+	// **失効は「効きすぎる」方が安全側**という判断をここで固定する。
+
+	_ = b.Revoke(context.Background(), "target", time.Now().Add(time.Hour))
 	if !b.IsRevoked("target") {
 		t.Error("多数のエントリー後も対象JTIは失効済みとして扱われるべきです")
 	}

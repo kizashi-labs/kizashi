@@ -4,15 +4,23 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/edr-platform/server/internal/metrics"
+	"github.com/edr-platform/server/internal/safego"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
 )
 
 // UserStore handles user database operations.
+// ErrAdminLocked は、正しいパスワードだが管理者がロックしている利用者のログイン。
+var ErrAdminLocked = errors.New("アカウントは管理者によりロックされています。管理者に連絡してください")
+
 type UserStore struct {
 	pool *pgxpool.Pool
 }
@@ -32,13 +40,44 @@ type UserRow struct {
 	LastLogin          *time.Time `json:"last_login,omitempty"`
 	IsActive           bool       `json:"is_active"`
 	MustChangePassword bool       `json:"must_change_password"`
-	CreatedAt          time.Time  `json:"created_at"`
+	// IsLocked は管理者がロックしたか（admin_locked_at）。誤入力による自動ロック
+	// （locked_until）は含まない —— あちらは期限付きで、ログインのときにしか効かない。
+	IsLocked  bool      `json:"is_locked"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
+// 既定のアカウントロック（ポリシーを読めないとき）。password_policies の
+// 列の既定（lockout_attempts 5・lockout_duration_minutes 30）と同じ値にします。
+// 以前はこの定数（5 回・15 分）だけが効き、管理画面の設定は読まれていませんでした。
 const (
 	maxFailedLogins   = 5
-	loginLockDuration = 15 * time.Minute
+	loginLockDuration = 30 * time.Minute
 )
+
+// loginPolicy はログインで使うポリシーの値（ロックと有効期限）です。
+// 読めなければ既定に戻します —— ログインを止めるわけにはいかないので、
+// ここはパスワードの設定（読めなければ断る）と扱いが違います。
+func (s *UserStore) loginPolicy(ctx context.Context) (attempts int, lock time.Duration, maxAgeDays int, err error) {
+	attempts, lock = maxFailedLogins, loginLockDuration
+	var a, m, age int
+	err = s.pool.QueryRow(ctx, `
+		SELECT lockout_attempts, lockout_duration_minutes, max_age_days
+		FROM password_policies WHERE is_active = TRUE ORDER BY created_at LIMIT 1`).Scan(&a, &m, &age)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// 有効な行が無い: 管理画面が出す既定（列の既定）と同じ値。期限も既定の 90 日。
+		return attempts, lock, DefaultPasswordPolicy().MaxAgeDays, nil
+	}
+	if err != nil {
+		return attempts, lock, 0, fmt.Errorf("ログインのポリシーを読めませんでした: %w", err)
+	}
+	if a > 0 {
+		attempts = a
+	}
+	if m > 0 {
+		lock = time.Duration(m) * time.Minute
+	}
+	return attempts, lock, age, nil
+}
 
 // Authenticate validates email+password and returns the user if valid.
 // Failed attempts are recorded in DB; after maxFailedLogins the account
@@ -49,6 +88,7 @@ func (s *UserStore) Authenticate(ctx context.Context, email, password string) (*
 	var passwordHash string
 	var failedCount int
 	var lockedUntil *time.Time
+	var passwordChangedAt *time.Time
 
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, email, COALESCE(full_name,''), role,
@@ -56,7 +96,8 @@ func (s *UserStore) Authenticate(ctx context.Context, email, password string) (*
 		       mfa_enabled, last_login, is_active, must_change_password, created_at,
 		       COALESCE(password_hash,''),
 		       COALESCE(failed_login_count, 0),
-		       locked_until
+		       locked_until, password_changed_at,
+		       admin_locked_at IS NOT NULL
 		FROM users
 		WHERE email = $1 AND is_active = true`,
 		email,
@@ -67,6 +108,8 @@ func (s *UserStore) Authenticate(ctx context.Context, email, password string) (*
 		&passwordHash,
 		&failedCount,
 		&lockedUntil,
+		&passwordChangedAt,
+		&u.IsLocked,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("ユーザーが見つかりません")
@@ -81,17 +124,23 @@ func (s *UserStore) Authenticate(ctx context.Context, email, password string) (*
 		return nil, fmt.Errorf("パスワードが設定されていません")
 	}
 
+	attempts, lockFor, maxAgeDays, polErr := s.loginPolicy(ctx)
+	if polErr != nil {
+		// 読めなくてもログインは止めません（既定の 5 回・30 分で数え、期限は見ない）。
+		slog.Warn("ログインのポリシーを読めないため既定で判定します", "error", polErr)
+	}
+
 	if err := bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(password)); err != nil {
 		// Increment failure count; lock if threshold reached.
 		//
 		// **この加算が落ちると、総当たりに対するロックアウトが黙って
 		// 効かなくなります。** 呼び出し側はもう応答を返しているので
 		// （goroutine です）、報告先は部品ごとの件数です。
-		go func() {
+		safego.Go("store.UserStore.Authenticate", func() {
 			newCount := failedCount + 1
 			var err error
-			if newCount >= maxFailedLogins {
-				lockUntil := time.Now().Add(loginLockDuration)
+			if newCount >= attempts {
+				lockUntil := time.Now().Add(lockFor)
 				_, err = s.pool.Exec(context.Background(),
 					`UPDATE users SET failed_login_count = $1, locked_until = $2 WHERE id = $3`,
 					newCount, lockUntil, u.ID)
@@ -105,8 +154,30 @@ func (s *UserStore) Authenticate(ctx context.Context, email, password string) (*
 					"ログイン失敗回数を記録できませんでした。ロックアウトが効きません",
 					"user_id", u.ID, "count", newCount)
 			}
-		}()
+		})
 		return nil, fmt.Errorf("パスワードが正しくありません")
+	}
+
+	// 管理者のロックは期限が無く、正しいパスワードでも通さない。
+	// パスワードを確かめた後に断る —— 先に断ると、パスワードを知らない人にも
+	// 「この利用者はロックされている」が分かる。
+	if u.IsLocked {
+		return nil, ErrAdminLocked
+	}
+
+	// ★**有効期限。** 管理画面の「N 日後に期限切れ」は以前どこも見ていませんでした。
+	// 期限を過ぎていたら、既にある「パスワードの変更を求める」流れへ回します
+	// （ログイン自体は通し、画面が変更を求める）。
+	if maxAgeDays > 0 && passwordChangedAt != nil &&
+		time.Since(*passwordChangedAt) > time.Duration(maxAgeDays)*24*time.Hour && !u.MustChangePassword {
+		u.MustChangePassword = true
+		if _, err := s.pool.Exec(ctx,
+			`UPDATE users SET must_change_password = TRUE WHERE id = $1`, u.ID); err != nil {
+			// 記録できなくても、この応答では変更を求めます（次のログインでもう一度）。
+			metrics.BackgroundFailed("password_expiry", err,
+				"期限切れのパスワードに変更の要求を記録できませんでした",
+				"user_id", u.ID)
+		}
 	}
 
 	// Success — reset failure count and last_login.
@@ -114,7 +185,7 @@ func (s *UserStore) Authenticate(ctx context.Context, email, password string) (*
 	// **落ちると、失敗回数が積み上がったまま残ります** —— 正しい
 	// パスワードで入り続けている利用者が、いずれロックされます。
 	// `last_login` は休眠アカウントの棚卸しにも使われます。
-	go func() {
+	safego.Go("store.UserStore.Authenticate#2", func() {
 		if _, err := s.pool.Exec(context.Background(),
 			`UPDATE users SET last_login = NOW(), failed_login_count = 0, locked_until = NULL WHERE id = $1`,
 			u.ID); err != nil {
@@ -122,7 +193,7 @@ func (s *UserStore) Authenticate(ctx context.Context, email, password string) (*
 				"ログイン成功を記録できませんでした。失敗回数が残ったままです",
 				"user_id", u.ID)
 		}
-	}()
+	})
 
 	return &u, nil
 }
@@ -133,13 +204,15 @@ func (s *UserStore) GetByID(ctx context.Context, id string) (*UserRow, error) {
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, email, COALESCE(full_name,''), role,
 		       COALESCE(tenant_id::text, ''),
-		       mfa_enabled, last_login, is_active, must_change_password, created_at
+		       mfa_enabled, last_login, is_active, must_change_password, created_at,
+		       admin_locked_at IS NOT NULL
 		FROM users WHERE id = $1`,
 		id,
 	).Scan(
 		&u.ID, &u.Email, &u.FullName, &u.Role,
 		&u.TenantID,
 		&u.MFAEnabled, &u.LastLogin, &u.IsActive, &u.MustChangePassword, &u.CreatedAt,
+		&u.IsLocked,
 	)
 	if err != nil {
 		return nil, err
@@ -151,7 +224,8 @@ func (s *UserStore) GetByID(ctx context.Context, id string) (*UserRow, error) {
 func (s *UserStore) List(ctx context.Context) ([]*UserRow, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, email, COALESCE(full_name,''), role,
-		       mfa_enabled, last_login, is_active, must_change_password, created_at
+		       mfa_enabled, last_login, is_active, must_change_password, created_at,
+		       admin_locked_at IS NOT NULL
 		FROM users ORDER BY created_at`)
 	if err != nil {
 		return nil, err
@@ -164,6 +238,7 @@ func (s *UserStore) List(ctx context.Context) ([]*UserRow, error) {
 		if err := rows.Scan(
 			&u.ID, &u.Email, &u.FullName, &u.Role,
 			&u.MFAEnabled, &u.LastLogin, &u.IsActive, &u.MustChangePassword, &u.CreatedAt,
+			&u.IsLocked,
 		); err != nil {
 			continue
 		}
@@ -208,8 +283,10 @@ func (s *UserStore) CreateFromInvitation(ctx context.Context, email, password, f
 		return nil, fmt.Errorf("パスワードのハッシュ化に失敗しました: %w", err)
 	}
 
+	// テナントは必須です。以前は空を既定（運用者）テナントに入れていて、
+	// テナントの無い招待から運用者テナントの利用者ができていました。
 	if tenantID == "" {
-		tenantID = "00000000-0000-0000-0000-000000000001"
+		return nil, fmt.Errorf("招待にテナントがありません")
 	}
 	var tenantParam interface{} = tenantID
 
@@ -335,6 +412,52 @@ func (s *UserStore) DisableMFA(ctx context.Context, userID string) error {
 		userID,
 	)
 	return err
+}
+
+// ClearMFAEnrollment removes a user's MFA enrollment on an administrator's
+// behalf, and reports whether the user was theirs to touch.
+//
+// **`DisableMFA` はバックアップコードを消しません。** 秘密鍵と有効フラグ
+// だけを落とすので、`mfa_backup_codes` の未使用コードがそのまま残ります。
+// `VerifyBackupCode` は `mfa_enabled` を見ないため、**解除したはずの
+// 利用者が、古い紙のコードで二要素を通せます。** 管理者が「解除しました」
+// と言える状態にするには、両方消す必要があります。
+//
+// **テナントは WHERE で絞ります。** 他テナントの利用者を指定したときに
+// 「消せなかった」ではなく「そんな利用者は居ない」と返せるよう、
+// 更新行数を返します。0 は**存在しないか、自分のテナントの外**です ——
+// どちらなのかを呼び出し側に教えないのは意図的で、他テナントの利用者 ID
+// の存在を当てられないようにするためです。
+func (s *UserStore) ClearMFAEnrollment(ctx context.Context, userID, tenantID string) (bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	ct, err := tx.Exec(ctx, `
+		UPDATE users
+		   SET mfa_secret = NULL, mfa_enabled = FALSE, updated_at = NOW()
+		 WHERE id = $1::uuid AND tenant_id = $2::uuid`,
+		userID, tenantID)
+	if err != nil {
+		return false, err
+	}
+	if ct.RowsAffected() == 0 {
+		// 対象が居ないので、バックアップコードにも触りません。
+		return false, nil
+	}
+
+	// **順序が逆だと危険です。** 先にコードを消して更新が失敗すると、
+	// 二要素は有効なのに復旧手段だけが無い利用者ができます。
+	if _, err := tx.Exec(ctx,
+		"DELETE FROM mfa_backup_codes WHERE user_id = $1::uuid", userID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // SaveBackupCodes stores hashed backup codes, replacing any existing ones.
@@ -623,4 +746,51 @@ func SeedTestMFAUser(ctx context.Context, pool *pgxpool.Pool, email, password st
 		return fmt.Errorf("MFAテストユーザーの作成に失敗しました: %w", err)
 	}
 	return nil
+}
+
+// Pool は、パスワードの設定前にポリシーを確かめるために handlers が使います。
+func (s *UserStore) Pool() *pgxpool.Pool { return s.pool }
+
+// SetAdminLock は管理者によるロックを掛け外しする。tenantID の利用者でなければ何もせず
+// false を返す（他テナントと存在しない利用者を区別しない）。
+//
+// 外すときは誤入力の自動ロック（failed_login_count・locked_until）も消す。管理者が
+// 「解除」を押した後に、誤入力のロックで入れないままになるのを避けるため。
+func (s *UserStore) SetAdminLock(ctx context.Context, userID, tenantID string, locked bool, by string) (bool, error) {
+	var ct pgconn.CommandTag
+	var err error
+	if locked {
+		ct, err = s.pool.Exec(ctx, `
+			UPDATE users
+			   SET admin_locked_at = COALESCE(admin_locked_at, NOW()),
+			       admin_locked_by = COALESCE(admin_locked_by, $3),
+			       updated_at = NOW()
+			 WHERE id = $1::uuid AND tenant_id = $2::uuid`,
+			userID, tenantID, by)
+	} else {
+		ct, err = s.pool.Exec(ctx, `
+			UPDATE users
+			   SET admin_locked_at = NULL, admin_locked_by = NULL,
+			       failed_login_count = 0, locked_until = NULL,
+			       updated_at = NOW()
+			 WHERE id = $1::uuid AND tenant_id = $2::uuid`,
+			userID, tenantID)
+	}
+	if err != nil {
+		return false, err
+	}
+	return ct.RowsAffected() > 0, nil
+}
+
+// RequirePasswordChange は次のログインでパスワードの変更を求める印を付ける。
+// tenantID の利用者でなければ false。
+func (s *UserStore) RequirePasswordChange(ctx context.Context, userID, tenantID string) (bool, error) {
+	ct, err := s.pool.Exec(ctx, `
+		UPDATE users SET must_change_password = TRUE, updated_at = NOW()
+		 WHERE id = $1::uuid AND tenant_id = $2::uuid`,
+		userID, tenantID)
+	if err != nil {
+		return false, err
+	}
+	return ct.RowsAffected() > 0, nil
 }

@@ -6,15 +6,20 @@ metadata:
   labels:
     {{- include "kizashi.componentLabels" (dict "root" . "component" "detection") | nindent 4 }}
 spec:
-  replicas: {{ .Values.detection.replicaCount }}
+  # ★**detection は 1 台で動かす。台数は値にしない（HPA も付けない）。**
+  # 全台が JetStream の durable "detection-engine" を共有して**メッセージを振り分け合う**
+  # ので、同じ端末のイベントが別の台に散る。閾値型の検知は 1 台が約半分しか見ず
+  # （実質の閾値が約 2 倍＝見逃し）、順序型のキルチェーンは段階が別の台に届くと成立
+  # しない（compose の detection の注記。2026-10-14 に 2 台で実際に二重に鳴った）。
+  # 以前ここは replicaCount: 2 だった（見直し B15）。増やすなら、端末ごとに担当の台が
+  # 決まる分け方に作り直してから。
+  replicas: 1
   selector:
     matchLabels:
       {{- include "kizashi.componentSelectorLabels" (dict "root" . "component" "detection") | nindent 6 }}
+  # RollingUpdate（maxSurge: 1）だと入れ替えの間だけ 2 台になり、上と同じことが起きる。
   strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 1
-      maxUnavailable: 0
+    type: Recreate
   template:
     metadata:
       labels:
@@ -41,30 +46,37 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           ports:
-            - name: grpc
-              containerPort: {{ .Values.detection.ports.grpc }}
+            # cmd/detection が開けるのは getEnv("METRICS_PORT", "8081") の
+            # HTTP ひとつだけ。gRPC サーバは持たない（grpc.NewServer は 0 件）。
+            # **以前はここが grpc:9092 で、probe も tcpSocket: grpc だった。**
+            # 誰も開けていないポートを叩くので readiness は永久に失敗し、
+            # liveness も落ちて CrashLoopBackOff になる（実測 2026-10-15、
+            # helm template で確認）。
+            - name: metrics
+              containerPort: {{ .Values.detection.ports.metrics }}
               protocol: TCP
           env:
             # ---- Database ----
-            - name: DB_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "kizashi.dbSecretName" . }}
-                  key: {{ include "kizashi.dbSecretKey" . }}
-            - name: DATABASE_URL
-              value: "postgres://{{ .Values.global.postgresql.user }}:$(DB_PASSWORD)@{{ .Values.global.postgresql.host }}:{{ .Values.global.postgresql.port }}/{{ .Values.global.postgresql.database }}?sslmode=require"
+            # ★**所有者の資格（PGPASSWORD / DATABASE_URL）も JWT_SECRET も渡さない。**
+            # detection は端末から届いたイベント（攻撃者が作れるデータ）を解析する。
+            # 専用ロール edr_detect（migration 562）で繋ぎ、パスワードは Secret のファイルから
+            # 読む（compose と同じ。cmd/detection/dburl.go）。以前はここに所有者の DSN・
+            # PGPASSWORD・JWT_SECRET があった（見直し B15）。
+            - name: DETECT_DATABASE_URL
+              value: {{ include "kizashi.roleDatabaseURL" (dict "root" . "role" "edr_detect") | quote }}
+            - name: DETECT_DB_PASSWORD_FILE
+              value: /run/edr-detect-db/detect-db-password
             # ---- NATS ----
             - name: NATS_URL
               value: {{ include "kizashi.natsURL" . | quote }}
-            # ---- JWT (needed for token validation in detection callbacks) ----
-            - name: JWT_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "kizashi.jwtSecretName" . }}
-                  key: {{ include "kizashi.jwtSecretKey" . }}
+            # detection は警報を出すだけで、commands.> を出しも読みもしない（deploy/nats/auth.conf）。
+            - name: NATS_USER
+              value: "detection"
+            - name: NATS_PASSWORD_FILE
+              value: /run/secrets/nats/password
             # ---- Ports ----
-            - name: GRPC_PORT
-              value: {{ .Values.detection.ports.grpc | quote }}
+            - name: METRICS_PORT
+              value: {{ .Values.detection.ports.metrics | quote }}
             # ---- App config ----
             - name: APP_ENV
               value: "production"
@@ -82,9 +94,27 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: detect-db
+              mountPath: /run/edr-detect-db
+              readOnly: true
+            - name: nats
+              mountPath: /run/secrets/nats
+              readOnly: true
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: detect-db
+          secret:
+            secretName: {{ include "kizashi.secretName" . }}
+            items:
+              - key: detect-db-password
+                path: detect-db-password
+        - name: nats
+          secret:
+            secretName: {{ include "kizashi.secretName" . }}
+            items:
+              - key: nats-detection-password
+                path: password
       {{- with .Values.detection.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

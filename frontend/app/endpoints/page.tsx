@@ -170,8 +170,14 @@ function TelemetryModeRow({ byMode, pct }: { byMode?: Record<string, number>; pc
 }
 
 // ── UEBA behavioral-anomaly risk board ────────────────────────────
-// Top agents by anomaly_score (UEBA + Isolation Forest) stamped onto recent
-// alerts by the detection engine — surfaces the live ML behavioral scoring.
+// Top agents by UEBA behavioral risk (alerts.anomaly_score where
+// anomaly_source = 'ueba'), as scored by the detection engine.
+//
+// 件数は 2 つ出す。UEBA 由来の件数だけを「3,114 件」と大書きすると、
+// 「この端末で振る舞い異常が 3,114 件」と読まれるが、実体は
+// 「検知エンジン経由のアラートが 3,114 件」でしかない（api 側の Sigma 経路は
+// このスコアを書かないので、比率は経路の指紋であって異常の量ではない）。
+// 分母を並べておけば、その端末のアラートのうち何割かが画面上で分かる。
 function AnomalyBoardCard() {
   const { data } = useQuery({
     queryKey: ['anomaly-board'],
@@ -183,7 +189,9 @@ function AnomalyBoardCard() {
           os_type: string
           max_anomaly: number
           avg_anomaly: number
+          ueba_alert_count: number
           alert_count: number
+          unscored_count: number
         }>
         total: number
       }>('/api/v1/agents-anomaly-board'),
@@ -194,12 +202,25 @@ function AnomalyBoardCard() {
   // 描画にならないよう clamp する（実際に生の z スコアが混入していた）。
   const clamp01 = (v: number) => (Number.isFinite(v) ? Math.min(Math.max(v, 0), 1) : 0)
   const riskColor = (v: number) => (v >= 0.7 ? '#ef4444' : v >= 0.4 ? '#f59e0b' : '#3b82f6')
+  const unscored = data.agents.reduce((n, a) => n + (a.unscored_count || 0), 0)
   return (
     <div className="bg-[#111827] rounded-xl border border-[#1e2d42] p-4 mb-6">
-      <div className="flex items-center gap-2 mb-3">
+      <div className="flex items-center gap-2 mb-1">
         <TrendingUp className="w-4 h-4 text-amber-400" />
         <h2 className="text-sm font-semibold text-[#8899aa]">UEBA 振る舞い異常スコア（直近7日）</h2>
         <span className="ml-auto text-xs text-[#5a6a7a]">上位 {data.agents.length} 台</span>
+      </div>
+      <p className="text-[11px] text-[#5a6a7a] mb-3">
+        スコアは端末の累積行動リスク（最大値）。件数は「UEBA スコアが付いたアラート数 / その端末の全アラート数」で、
+        振る舞い異常そのものの件数ではありません。
+      </p>
+      {/* 見出し行。件数列に見出しが無かったため「異常の件数」と読まれていた。 */}
+      <div className="flex items-center gap-3 text-[10px] text-[#5a6a7a] pb-1.5 mb-1 border-b border-[#1e2d42]">
+        <span className="w-40 shrink-0">ホスト</span>
+        <span className="w-12 shrink-0">OS</span>
+        <span className="flex-1">累積行動リスク（最大）</span>
+        <span className="w-10 text-right shrink-0">スコア</span>
+        <span className="w-24 text-right shrink-0">UEBA / 全アラート</span>
       </div>
       <div className="space-y-1.5">
         {data.agents.map(a => {
@@ -217,11 +238,21 @@ function AnomalyBoardCard() {
               <span className="w-10 text-right tabular-nums shrink-0" style={{ color: riskColor(score) }}>
                 {pct}%
               </span>
-              <span className="w-14 text-right text-[#5a6a7a] tabular-nums shrink-0">{a.alert_count} 件</span>
+              <span
+                className="w-24 text-right text-[#5a6a7a] tabular-nums shrink-0"
+                title={`UEBA スコア付き ${a.ueba_alert_count} 件 / 直近7日の全アラート ${a.alert_count} 件`}
+              >
+                {a.ueba_alert_count} / {a.alert_count} 件
+              </span>
             </div>
           )
         })}
       </div>
+      {unscored > 0 && (
+        <p className="text-[11px] text-[#5a6a7a] mt-2">
+          由来が記録されていない旧アラート {unscored.toLocaleString()} 件はスコア集計から除外しています（7日で解消）。
+        </p>
+      )}
     </div>
   )
 }
@@ -440,7 +471,7 @@ function VirtualAgentTable({
                   {canWrite && (
                   <button
                     onClick={() => {
-                      if (confirm(`「${agent.hostname}」を削除しますか？この操作は取り消せません。`)) {
+                      if (confirm(`「${agent.hostname}」を一覧から削除しますか？\n\nアラートなどの履歴は保持され、プランの台数から外れます。\n同じ端末が再度接続すると一覧に戻ります。`)) {
                         deleteAgent.mutate(agent.id)
                       }
                     }}
@@ -914,7 +945,7 @@ function EndpointsInner() {
                       {canWrite && (
                       <button
                         onClick={() => {
-                          if (confirm(`「${agent.hostname}」を削除しますか？この操作は取り消せません。`)) {
+                          if (confirm(`「${agent.hostname}」を一覧から削除しますか？\n\nアラートなどの履歴は保持され、プランの台数から外れます。\n同じ端末が再度接続すると一覧に戻ります。`)) {
                             deleteAgent.mutate(agent.id)
                           }
                         }}

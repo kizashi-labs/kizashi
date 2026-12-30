@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/edr-platform/server/internal/metrics"
+	"github.com/edr-platform/server/internal/safego"
 	"io"
 	"log/slog"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/edr-platform/server/internal/store"
+	"github.com/edr-platform/server/internal/urlredact"
 	"github.com/nats-io/nats.go"
 )
 
@@ -24,11 +26,19 @@ import (
 type WebhookNotifier struct {
 	store *store.WebhookStore
 	nc    *nats.Conn
+	// tenantOf は NATS のイベントのテナントを引く（store.EventTenantOf）。
+	// **イベントは同じテナントの送信先にだけ送る。** 以前は有効な送信先全部へ
+	// 全テナントのアラートと端末のオフラインを送っていた（migration 499）。
+	tenantOf func(ctx context.Context, subject string, payload []byte) string
 }
 
 // NewWebhookNotifier creates a WebhookNotifier. Call Start to begin NATS subscriptions.
 func NewWebhookNotifier(webhookStore *store.WebhookStore, nc *nats.Conn) *WebhookNotifier {
-	return &WebhookNotifier{store: webhookStore, nc: nc}
+	n := &WebhookNotifier{store: webhookStore, nc: nc}
+	if webhookStore != nil {
+		n.tenantOf = store.EventTenantOf(webhookStore.Pool())
+	}
+	return n
 }
 
 // Start subscribes to NATS subjects and begins dispatching webhooks.
@@ -40,22 +50,22 @@ func (w *WebhookNotifier) Start(ctx context.Context) {
 	}
 
 	// Subscribe to all alert topics
-	alertSub, err := w.nc.Subscribe("alerts.>", func(msg *nats.Msg) {
+	alertSub, err := w.nc.Subscribe("alerts.>", safego.Callback("notification.nats:alerts.>", func(msg *nats.Msg) {
 		event := w.alertEventType(msg.Subject)
-		w.dispatch(ctx, event, msg.Data)
-	})
+		w.dispatch(ctx, event, msg.Data, w.eventTenant(ctx, msg.Subject, msg.Data))
+	}))
 	if err != nil {
 		slog.Warn("WebhookNotifier: アラートサブスクリプション失敗", "error", err)
 	}
 
 	// Subscribe to agent events (e.g. agent.events.<agentID>.offline)
-	agentSub, err := w.nc.Subscribe("agent.events.>", func(msg *nats.Msg) {
+	agentSub, err := w.nc.Subscribe("agent.events.>", safego.Callback("notification.nats:agent.events.>", func(msg *nats.Msg) {
 		event := w.agentEventType(msg.Subject)
 		if event == "" {
 			return
 		}
-		w.dispatch(ctx, event, msg.Data)
-	})
+		w.dispatch(ctx, event, msg.Data, w.eventTenant(ctx, msg.Subject, msg.Data))
+	}))
 	if err != nil {
 		slog.Warn("WebhookNotifier: エージェントイベントサブスクリプション失敗", "error", err)
 	}
@@ -96,8 +106,44 @@ func (w *WebhookNotifier) agentEventType(subject string) string {
 	return ""
 }
 
-// dispatch looks up matching enabled webhooks and fires each one in its own goroutine.
-func (w *WebhookNotifier) dispatch(ctx context.Context, event string, rawData []byte) {
+// eventTenant resolves the tenant of one NATS event. agent.events.<agentID>.*
+// carries the endpoint in the subject, so that is tried when the payload says
+// nothing. "" means unknown — the default tenant's targets only.
+func (w *WebhookNotifier) eventTenant(ctx context.Context, subject string, payload []byte) string {
+	return resolveEventTenant(ctx, w.tenantOf, subject, payload)
+}
+
+// resolveEventTenant は webhook と SSE ハブ（websocket.go）が共有する
+// テナントの引き方。ペイロードで引けなければ件名から引く:
+//
+//	agent.events.<agentID>.*  件名の端末から
+//	alerts.<alertID>          件名のアラートから。detection の Engine.publishAlert は
+//	                          StoredAlert をタグ無しで送るので、ペイロードの鍵が
+//	                          "ID"・"AgentID"（大文字）で、store.EventTenantOf の
+//	                          "id"・"agent_id" に当たらない（Codex の指摘、#2550）
+//
+// tenantOf が nil か引けなければ ""（不明）。
+func resolveEventTenant(ctx context.Context, tenantOf func(context.Context, string, []byte) string, subject string, payload []byte) string {
+	if tenantOf == nil {
+		return ""
+	}
+	if t := tenantOf(ctx, subject, payload); t != "" {
+		return t
+	}
+	if parts := strings.Split(subject, "."); len(parts) >= 3 && parts[0] == "agent" && parts[1] == "events" {
+		b, _ := json.Marshal(map[string]string{"agent_id": parts[2]})
+		return tenantOf(ctx, subject, b)
+	}
+	if parts := strings.Split(subject, "."); len(parts) == 2 && parts[0] == "alerts" && parts[1] != "" && parts[1] != "new" {
+		b, _ := json.Marshal(map[string]string{"alert_id": parts[1]})
+		return tenantOf(ctx, subject, b)
+	}
+	return ""
+}
+
+// dispatch looks up matching enabled webhooks of the event's tenant and fires
+// each one in its own goroutine.
+func (w *WebhookNotifier) dispatch(ctx context.Context, event string, rawData []byte, tenantID string) {
 	targets, err := w.store.ListEnabledForEvent(ctx, event)
 	if err != nil {
 		metrics.BackgroundFailed("webhook_notifier", err, "WebhookNotifier: ターゲットの取得に失敗しました", "event", event)
@@ -111,8 +157,11 @@ func (w *WebhookNotifier) dispatch(ctx context.Context, event string, rawData []
 	}
 
 	for _, t := range targets {
+		if !store.SameTenant(t.TenantID, tenantID) {
+			continue
+		}
 		t := t // capture
-		go w.deliver(ctx, t, event, payload)
+		safego.Go("notification.WebhookNotifier.deliver", func() { w.deliver(ctx, t, event, payload) })
 	}
 }
 
@@ -246,7 +295,7 @@ func (w *WebhookNotifier) attempt(
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, urlredact.Err(err)
 	}
 	defer func() {
 		// Drain before closing so the connection can be reused. A retry loop
@@ -305,7 +354,7 @@ func DeliverTest(ctx context.Context, target store.WebhookTarget, payload interf
 	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return false, 0, fmt.Errorf("テスト配信に失敗しました: %w", err)
+		return false, 0, fmt.Errorf("テスト配信に失敗しました: %w", urlredact.Err(err))
 	}
 	defer resp.Body.Close()
 

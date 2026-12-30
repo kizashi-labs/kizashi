@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "version": "1.4.60",
+  "created_at": "2026-12-15T00:00:00Z",
+  "notes": "1.4.60 定例\n#2041 入り\nbuild-provenance: commit=0123456789abcdef0123456789abcdef01234567 built_by=release-1460",
+  "artifacts": [
+    {
+      "filename": "edr-agent-linux-amd64",
+      "binary": "agent",
+      "platform": "linux",
+      "arch": "amd64",
+      "variant": "",
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "bytes": 1
+    }
+  ],
+  "signed_by": "tester",
+  "signed_at": "2026-12-15T01:02:03Z"
+}

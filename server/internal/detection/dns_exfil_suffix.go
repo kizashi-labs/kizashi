@@ -44,6 +44,13 @@ var serviceEndpointSuffixes = [][]string{
 	{"table", "core", "windows", "net"},
 	{"storage", "googleapis", "com"},
 	{"r2", "cloudflarestorage", "com"},
+	// ここから下は 2026-12-26 に検証環境で鳴った正規の名前（60 日の実測）。
+	// Windows Update / Edge の配布元。名前の下側も Microsoft が決める。
+	{"dl", "delivery", "mp", "microsoft", "com"},
+	// EC2 が DHCP で配る検索ドメイン。Windows の _ldap._tcp… の後ろに付く。
+	{"*", "ec2-utilities", "amazonaws", "com"},
+	// Azure Front Door。<名前>-<ハッシュ>.<区画>.azurefd.net の区画まで固定。
+	{"*", "azurefd", "net"},
 }
 
 // exfilPayloadLabels returns the labels of q that lie below its suffix — the part
@@ -51,17 +58,36 @@ var serviceEndpointSuffixes = [][]string{
 //
 // Returns nil when the whole name is suffix (there is nothing an attacker chose).
 func exfilPayloadLabels(q string) []string {
+	payload, _ := splitExfilPayload(q)
+	return payload
+}
+
+// splitExfilPayload は payload のラベルと、名前の長さとして数える文字数を返す。
+//
+// 事業者が決める末尾は長さにも数えない。payload から外しても長さに残っていると、
+// 末尾の長さだけで加点される。実測 (2026-12-26、検証サーバ): CloudTrail の保存先
+// aws-cloudtrail-logs-<アカウント>-<8 桁>.s3.ap-northeast-1.amazonaws.com は、
+// バケット名が 41 文字なのに、末尾を足して「52 文字超」になり、毎晩鳴っていた。
+//
+// 外すのは、区切り（ハイフンなど）が混じる名前だけ。英数字ばかりの塊は末尾の下でも
+// 符号化したデータでありうるので、名前全体の長さのまま数える。
+// 知らない末尾でも、これまでどおり名前全体の長さを返す。
+func splitExfilPayload(q string) (payload []string, length int) {
 	labels := strings.Split(q, ".")
 
 	if n := matchServiceSuffix(labels); n > 0 && len(labels) > n {
-		return labels[:len(labels)-n]
+		payload = labels[:len(labels)-n]
+		if hexBase32Ratio(strings.Join(payload, "")) > 0.92 {
+			return payload, len(q)
+		}
+		return payload, len(strings.Join(payload, "."))
 	}
 
 	// Fallback: the original approximation — drop domain + TLD.
 	if len(labels) > 2 {
-		return labels[:len(labels)-2]
+		return labels[:len(labels)-2], len(q)
 	}
-	return nil
+	return nil, len(q)
 }
 
 // matchServiceSuffix returns the label count of the longest matching service

@@ -97,6 +97,39 @@ CREATE OR REPLACE FUNCTION add_retention_policy(regclass, interval,
 CREATE OR REPLACE FUNCTION add_compression_policy(regclass, interval,
   if_not_exists boolean DEFAULT false) RETURNS integer
   LANGUAGE plpgsql AS $$ BEGIN RETURN 0; END $$;
+
+-- **関数だけでは足りません。** マイグレーションは
+-- timescaledb_information の *カタログ* も引きます。無いと
+-- `relation "timescaledb_information.chunks" does not exist` で例外になり、
+-- **それを含む DO ブロック全体がロールバックします。**
+--
+-- 実害があります (2026-09-20 に踏みました)。469 の権限ブロックは
+--
+--     GRANT  ... ON events     TO edr_app;   -- ビューにだけ配る
+--     REVOKE ALL ON events_raw FROM edr_app; -- 実体からは落とす
+--     FOR r IN SELECT ... FROM timescaledb_information.chunks LOOP ...
+--
+-- を 1 つの DO に入れているので、最後の走査で落ちると**手前の GRANT と
+-- REVOKE ごと巻き戻り**、edr_app が events_raw に触れたまま残ります。
+-- internal/store の TestViewProtectedTablesAreActuallyProtected が
+-- 「ビューを迂回できます」と赤くなりますが、**本番と CI には拡張があるので
+-- そちらでは起きません。** 手元だけの偽の赤で、しかも**テナント分離が
+-- 壊れているように見える**という、いちばん誤解を招く形で出ます。
+--
+-- 空で返します。ハイパーテーブルが 1 つも無い DB として振る舞うので、
+-- chunk への明示的な GRANT / REVOKE は 0 回まわり、実体そのものへの
+-- 1 発は効きます。**ここで足りるのは、それが分割されていないからです。**
+CREATE SCHEMA IF NOT EXISTS timescaledb_information;
+CREATE OR REPLACE VIEW timescaledb_information.chunks AS
+  SELECT NULL::name AS hypertable_schema, NULL::name AS hypertable_name,
+         NULL::name AS chunk_schema,      NULL::name AS chunk_name
+  WHERE false;
+CREATE OR REPLACE VIEW timescaledb_information.hypertables AS
+  SELECT NULL::name AS hypertable_schema, NULL::name AS hypertable_name
+  WHERE false;
+CREATE OR REPLACE VIEW timescaledb_information.continuous_aggregates AS
+  SELECT NULL::name AS view_schema, NULL::name AS view_name
+  WHERE false;
 SQL
 
   local tmp applied=0 failed=0
@@ -123,11 +156,25 @@ PY
   # **ここが肝心です。** スキーマ契約のゲートは、DB がマイグレーションより
   # 遅れていると自分から中断します（差分をコードの欠陥として報告しないため）。
   # 遅れたまま「緑」を受け取らないよう、ここでも数えます。
+  #
+  # **pg_tables では数えられません。** マイグレーション 469/470 が events と
+  # network_connections を *_raw に改名し、同名の**ビュー**を被せています
+  # （テナントで絞るため。RLS を選べなかった理由は 468 のヘッダに実測付き）。
+  # pg_tables はビューを返さないので、**スキーマは完全なのに 2 件不足と読み、
+  # 「検査は当てにできません」を出していました。**
+  #
+  # これは黙って緑を配るより性質が悪い側の誤報です —— 使える手元のゲートを
+  # 「当てにならない」と言って捨てさせるので、CI が止まっている間に効きます
+  # (2026-09-20 に実際にそうなりました)。名前で引ける実体があるかを問うので
+  # あって、それがテーブルかビューかはここの関心ではありません。
   local missing
   missing=$(psql "$URL" -tAc "SELECT count(*) FROM (VALUES ('alerts'),('agents'),
     ('rules'),('users'),('tenants'),('tenant_encryption_keys'),('events'),
     ('network_connections')) AS t(n)
-    WHERE n NOT IN (SELECT tablename FROM pg_tables WHERE schemaname='public')")
+    WHERE NOT EXISTS (
+      SELECT 1 FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace
+      WHERE ns.nspname = 'public' AND c.relname = t.n
+        AND c.relkind IN ('r','p','v','m','f'))")
   if [ "$missing" != "0" ]; then
     say "!! 主要テーブルが $missing 件足りません。検査は当てにできません"
     return 1

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	v1 "github.com/edr-platform/proto/agent/v1"
 )
@@ -50,5 +51,52 @@ func TestBuildRemoteThreadEvent(t *testing.T) {
 	}
 	if !strings.Contains(p.SourceImage, "evil.exe") || !strings.HasSuffix(p.TargetImage, `svchost.exe`) {
 		t.Errorf("images not preserved: %+v", p)
+	}
+}
+
+// 齢は、分かったときだけ載る。**0 を書かない** —— `target_process_age_ms: 0` は
+// 「起動と同時」を意味してしまい、「分からない」と区別できなくなる。
+func TestRemoteThreadPayloadOmitsUnknownAge(t *testing.T) {
+	batch := BuildRemoteThreadEvent("agent-1", RemoteThreadPayload(
+		100, `C:\Users\u\beacon.exe`, 200, `C:\Windows\System32\svchost.exe`))
+	if batch == nil {
+		t.Fatal("イベントが作れません")
+	}
+	id := batch.Events[0].GetId()
+	if strings.Contains(id, "target_process_age_ms") {
+		t.Errorf("齢が分からないのに項目が出ています: %s", id)
+	}
+
+	batch = BuildRemoteThreadEvent("agent-1", RemoteThreadPayload(
+		100, `C:\Users\u\beacon.exe`, 200, `C:\Windows\System32\svchost.exe`).
+		WithTargetProcessAge(1500*time.Millisecond))
+	if batch == nil {
+		t.Fatal("イベントが作れません")
+	}
+	id = batch.Events[0].GetId()
+	if !strings.Contains(id, `"target_process_age_ms":1500`) {
+		t.Errorf("齢が載っていません: %s", id)
+	}
+
+	// 負の齢（時計のずれ）は載せない。
+	batch = BuildRemoteThreadEvent("agent-1", RemoteThreadPayload(
+		100, `C:\Users\u\beacon.exe`, 200, `C:\Windows\System32\svchost.exe`).
+		WithTargetProcessAge(-time.Second))
+	if batch == nil {
+		t.Fatal("イベントが作れません")
+	}
+	if strings.Contains(batch.Events[0].GetId(), "target_process_age_ms") {
+		t.Errorf("負の齢が載っています: %s", batch.Events[0].GetId())
+	}
+
+	// 起動と同時（0）は、分かった事実なので載る。
+	batch = BuildRemoteThreadEvent("agent-1", RemoteThreadPayload(
+		100, `C:\Users\u\beacon.exe`, 200, `C:\Windows\System32\svchost.exe`).
+		WithTargetProcessAge(0))
+	if batch == nil {
+		t.Fatal("イベントが作れません")
+	}
+	if !strings.Contains(batch.Events[0].GetId(), `"target_process_age_ms":0`) {
+		t.Errorf("0 ミリ秒が載っていません: %s", batch.Events[0].GetId())
 	}
 }

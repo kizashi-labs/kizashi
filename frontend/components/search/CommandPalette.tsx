@@ -7,7 +7,8 @@ import {
   Loader2, LayoutDashboard, AlertOctagon, FileText,
   CornerDownLeft, Crosshair, Archive, Fingerprint, Trash2,
 } from 'lucide-react'
-import { apiFetch } from '@/lib/api'
+import { apiFetchList } from '@/lib/api'
+import { inEdition } from '@/lib/edition'
 import { getSeverityColor, getSeverityLabel } from '@/components/ui/badges'
 
 // ── Types ───────────────────────────────────────────────────────
@@ -165,10 +166,10 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
   // ── Load recent alerts for initial state ─────────────────────
   useEffect(() => {
     if (!isOpen) return
-    apiFetch<{ alerts?: AlertResult[]; items?: AlertResult[] }>(
-      '/api/v1/alerts?limit=5&sort=created_at&order=desc'
-    )
-      .then(data => setRecentAlerts(data.alerts ?? data.items ?? []))
+    // 一覧は新しい順で返る（sort/order は受けない）。件数は per_page。
+    // 包みは `data` なので apiFetchList で開く（以前は alerts/items を読み、常に空だった）。
+    apiFetchList<AlertResult>('/api/v1/alerts?per_page=5')
+      .then(setRecentAlerts)
       .catch(() => setRecentAlerts([]))
   }, [isOpen])
 
@@ -182,21 +183,13 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
     try {
       const qs = encodeURIComponent(q)
       const [alertsData, agentsData, incidentsData, rulesData, iocData] = await Promise.allSettled([
-        apiFetch<{ alerts?: AlertResult[]; items?: AlertResult[] }>(
-          `/api/v1/alerts?search=${qs}&limit=5`
-        ),
-        apiFetch<{ agents?: AgentResult[]; items?: AgentResult[] }>(
-          `/api/v1/agents?search=${qs}&limit=5`
-        ),
-        apiFetch<{ incidents?: IncidentResult[]; items?: IncidentResult[] }>(
-          `/api/v1/incidents?search=${qs}&limit=5`
-        ),
-        apiFetch<{ rules?: RuleResult[]; items?: RuleResult[] }>(
-          `/api/v1/rules?search=${qs}&limit=5`
-        ),
-        apiFetch<{ iocs?: IOCResult[]; items?: IOCResult[] }>(
-          `/api/v1/ioc?search=${qs}&limit=5`
-        ),
+        // 件数はどれも per_page（limit を読むのは agents だけで、他は黙って
+        // 既定の 20 件を返していた）。包みの名前はまちまちなので apiFetchList で開く。
+        apiFetchList<AlertResult>(`/api/v1/alerts?search=${qs}&per_page=5`),
+        apiFetchList<AgentResult>(`/api/v1/agents?search=${qs}&per_page=5`),
+        !inEdition('incidents') ? [] : apiFetchList<IncidentResult>(`/api/v1/incidents?search=${qs}&per_page=5`),
+        !inEdition('rules') ? [] : apiFetchList<RuleResult>(`/api/v1/rules?search=${qs}&per_page=5`),
+        !inEdition('ioc') ? [] : apiFetchList<IOCResult>(`/api/v1/ioc?search=${qs}&per_page=5`),
       ])
 
       const flat: FlatResult[] = []
@@ -222,7 +215,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
         }))
 
       if (alertsData.status === 'fulfilled') {
-        const items = alertsData.value.alerts ?? alertsData.value.items ?? []
+        const items = alertsData.value
         items.forEach(a =>
           flat.push({
             kind: 'alert',
@@ -237,7 +230,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
       }
 
       if (agentsData.status === 'fulfilled') {
-        const items = agentsData.value.agents ?? agentsData.value.items ?? []
+        const items = agentsData.value
         items.forEach(a =>
           flat.push({
             kind: 'agent',
@@ -251,7 +244,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
       }
 
       if (incidentsData.status === 'fulfilled') {
-        const items = incidentsData.value.incidents ?? incidentsData.value.items ?? []
+        const items = incidentsData.value
         items.forEach(i =>
           flat.push({
             kind: 'incident',
@@ -265,7 +258,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
       }
 
       if (rulesData.status === 'fulfilled') {
-        const items = rulesData.value.rules ?? rulesData.value.items ?? []
+        const items = rulesData.value
         items.forEach(r =>
           flat.push({
             kind: 'rule',
@@ -278,7 +271,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
       }
 
       if (iocData.status === 'fulfilled') {
-        const items = iocData.value.iocs ?? iocData.value.items ?? []
+        const items = iocData.value
         items.forEach(i =>
           flat.push({
             kind: 'ioc',

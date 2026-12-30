@@ -44,49 +44,8 @@ func TestLookup_InvalidIP_ReturnsUnknown(t *testing.T) {
 	}
 }
 
-// skipIfNoNetwork は ip-api.com へのアクセスが不可能な環境でテストをスキップする
-func skipIfNoNetwork(t *testing.T, loc *Location) {
-	t.Helper()
-	if loc.CountryCode == "XX" {
-		t.Skip("ネットワーク不可 (ip-api.com へアクセスできません)")
-	}
-}
-
-func TestLookup_PublicIP_APNIC_ReturnsCountry(t *testing.T) {
-	l := NewLocator()
-	loc := l.Lookup("1.2.3.4") // APNIC address block — must return a real country
-	skipIfNoNetwork(t, loc)
-	if loc.CountryCode == "XX" || loc.CountryCode == "INT" {
-		t.Errorf("パブリックIP 1.2.3.4: 有効な CountryCode が期待されますが got %q", loc.CountryCode)
-	}
-}
-
-func TestLookup_PublicIP_RIPE_ReturnsCountry(t *testing.T) {
-	l := NewLocator()
-	loc := l.Lookup("31.0.0.1") // RIPE-allocated block — must return a real country
-	skipIfNoNetwork(t, loc)
-	if loc.CountryCode == "XX" || loc.CountryCode == "INT" {
-		t.Errorf("パブリックIP 31.0.0.1: 有効な CountryCode が期待されますが got %q", loc.CountryCode)
-	}
-}
-
-func TestLookup_PublicIP_EU_ReturnsCountry(t *testing.T) {
-	l := NewLocator()
-	loc := l.Lookup("80.0.0.1") // RIPE/EU 割当ブロック — 実在の国コードを返すはず
-	skipIfNoNetwork(t, loc)     // Lookup は ip-api.com 依存。オフラインでは XX を返すためスキップ
-	if loc.CountryCode == "XX" || loc.CountryCode == "INT" {
-		t.Errorf("パブリックIP 80.0.0.1: 有効な CountryCode が期待されますが got %q", loc.CountryCode)
-	}
-}
-
-func TestLookup_PublicIP_GoogleDNS_ReturnsUS(t *testing.T) {
-	l := NewLocator()
-	loc := l.Lookup("8.8.8.8") // Google Public DNS — ip-api.com は US を返す
-	skipIfNoNetwork(t, loc)    // オフラインでは XX を返すためスキップ
-	if loc.CountryCode != "US" {
-		t.Errorf("8.8.8.8: CountryCode got %q, want US", loc.CountryCode)
-	}
-}
+// 公開 IP の国の引き方は provider_test.go（偽の引き先で、ネットワークに依存しない）。
+// 以前はここで本物の ip-api.com を引き、届かない環境では SKIP していた。
 
 func TestLookup_ReturnsIPField(t *testing.T) {
 	l := NewLocator()

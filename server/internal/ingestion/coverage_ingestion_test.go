@@ -7,6 +7,8 @@ import (
 	"time"
 
 	v1 "github.com/edr-platform/proto/agent/v1"
+	"github.com/edr-platform/server/internal/store"
+	"github.com/edr-platform/server/internal/store/dbtest"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
 	"google.golang.org/grpc/credentials/insecure"
@@ -32,21 +34,60 @@ func (covStubStore) UpdateTelemetryMode(ctx context.Context, agentID, mode, deta
 func (covStubStore) UpdateMetrics(ctx context.Context, agentID string, cpu, memMB, totalMB *float64) error {
 	return nil
 }
+func (covStubStore) UpdateRuleBundleVersion(ctx context.Context, agentID, version string) error {
+	return nil
+}
+func (covStubStore) UpdateSelfMemory(ctx context.Context, agentID string, m *store.AgentSelfMemory) error {
+	return nil
+}
 func (covStubStore) ResolveAgentOfflineAlerts(ctx context.Context, agentID string) error { return nil }
 func (covStubStore) GetAgentByID(ctx context.Context, id string) (*AgentRecord, error) {
 	return &AgentRecord{ID: id, Hostname: "cov-host"}, nil
 }
-func (covStubStore) SignCSR(ctx context.Context, enrollToken, agentID, csr string) (string, string, error) {
-	return "dummy-signed-cert", "dummy-ca-cert", nil
+func (covStubStore) SignCSR(ctx context.Context, enrollToken, proposedAgentID, csr string, _ store.RenewalProof) (string, string, string, error) {
+	return "dummy-signed-cert", "dummy-ca-cert", proposedAgentID, nil
+}
+func (covStubStore) RotateAgentRESTToken(ctx context.Context, agentID string) (string, error) {
+	return "", nil
+}
+func (covStubStore) IssueAgentRESTTokenIfAbsent(ctx context.Context, agentID string) (string, error) {
+	return "", nil
 }
 func (covStubStore) UpdateCertExpiry(ctx context.Context, agentID string, notAfter time.Time) error {
+	return nil
+}
+func (covStubStore) VerifyEnrollmentToken(ctx context.Context, token, _ string) error { return nil }
+func (covStubStore) ClaimAgentCert(ctx context.Context, agentID, keyHash, hostname, osType string) (bool, error) {
+	return true, nil
+}
+func (covStubStore) RecordCertKey(ctx context.Context, agentID, keyHash string) error { return nil }
+
+// 指紋の照合はこのスタブでは行わない（cert_pin_test.go が専用のスタブで見る）。
+// 記録済みの指紋を返さないと requireClientCert=true の経路が通らなくなるので、
+// 「行はあるが記録なし・期限なし」を返す。
+func (covStubStore) AgentCertPins(ctx context.Context, agentID string) (AgentCertPin, bool, error) {
+	return AgentCertPin{}, true, nil
+}
+func (covStubStore) PinAgentCertKey(ctx context.Context, agentID, keyHash string) (bool, error) {
+	return true, nil
+}
+func (covStubStore) ClearPrevCertKey(ctx context.Context, agentID string) error { return nil }
+func (covStubStore) ReleaseAgentCertClaim(ctx context.Context, agentID, keyHash string, rowWasNew bool) error {
 	return nil
 }
 
 type covStubDispatcher struct{}
 
 func (covStubDispatcher) Enqueue(agentID string, cmd *Command) error { return nil }
-func (covStubDispatcher) Dequeue(agentID string) ([]*Command, error) { return nil, nil }
+func (covStubDispatcher) Due(string) bool                            { return false }
+func (covStubDispatcher) Claim(context.Context, string) ([]*Command, error) {
+	return nil, nil
+}
+func (covStubDispatcher) Hold(context.Context, string, *Command) (bool, error) { return true, nil }
+func (covStubDispatcher) Sent(context.Context, string, *Command) error         { return nil }
+func (covStubDispatcher) Release(context.Context, string, []*Command)          {}
+func (covStubDispatcher) Discard(context.Context, string, *Command, string)    {}
+func (covStubDispatcher) Acked(context.Context, string, string)                {}
 
 // covServer wires a real DB pool + real NATS (for JetStream) into NewServer,
 // skipping when either dependency is unavailable so pure-logic runs stay green.
@@ -57,7 +98,7 @@ func covServer(t *testing.T) (*Server, *pgxpool.Pool) {
 	if url == "" {
 		t.Skip("TEST_DATABASE_URL not set - skipping ingestion coverage tests")
 	}
-	pool, err := pgxpool.New(context.Background(), url)
+	pool, err := dbtest.NewSystemPool(context.Background(), url)
 	if err != nil {
 		t.Fatalf("pool: %v", err)
 	}
@@ -149,7 +190,7 @@ func TestCovIngestRPCs(t *testing.T) {
 		OsVersion:       "6.1.0",
 		AgentVersion:    "1.2.3",
 		IpAddresses:     []string{"10.0.0.6"},
-		Csr:             "-----BEGIN CERTIFICATE REQUEST-----\nMII...\n-----END CERTIFICATE REQUEST-----",
+		Csr:             testCSR(t),
 	})
 	if err != nil {
 		t.Fatalf("Enroll: %v", err)
@@ -184,7 +225,7 @@ func TestCovIngestRPCs(t *testing.T) {
 			},
 		},
 	}
-	srv.publishEventBatch(ctx, agentID, batch)
+	_ = srv.publishEventBatch(ctx, agentID, batch, false)
 
 	// Confirm at least one event landed in the DB for the seeded agent.
 	var count int

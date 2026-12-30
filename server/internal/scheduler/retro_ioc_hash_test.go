@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/edr-platform/server/internal/store/dbtest"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -35,7 +36,7 @@ func retroPool(t *testing.T) *pgxpool.Pool {
 	if dsn == "" {
 		t.Skip("TEST_DATABASE_URL not set - skipping DB integration tests")
 	}
-	pool, err := pgxpool.New(context.Background(), dsn)
+	pool, err := dbtest.NewSystemPool(context.Background(), dsn)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
@@ -74,6 +75,9 @@ func seedEvent(t *testing.T, pool *pgxpool.Pool, agentID, eventType, raw string)
 		agentID, eventType, raw); err != nil {
 		t.Fatalf("seed %s event: %v", eventType, err)
 	}
+	// hunt() は先に事前集計（migration 619）を引く。更新を定期ジョブに任せると、
+	// ジョブが走った後に入れたイベントが「まだ集計に無い」扱いになり、結果が揺れる。
+	refreshIOCValues(t, pool)
 }
 
 // A hash IOC must match a process event that already happened.
@@ -158,7 +162,7 @@ func TestTheLoaderRoutesEachTypeToItsBucket(t *testing.T) {
 		}
 	})
 
-	ips, domains, hashes, _ := h.loadNewIOCs(ctx, time.Now().Add(-time.Hour))
+	ips, domains, hashes, _ := h.loadNewIOCs(ctx, iocsAfter(time.Now().Add(-time.Hour)))
 
 	if _, ok := hashes[seeded["hash"]]; !ok {
 		t.Error("hash が読み込まれていません")
@@ -400,7 +404,7 @@ func TestAMinimallyPopulatedIOCIsStillHunted(t *testing.T) {
 	seedIOC(t, pool, iocSeed{typ: "domain", value: "vocab-manual.example",
 		severity: 9, isActive: true, ageSeconds: 10})
 
-	_, domains, _, _ := h.loadNewIOCs(context.Background(), time.Now().Add(-time.Hour))
+	_, domains, _, _ := h.loadNewIOCs(context.Background(), iocsAfter(time.Now().Add(-time.Hour)))
 	if _, ok := domains["vocab-manual.example"]; !ok {
 		t.Error("最小限の列しか持たない指標が読み込まれていません。" +
 			"手動追加・TAXII・STIX 経由の指標はすべてこの形です")
@@ -423,7 +427,7 @@ func TestOneOddIOCDoesNotAbortTheBatch(t *testing.T) {
 	seedIOC(t, pool, iocSeed{typ: "ip", value: "198.51.100.99",
 		severity: 5, isActive: true, ageSeconds: 10})
 
-	ips, domains, _, _ := h.loadNewIOCs(context.Background(), time.Now().Add(-time.Hour))
+	ips, domains, _, _ := h.loadNewIOCs(context.Background(), iocsAfter(time.Now().Add(-time.Hour)))
 	if _, ok := domains["vocab-good.example"]; !ok {
 		t.Error("先行する1件の不正な行でバッチ全体が打ち切られています")
 	}
@@ -440,7 +444,7 @@ func TestADeactivatedIOCIsNotHunted(t *testing.T) {
 	seedIOC(t, pool, iocSeed{typ: "domain", value: "vocab-off.example",
 		severity: 9, isActive: false, ageSeconds: 10})
 
-	_, domains, _, _ := h.loadNewIOCs(context.Background(), time.Now().Add(-time.Hour))
+	_, domains, _, _ := h.loadNewIOCs(context.Background(), iocsAfter(time.Now().Add(-time.Hour)))
 	if _, ok := domains["vocab-off.example"]; ok {
 		t.Error("無効化した指標が依然として遡及照合の対象です。" +
 			"APIの無効化は is_active を落としますが、ここは enabled を見ていました")
@@ -457,7 +461,7 @@ func TestIsActiveIsWhatDecidesWhichIOCsAreHunted(t *testing.T) {
 	seedIOC(t, pool, iocSeed{typ: "domain", value: "vocab-inactive.example",
 		severity: 5, isActive: false, ageSeconds: 10})
 
-	_, domains, _, _ := h.loadNewIOCs(context.Background(), time.Now().Add(-time.Hour))
+	_, domains, _, _ := h.loadNewIOCs(context.Background(), iocsAfter(time.Now().Add(-time.Hour)))
 	if _, ok := domains["vocab-active.example"]; !ok {
 		t.Error("is_active=true の指標が読み込まれていません")
 	}
@@ -474,7 +478,7 @@ func TestTheAlertSeverityComesFromTheIOCsSeverity(t *testing.T) {
 	seedIOC(t, pool, iocSeed{typ: "domain", value: "vocab-critical.example",
 		severity: 9, isActive: true, ageSeconds: 10})
 
-	_, domains, _, _ := h.loadNewIOCs(context.Background(), time.Now().Add(-time.Hour))
+	_, domains, _, _ := h.loadNewIOCs(context.Background(), iocsAfter(time.Now().Add(-time.Hour)))
 	got, ok := domains["vocab-critical.example"]
 	if !ok {
 		t.Fatal("指標が読み込まれていません")
@@ -521,7 +525,7 @@ func TestTheLoaderFoldsDomainAndHashKeys(t *testing.T) {
 	seedIOC(t, pool, iocSeed{typ: "ip", value: "2001:DB8::5",
 		severity: 5, isActive: true, ageSeconds: 10})
 
-	ips, domains, hashes, _ := h.loadNewIOCs(context.Background(), time.Now().Add(-time.Hour))
+	ips, domains, hashes, _ := h.loadNewIOCs(context.Background(), iocsAfter(time.Now().Add(-time.Hour)))
 
 	if _, ok := domains["vocab-upper.example"]; !ok {
 		t.Errorf("大文字のドメイン指標が小文字化されていません: %v", keysOf(domains))

@@ -2,6 +2,7 @@
 
 import { createContext, useContext, useEffect, useState, ReactNode } from 'react'
 import { useRouter } from 'next/navigation'
+import { TOKEN_REISSUED_EVENT } from '@/lib/api'
 
 interface AuthUser {
   id: string
@@ -41,6 +42,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     }
     setIsLoading(false)
+  }, [])
+
+  // パスワードを変えた後に差し替えたトークンを、この文脈にも反映する
+  // （adoptReissuedToken。リアルタイム通知の接続はこの token を使う）。
+  useEffect(() => {
+    const onReissued = (e: Event) => {
+      const t = (e as CustomEvent<string>).detail
+      if (typeof t === 'string' && t !== '') setToken(t)
+    }
+    window.addEventListener(TOKEN_REISSUED_EVENT, onReissued)
+    return () => window.removeEventListener(TOKEN_REISSUED_EVENT, onReissued)
   }, [])
 
   const login = async (username: string, password: string): Promise<{ mfaRequired: boolean; preAuthToken?: string }> => {
@@ -86,7 +98,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setUser(data.user)
     }
     setToken(data.token)
-    router.push('/dashboard')
+    // パスワードの段と同じく、変更を求められていればそちらへ（期限切れ・管理者の要求）。
+    if (data.must_change_password || data.user?.must_change_password) {
+      router.push('/change-password')
+    } else {
+      router.push('/dashboard')
+    }
   }
 
   const logout = async () => {
@@ -119,6 +136,17 @@ export function useAuth() {
   const ctx = useContext(AuthContext)
   if (!ctx) throw new Error('useAuth must be used within AuthProvider')
   return ctx
+}
+
+/**
+ * 管理者か（サーバの adminMiddleware と同じ判定）。IOC の書き込みは管理者に開いていて、
+ * 書き先はサーバが決める —— 運用者なら全テナント共有、テナントの管理者なら自テナント
+ * （段階 1、migration 564）。共有の検知ルールなど運用者だけの書き込みには
+ * usePlatformOperator を使う。
+ */
+export function useIsAdmin(): boolean {
+  const { user } = useAuth()
+  return user?.role === 'admin'
 }
 
 /** Returns true when the current user may perform write operations (non-viewer). */

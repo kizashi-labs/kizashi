@@ -5,7 +5,6 @@
   server/internal/store/users.go
   server/internal/webhooks/dispatcher.go
   server/internal/store/live_response.go
-  server/internal/api/handlers/bas_handler.go
   server/internal/tick/background_failed_test.go
   server/internal/tick/scan_honesty_test.go
   server/internal/api/handlers/discarded_write_test.go
@@ -24,7 +23,6 @@
     engine.go       抑制ルールのヒット数（**「効いていないルール」を
                     見つけるための数**）
     live_response   期限切れセッションの一括処理
-    bas_handler     201 を返したあとの実行完了（**pending のまま残ります**）
 
 ## 見つかったもの
 
@@ -49,10 +47,12 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from mutate import Harness  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _anchors import raise_ceiling  # noqa: E402
+
 US = 'server/internal/store/users.go'
 WD = 'server/internal/webhooks/dispatcher.go'
 LR = 'server/internal/store/live_response.go'
-BH = 'server/internal/api/handlers/bas_handler.go'
 BF = 'server/internal/tick/background_failed_test.go'
 SH = 'server/internal/tick/scan_honesty_test.go'
 DW = 'server/internal/api/handlers/discarded_write_test.go'
@@ -60,8 +60,8 @@ DW = 'server/internal/api/handlers/discarded_write_test.go'
 CASES = [
     # ── 元の実装に戻す ───────────────────────────────────────────────────
     (US, '\t\t\tvar err error\n'
-         '\t\t\tif newCount >= maxFailedLogins {\n'
-         '\t\t\t\tlockUntil := time.Now().Add(loginLockDuration)\n'
+         '\t\t\tif newCount >= attempts {\n'
+         '\t\t\t\tlockUntil := time.Now().Add(lockFor)\n'
          '\t\t\t\t_, err = s.pool.Exec(context.Background(),\n'
          '\t\t\t\t\t`UPDATE users SET failed_login_count = $1, locked_until = $2 WHERE id = $3`,\n'
          '\t\t\t\t\tnewCount, lockUntil, u.ID)\n'
@@ -73,8 +73,8 @@ CASES = [
          '\t\t\t\tmetrics.BackgroundFailed("login_lockout", err,\n'
          '\t\t\t\t\t"ログイン失敗回数を記録できませんでした。ロックアウトが効きません",\n'
          '\t\t\t\t\t"user_id", u.ID, "count", newCount)\n\t\t\t}\n',
-         '\t\t\tif newCount >= maxFailedLogins {\n'
-         '\t\t\t\tlockUntil := time.Now().Add(loginLockDuration)\n'
+         '\t\t\tif newCount >= attempts {\n'
+         '\t\t\t\tlockUntil := time.Now().Add(lockFor)\n'
          '\t\t\t\t_, _ = s.pool.Exec(context.Background(),\n'
          '\t\t\t\t\t`UPDATE users SET failed_login_count = $1, locked_until = $2 WHERE id = $3`,\n'
          '\t\t\t\t\tnewCount, lockUntil, u.ID)\n'
@@ -86,25 +86,6 @@ CASES = [
      '**ロックアウトの計数**が黙って捨てられる（元の実装。総当たりに'
      '対する防御が、効いていないことに気づけません）'),
 
-    (BH, """\tif _, err := h.pool.Exec(ctx,
-\t\t`UPDATE bas_runs SET status='completed', started_at=$2, completed_at=$2,
-\t\t  detection_rate=0, prevention_rate=0,
-\t\t  steps_total=0, steps_detected=0, steps_prevented=0
-\t\t WHERE id=$1`,
-\t\trunID, now); err != nil {
-\t\tmetrics.BackgroundFailed("bas_run", err,
-\t\t\t"BAS 実行の完了を記録できませんでした。この実行は pending のまま残ります",
-\t\t\t"run_id", runID)
-\t}""",
-         """\t_, _ = h.pool.Exec(ctx,
-\t\t`UPDATE bas_runs SET status='completed', started_at=$2, completed_at=$2,
-\t\t  detection_rate=0, prevention_rate=0,
-\t\t  steps_total=0, steps_detected=0, steps_prevented=0
-\t\t WHERE id=$1`,
-\t\trunID, now)
-\t_ = metrics.BackgroundFailed""",
-     'BAS の実行完了が黙って捨てられる（**元の実装。pending のまま'
-     '残ります**）'),
     (LR, """\tif _, err := s.pool.Exec(ctx, `
 \t\tUPDATE live_response_sessions
 \t\tSET status = 'expired', closed_at = NOW()
@@ -128,8 +109,8 @@ CASES = [
     (BF, '\tcase catStartup, catPerReq, catPerEvent, catReturns, catMechanism, catUntracked:',
          '\tcase catStartup, catPerReq, catPerEvent, catReturns, catMechanism, catUntracked, "":',
      '空の分類を通す（**分類しなくても緑になります**）'),
-    (BF, '\tbackgroundFailedCount = 83', '\tbackgroundFailedCount = 100',
-     '件数を留めなくなる'),
+    raise_ceiling(BF, 'backgroundFailedCount', 500)
+    + (     '件数を留めなくなる',),
     (BF, '\tcatUntracked: 0,', '\tcatUntracked: 5,',
      '`未追跡` の 0 を留めなくなる（**包んでいない周期処理があっても'
      '通ります**）'),

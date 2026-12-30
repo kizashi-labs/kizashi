@@ -31,5 +31,31 @@ process_monitoring = true
 network_monitoring = true
 file_monitoring    = true
 
+# ファイル完全性監視。**ここが無い間、このパッケージで入れた端末では
+# FIM が動いていませんでした** —— defaultConfig() に FIM の既定値が無く、
+# FIM_ENABLED を設定する配布物も無かったためです（実測 2026-10-07）。
+# 既定値はコードにも入れましたが、logging.file と同じ理由で明記します。
+[fim]
+enabled      = true
+interval_sec = 60
+
 [logging]
 level = "info"
+# 空欄でも、エージェントは既定値 /var/log/edr/agent.log（postinstall が作って
+# 所有権を渡す場所）に書きます。それでも明示しておくのは、**生成された設定を
+# 読んだ運用者に置き場所が見えるようにするため**です。既定値はコードの中にしか
+# 無く、設定ファイルからは辿れません。
+# `file = ""` と書くとファイルには書かなくなります（エージェントは起動時に警告します）。
+file        = "/var/log/edr/agent.log"
+max_size_mb = 50
+max_backups = 3
+
+# 隔離した検体と、サーバに送れなかったイベントの退避先。
+# **書かないとファイルシステム直下になります** —— `cmd/agent/main.go` は
+# `dir + "/buffer"` と連結するので、空文字だと `/buffer` です。
+# config.DefaultQuarantineDir が同じ値で救いますが、既定値はコードの中にしか
+# 無く設定ファイルからは辿れないので、logging.file と同じ理由で明記します。
+# この場所は edr-watchdog.service の ReadWritePaths に並んでおり、postinstall が
+# 作ります。**変えるときは unit と postinstall も一緒に動かしてください。**
+[quarantine]
+dir = "/var/quarantine/edr"

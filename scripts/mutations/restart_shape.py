@@ -7,7 +7,6 @@
   server/internal/store/alerts.go
   server/internal/reports/scheduler.go
   server/internal/threatintel/feed.go
-  server/internal/agentconfig/profile.go
   server/internal/api/handlers/auth_handler.go
   server/internal/api/handlers/discarded_write_test.go
 
@@ -17,9 +16,11 @@
     DB を先に、記憶を後に   reports/scheduler ×3、threatintel/feed ×2
                             （記憶から先に消すと、消えたように見えて
                             **次の再起動で戻ります**）
-    同じ transaction に      agentconfig/profile ×2（既定の一意性）、
-                            store/alerts（MTTR の履歴）
+    同じ transaction に      store/alerts（MTTR の履歴）
                             —— 片方だけ効いた状態を残さないため
+                            ★ agentconfig/profile ×2（既定の一意性）も
+                            この形だったが、**2026-11-30 に機能ごと畳んだ
+                            ので変異も外した**（台帳 P5-43）
     失敗を答えにする         store/postgres ×2（絞り込めない接続を配らない）、
                             store/users（消費できない復旧コードを通さない）
 
@@ -29,7 +30,7 @@ Skip するので、走らせても「壊せなかった」ではなく「試し
 
 置いていない変異:
 
-  `agentconfig` と `alerts` の transaction を潰す変異は、**DB 無しでは
+  `alerts` の transaction を潰す変異は、**DB 無しでは
   殺せません**（`Begin` を `pool` に戻すだけでは、通る木で同じに動きます）。
   件数を留める `discardedWritesTotal` が、`_, _ =` に戻す方向は捕まえます。
 
@@ -49,7 +50,6 @@ US = 'server/internal/store/users.go'
 AL = 'server/internal/store/alerts.go'
 RS = 'server/internal/reports/scheduler.go'
 TF = 'server/internal/threatintel/feed.go'
-AC = 'server/internal/agentconfig/profile.go'
 AH = 'server/internal/api/handlers/auth_handler.go'
 W = 'server/internal/api/handlers/discarded_write_test.go'
 SE = 'server/internal/api/handlers/discarded_store_error_test.go'
@@ -105,18 +105,23 @@ DB_CASES = [
 
 # ── DB が無くても走るもの（件数で捕まえます） ────────────────────────────────
 COUNT_CASES = [
-    (RS, '\t\tif _, err := s.pool.Exec(ctx, `DELETE FROM scheduled_reports WHERE id = $1`, id); err != nil {\n'
+    (RS, '\t\tif _, err := s.pool.Exec(ctx,\n'
+         '\t\t\t`DELETE FROM scheduled_reports WHERE id = $1 AND tenant_id = $2::uuid`, id, tenantID); err != nil {\n'
          '\t\t\treturn fmt.Errorf("スケジュールを削除できませんでした（再起動で戻ります）: %w", err)\n\t\t}',
-         '\t\t_, _ = s.pool.Exec(ctx, `DELETE FROM scheduled_reports WHERE id = $1`, id)',
+         '\t\t_, _ = s.pool.Exec(ctx,\n'
+         '\t\t\t`DELETE FROM scheduled_reports WHERE id = $1 AND tenant_id = $2::uuid`, id, tenantID)',
      '定期レポートの削除が黙って捨てられる（**元の実装。消したはずの'
      'レポートが再起動でまた配信されます**）'),
-    (RS, '\t\tif _, err := s.pool.Exec(ctx,\n'
-         '\t\t\t`UPDATE scheduled_reports SET enabled=$2, updated_at=NOW() WHERE id=$1`,\n'
-         '\t\t\tid, enabled); err != nil {\n'
-         '\t\t\treturn fmt.Errorf("スケジュールの有効・無効を切り替えられませんでした（再起動で戻ります）: %w", err)\n\t\t}',
+    (RS, '\t\ttag, err := s.pool.Exec(ctx,\n'
+         '\t\t\t`UPDATE scheduled_reports SET enabled=$2, updated_at=NOW() WHERE id=$1 AND tenant_id = $3::uuid`,\n'
+         '\t\t\tid, enabled, tenantID)\n'
+         '\t\tif err != nil {\n'
+         '\t\t\treturn fmt.Errorf("スケジュールの有効・無効を切り替えられませんでした（再起動で戻ります）: %w", err)\n\t\t}\n'
+         '\t\tif tag.RowsAffected() == 0 {\n'
+         '\t\t\treturn fmt.Errorf("スケジュール %s が見つかりません: %w", id, ErrScheduleNotFound)\n\t\t}',
          '\t\t_, _ = s.pool.Exec(ctx,\n'
-         '\t\t\t`UPDATE scheduled_reports SET enabled=$2, updated_at=NOW() WHERE id=$1`,\n'
-         '\t\t\tid, enabled)',
+         '\t\t\t`UPDATE scheduled_reports SET enabled=$2, updated_at=NOW() WHERE id=$1 AND tenant_id = $3::uuid`,\n'
+         '\t\t\tid, enabled, tenantID)',
      '有効・無効の切り替えが黙って捨てられる（**止めたはずのレポートが'
      '再起動でまた有効になります**）'),
     (TF, '\t\tif _, err := m.pool.Exec(ctx, `DELETE FROM threat_intel_feeds WHERE id=$1`, id); err != nil {\n'
@@ -124,19 +129,6 @@ COUNT_CASES = [
          '\t\t_, _ = m.pool.Exec(ctx, `DELETE FROM threat_intel_feeds WHERE id=$1`, id)',
      'フィードの削除が黙って捨てられる（**消したはずのフィードが'
      '再起動で戻ります**）'),
-    (AC, '\t\tif _, err = tx.Exec(ctx, `\n'
-         '\t\t\tUPDATE agent_config_profiles\n'
-         '\t\t\tSET is_default = false\n'
-         '\t\t\tWHERE os_type = $1 AND id != $2\n'
-         '\t\t`, profile.OSType, profile.ID); err != nil {\n'
-         '\t\t\treturn nil, fmt.Errorf("unsetting other defaults: %w", err)\n\t\t}',
-         '\t\t_, _ = tx.Exec(ctx, `\n'
-         '\t\t\tUPDATE agent_config_profiles\n'
-         '\t\t\tSET is_default = false\n'
-         '\t\t\tWHERE os_type = $1 AND id != $2\n'
-         '\t\t`, profile.OSType, profile.ID)',
-     '既定の一意性を保つ UPDATE が黙って捨てられる（**同じ OS に既定が'
-     '2つ残ります**）'),
     (AL, '\t\tif _, err := tx.Exec(ctx, `\n'
          '\t\t\tINSERT INTO alert_status_changes (alert_id, from_status, to_status, changed_by)\n'
          '\t\t\tVALUES ($1::uuid, $2, $3, $4)`,\n'

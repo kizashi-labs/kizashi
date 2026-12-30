@@ -39,8 +39,35 @@ func ThreatFeedSyncEnabled(v string) bool {
 // 既定は**有効**。無効化すると内蔵の小さな CVE 表にフォールバックする
 // （7 エントリしかないので、脆弱性の検出数は大きく落ちる）。
 //
-// 送るのはソフトウェア名（例: "openssl"）だけで、ホスト名・バージョン・
-// 資産の識別子は送らない。
+// 送るのはソフトウェア名（例: "openssl"）と、既に検出済みの CVE ID だけで、
+// ホスト名・バージョン・資産の識別子は送らない。
+//
+// 宛先が同じ services.nvd.nist.gov なので、**CVE 台帳の取り込み
+// （CVECatalogSync）もこのフラグで一緒に止まる**。止めると台帳が埋まらず、
+// 脆弱性インテリジェンス画面は CVE ID と点数しか出せない状態に戻る。
 func NVDLookupEnabled(v string) bool {
+	return !strings.EqualFold(strings.TrimSpace(v), "false")
+}
+
+// KEVSyncEnabled は CISA KEV カタログの定期取得を行うかを返す。
+//
+// 既定は**有効**。KEV は「野外で実際に悪用が確認された CVE」の一覧で、
+// 脆弱性の優先順位付けの土台になる。ここが止まると、画面の「野外悪用確認」は
+// 常に 0 件になり、**悪用が無いのと区別が付かない**。
+//
+// 送るのは取得要求だけで、自組織の資産情報も CVE ID も送らない（1 本の
+// JSON を丸ごと引くだけ）。
+func KEVSyncEnabled(v string) bool {
+	return !strings.EqualFold(strings.TrimSpace(v), "false")
+}
+
+// DistroFixCheckEnabled は Ubuntu Security と Red Hat への修正状況の照会を行うかを返す。
+//
+// 既定は**有効**。これが止まると、**ディストリがバックポートで直した CVE が
+// 「未修正」のまま並び続ける** —— CPE 照合は上流バージョンしか見られないので、
+// 止めた状態が「誤検知が多い」という形で現れる。
+//
+// 送るのは CVE ID だけで、自組織の資産情報は送らない。
+func DistroFixCheckEnabled(v string) bool {
 	return !strings.EqualFold(strings.TrimSpace(v), "false")
 }

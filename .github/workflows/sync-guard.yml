@@ -47,13 +47,51 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# ★**同じ PR の古い run を積み残さない。**
+#
+# この検査は concurrency を持っていなかった。自前ランナーへ退避した結果、
+# 1 台しかない実行枠に**同じ枝の run が積み上がる**ようになった。
+# 実測 (2026-10-27): 待ち行列 110 件のうち 40 件が Sync Guard で、
+# うち 29 件は同じ枝の古い run。1 つの枝に 13 本積まれていた。
+# この PR の検査自体が 4.6 時間 queued のまま判定を出せなかった。
+#
+# **`github.ref` では分かれない。** `pull_request_target` の `github.ref` は
+# base 側（`refs/heads/main`）なので、全 PR が 1 つの group に潰れて
+# 互いを打ち消し合う。PR 番号で分ける。
+#
+# `cancel-in-progress: true` は待機中の run も畳む。押し込んだ側が最新なので、
+# 古い方を残す理由が無い。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   distribution:
     name: The sync did not drop anything
-    runs-on: ubuntu-latest
+    # 予算ブロック中はリポジトリ変数 CI_RUNNER にセルフホストのラベルを
+    # 入れて退避する。**予算が戻ったら変数を消すだけで元に戻る**
+    # （docs-gate.yml と同じ形）。
+    #
+    # 2026-10-26 実測: 直近 12 PR・340 回の実行で、この検査は
+    # **一度も実走していない**（最大 3 秒・全件 failure＝起動すらして
+    # いない）。走らない検査は、守っているつもりの穴になる。
+    # ★**軽量ランナーへ。** 自前ランナー 1 台が飽和している（実測 2026-10-28:
+    # 直近 24 時間に重いランナー宛の run が 235 件作られ、捌けたのは 100 件。
+    # 135 件/日が積み残る。GitHub は 24 時間を超えた queued run を破棄するので、
+    # 放っておくと「作られたが一度も走らず消える」検査が出る）。
+    #
+    # **件数で効かせる。** 時間で見るとこの job は小さい（実測 python のみ・timeout 10 分）が、
+    # 待ち行列 152 件の内訳は Sync Guard 53 / CI(self-hosted) 30 / CI 29 /
+    # Merge Gate 26 / Docs Gate 14 で、**ここで移す 3 つが 93 件＝61%**。
+    # run ごとに checkout と setup の固定費がかかるので、件数が効く。
+    #
+    # 残す（正当に重い）: Mutation Harness 中央値 665 秒 /
+    # Targeted checks 中央値 1034 秒・最長 2280 秒。
+    # 軽量ランナーは直近 24 時間で 165 件中 164 件を捌いており、余力がある。
+    runs-on: ${{ vars.CI_RUNNER_LIGHT || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       # base 側（main）。**この検査自身のコードはこちらから来る。**
@@ -61,7 +99,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
 
@@ -77,12 +115,32 @@ jobs:
 
       # PR head を書庫のまま取る。**展開しない。**
       # 宛先は base 側が決めた固定名で、PR 側の値が入るのは URL の SHA だけ。
+      #
+      # ★`--http1.1` が要る。**セルフホストのコンテナ内では、HTTP/2 だと
+      # この書庫が 10 MiB ちょうどで切れる**（2026-10-29 実測。#1566 が
+      # 3 回連続して `curl: (18) Transferred a partial file` で落ちた）:
+      #
+      #     既定（HTTP/2）  10,485,760 バイトで切断
+      #     --http1.1       46,561,240 バイト 完全取得
+      #
+      # 同じコンテナから 100 MB の別ファイルは HTTP/2 でも完全に取れるので、
+      # 転送量の上限ではない。ディスク 789G 空き・`ulimit -f` 無制限で、
+      # どちらも無関係だった。毎回ではなく、混んだときに出る。
+      #
+      # ★**`--retry` だけでは直らない。** 切れるたびに同じ HTTP/2 で取り直す
+      # ので、また 10 MiB で切れる。効くのは `--http1.1`、`--retry` は保険。
+      #
+      # 説明をここ（step の外）に置くのは、`run:` の中身が
+      # `sync_guard.py` の GUARD_ALLOWED_RUNS と文字列で突き合わされるため。
+      # **註釈も含めて 1 文字でも違えば落ちる**ので、特権で走るこの step の
+      # 本文は、実行する語だけにしておく。
       - name: Fetch the PR head as an archive (never extracted)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          curl --fail --silent --show-error --location \
+          curl --fail --silent --show-error --location --http1.1 \
+            --retry 5 --retry-delay 5 --retry-all-errors \
             --header "Authorization: Bearer $GH_TOKEN" \
             --header "Accept: application/vnd.github+json" \
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$HEAD_SHA" \

@@ -59,6 +59,15 @@ contents:
     file_info:
       mode: 0644
 
+  # パッケージで入れた印（台帳 P1-13）。エージェントはこれを見て自己更新をしない ——
+  # このパッケージのサービス（User=edr・ProtectSystem=strict）はウォッチドッグが本体を
+  # 入れ替える /usr/local/bin に書けず、入れ替えは毎回 read-only file system で落ちる
+  # （2026-12-07 実測）。更新は apt / yum で行う。パッケージを消せば印も消える。
+  - src: ./package-managed
+    dst: /usr/local/share/edr/package-managed
+    file_info:
+      mode: 0644
+
   # Config is marked as a config file so neither dpkg nor rpm clobbers a
   # customer's server URL and enrolled agent ID on upgrade. Losing agent.toml
   # would re-enroll the endpoint under a new ID and orphan its history.
@@ -88,9 +97,15 @@ scripts:
 deb:
   fields:
     Bugs: https://github.com/edr-platform/issues
-  # Signing is applied by the workflow when a GPG key is configured; nfpm's own
-  # deb signature block is left out so both formats sign through one path.
+  # Signing is done by nfpm itself when the workflow exports
+  # NFPM_SIGNING_KEY_FILE (passphrase in NFPM_PASSPHRASE). Empty = unsigned.
+  # It used to be applied afterwards with dpkg-sig, which no longer exists in
+  # the Ubuntu 24.04 archive — see package.yml.
+  signature:
+    key_file: ${NFPM_SIGNING_KEY_FILE}
 
 rpm:
+  signature:
+    key_file: ${NFPM_SIGNING_KEY_FILE}
   group: Applications/System
   summary: Kizashi endpoint agent

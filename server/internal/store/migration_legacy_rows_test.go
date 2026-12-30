@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/edr-platform/server/internal/srcscan"
 )
 
 // TestEventTypeConstraintMigrationsSurviveLegacyRows guards the failure that took
@@ -104,14 +106,14 @@ func constraintMigrationBlocks(t *testing.T) []migrationBlock {
 	sort.Strings(paths)
 	var out []migrationBlock
 	for _, p := range paths {
-		b, err := os.ReadFile(p)
+		code, err := srcscan.ReadCode(p)
 		if err != nil {
 			t.Fatalf("%s 読み込み失敗: %v", p, err)
 		}
-		if !strings.Contains(string(b), "events_event_type_check") {
+		if !strings.Contains(code, "events_event_type_check") {
 			continue
 		}
-		for _, blk := range doBlockRe.FindAllString(string(b), -1) {
+		for _, blk := range doBlockRe.FindAllString(code, -1) {
 			out = append(out, migrationBlock{name: filepath.Base(p), sql: blk})
 		}
 	}

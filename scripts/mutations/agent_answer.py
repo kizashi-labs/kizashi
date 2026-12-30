@@ -36,16 +36,24 @@ from mutate import Harness  # noqa: E402
 G = 'agent/internal/agentcontract/answered_with_a_value_test.go'
 R = 'agent/internal/response/executor.go'
 
+# 上限の錨は木から読む（経緯と理由は _anchors.py の docstring 参照。
+# もともとこのファイルにあったローカル実装を #945 の後、server 側の
+# 仕様と共有するために移した）
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _anchors import raise_ceiling  # noqa: E402
+
+
+def _raise_ceiling(name, to):
+    return raise_ceiling(G, name, to)
+
+
 CASES = [
     # ── 上限 ───────────────────────────────────────────────────────────────
-    (G, '\tagentReturnCeiling   = 157', '\tagentReturnCeiling   = 400',
-     'return の上限を上げる'),
-    (G, '\tagentContinueCeiling = 45', '\tagentContinueCeiling = 100',
-     'continue の上限を上げる'),
-    (G, '\tagentNilErrCeiling = 0', '\tagentNilErrCeiling = 30',
-     'nil を error の位置に置く箇所の上限を上げる'),
-    (G, '\tharnessCeiling = 5', '\tharnessCeiling = 50',
-     'QA 道具の上限を上げる'),
+    _raise_ceiling('agentReturnCeiling', 400) + ('return の上限を上げる',),
+    _raise_ceiling('agentContinueCeiling', 100) + ('continue の上限を上げる',),
+    _raise_ceiling('agentNilErrCeiling', 30)
+    + ('nil を error の位置に置く箇所の上限を上げる',),
+    _raise_ceiling('harnessCeiling', 50) + ('QA 道具の上限を上げる',),
 
     # ── ラチェット（下回っても落ちること）─────────────────────────────
     (G, '\tif actual < ceiling {', '\tif false {',

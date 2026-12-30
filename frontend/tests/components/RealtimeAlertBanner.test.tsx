@@ -24,6 +24,16 @@ type MockWSInstance = {
 
 let mockWSInstance: MockWSInstance | null = null
 
+// チケットの取得はその場で済ませる（同期の thenable）。チケットを取ってから開く
+// 非同期の流れそのものは tests/lib/stream-ticket.test.ts が見る（台帳 P1-28）。
+vi.mock('@/lib/api', () => ({
+  fetchStreamTicket: () => ({
+    then: (cb: (t: string | null) => void) => {
+      cb('test-ticket')
+    },
+  }),
+}))
+
 class MockWebSocket {
   url: string
   onopen: (() => void) | null = null
@@ -59,7 +69,9 @@ function simulateWSMessage(data: unknown) {
 
 beforeEach(() => {
   mockWSInstance = null
-  localStorage.setItem('token', 'dummy-jwt-token')
+  // **鍵は `edr_token` です**（`lib/api.ts` が書くもの）。ここも `token` を
+  // 置いていて、useWebSocket の検査と同じ形で不具合を留めていました。
+  localStorage.setItem('edr_token', 'dummy-jwt-token')
   ;(global as unknown as { WebSocket: typeof MockWebSocket }).WebSocket = MockWebSocket
 })
 

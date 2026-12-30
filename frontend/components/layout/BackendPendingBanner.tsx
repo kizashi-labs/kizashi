@@ -4,10 +4,13 @@ import { usePathname } from 'next/navigation'
 import { Construction } from 'lucide-react'
 
 import { isBackendPending, isPartiallyPending } from '@/lib/backend-pending'
+import { hiddenFeatureFor } from '@/lib/unavailable-features'
 
 export default function BackendPendingBanner() {
   const pathname = usePathname()
   if (!pathname) return null
+  // 未提供の画面は門（UnavailableFeatureGate）が案内を出すので、帯は重ねない。
+  if (hiddenFeatureFor(pathname)) return null
 
   const full = isBackendPending(pathname)
   const partial = isPartiallyPending(pathname)

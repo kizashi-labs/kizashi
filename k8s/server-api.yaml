@@ -1,3 +1,10 @@
+# api。イメージは .github/workflows/docker.yml が push する名前
+# （ghcr.io/<owner>/edr-platform-server-api）。タグは `main`・`sha-<7>`・`x.y.z`。
+# 本番では動かない `sha-<7>` に固定すること（kustomization.yaml の images で差し替える）。
+#
+# ★migration はここでは当てない（RUN_MIGRATIONS=false）。api は HPA で複数台になり、
+# 起動時に当てると Pod が同時に流す。当てるのは migrate-job.yaml の Job で、
+# Pod は initContainer の `await-migrations` で当たり終わるのを待つ。
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -13,17 +20,66 @@ spec:
       labels:
         app: server-api
     spec:
-      containers:
-        - name: server-api
-          image: ghcr.io/YOUR_ORG/edr-platform-server-api:latest
-          ports:
-            - containerPort: 8080
+      automountServiceAccountToken: false
+      # api イメージの利用者 edr（uid 10001、server/Dockerfile）。compose は入口
+      # （api-entrypoint.sh）が root で起動して置き場の持ち主を直してから降りるが、
+      # ここでは最初から 10001 で起動し、入口は何もせずに exec する。
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: await-migrations
+          image: ghcr.io/kizashi-labs/kizashi-server-api:main
+          args: ["await-migrations"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           env:
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: edr-platform-secrets
                   key: DATABASE_URL
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: edr-platform-secrets
+                  key: PGPASSWORD
+      containers:
+        - name: server-api
+          image: ghcr.io/kizashi-labs/kizashi-server-api:main
+          ports:
+            - containerPort: 8080
+              name: http
+            # CA の署名口（casigner）。ingestion だけが共有鍵で叩く。Ingress には出さない。
+            - containerPort: 8092
+              name: ca-signer
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+              # ★**DATABASE_URL だけでは繋がらない。** パスワードは
+              # DSN に埋めていないので、PGPASSWORD も渡すこと
+              # （pgconn が環境から読む）。片方だけにすると
+              # 認証が通らない。
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: edr-platform-secrets
+                  key: DATABASE_URL
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: edr-platform-secrets
+                  key: PGPASSWORD
             - name: JWT_SECRET
               valueFrom:
                 secretKeyRef:
@@ -34,12 +90,38 @@ spec:
                 secretKeyRef:
                   name: edr-platform-secrets
                   key: ADMIN_PASSWORD
+            - name: RUN_MIGRATIONS
+              value: "false"
+            # ingestion（edr_ingest）と detection（edr_detect）の DB パスワード。api は
+            # 起動のたびにこのファイルの値で ALTER ROLE する（provisionServiceRoles）。
+            - name: INGEST_DB_PASSWORD_FILE
+              value: /run/edr-signer/ingest-db-password
+            - name: DETECT_DB_PASSWORD_FILE
+              value: /run/edr-detect-db/detect-db-password
+            - name: CERT_DIR
+              value: /certs
+            - name: CA_SIGNER_TOKEN_FILE
+              value: /run/edr-signer/token
+            - name: BACKUP_DIR
+              value: /var/backups/db
+            # ingestion と同じ値（server-ingest.yaml）。
+            - name: INGESTION_TLS_ENABLED
+              value: "true"
+            # ★CHANGE_ME: 空のままだと ingestion は起動時に TLS の設定を断る
+            # （server/cmd/ingestion/tls.go）。server-api.yaml / server-ingest.yaml で同じ値に。
+            - name: INGESTION_TLS_HOSTS
+              value: "edr.example.com"
+            # commands.> に publish できるのは api だけ（nats.yaml の auth.conf）。
+            - name: NATS_USER
+              value: api
+            - name: NATS_PASSWORD_FILE
+              value: /run/secrets/nats/password
           envFrom:
             - configMapRef:
                 name: edr-platform-config
           readinessProbe:
             httpGet:
-              path: /api/v1/health
+              path: /readyz
               port: 8080
             initialDelaySeconds: 10
             periodSeconds: 10
@@ -50,6 +132,60 @@ spec:
             limits:
               cpu: 1000m
               memory: 512Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            # 端末証明書の CA。**全 Pod で同じ 1 組**であること（Pod ごとに作らせると、
+            # 端末の証明書がどの Pod に当たるかで通ったり落ちたりする）。
+            #   kubectl create secret generic edr-ca -n edr-platform \
+            #     --from-file=ca.crt --from-file=ca.key
+            - name: certs
+              mountPath: /certs
+              readOnly: true
+            - name: signer
+              mountPath: /run/edr-signer
+              readOnly: true
+            - name: detect-db
+              mountPath: /run/edr-detect-db
+              readOnly: true
+            - name: nats
+              mountPath: /run/secrets/nats
+              readOnly: true
+            # 配布物と夜間の pg_dump。Pod ごとの置き場（台帳 P5-54）。
+            - name: downloads
+              mountPath: /downloads
+            - name: backups
+              mountPath: /var/backups/db
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: certs
+          secret:
+            secretName: edr-ca
+        - name: signer
+          secret:
+            secretName: edr-platform-secrets
+            items:
+              - key: ca-signer-token
+                path: token
+              - key: ingest-db-password
+                path: ingest-db-password
+        - name: detect-db
+          secret:
+            secretName: edr-platform-secrets
+            items:
+              - key: detect-db-password
+                path: detect-db-password
+        - name: nats
+          secret:
+            secretName: edr-platform-secrets
+            items:
+              - key: NATS_API_PASSWORD
+                path: password
+        - name: downloads
+          emptyDir: {}
+        - name: backups
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -61,6 +197,21 @@ spec:
     app: server-api
   ports:
     - port: 8080
+      name: http
+---
+# CA の署名口。叩くのは ingestion だけ（CA_SIGNER_URL）。Ingress には載せない。
+apiVersion: v1
+kind: Service
+metadata:
+  name: server-api-ca-signer
+  namespace: edr-platform
+spec:
+  type: ClusterIP
+  selector:
+    app: server-api
+  ports:
+    - port: 8092
+      name: ca-signer
 ---
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler

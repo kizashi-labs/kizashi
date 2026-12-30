@@ -3,12 +3,17 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
+	"github.com/edr-platform/server/internal/agentstatus"
 	"github.com/edr-platform/server/internal/metrics"
+	"github.com/edr-platform/server/internal/store"
 	edrsync "github.com/edr-platform/server/internal/sync"
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -16,6 +21,9 @@ import (
 type IngestHandler struct {
 	Pool        *pgxpool.Pool
 	IngestToken string // shared secret for webhook auth
+	// WazuhSync は Wazuh Manager への到達性を確かめるために使います。
+	// nil でも動きます（未設定として扱われます）。
+	WazuhSync *WazuhSyncHandler
 }
 
 func NewIngestHandler(pool *pgxpool.Pool, token string) *IngestHandler {
@@ -25,10 +33,7 @@ func NewIngestHandler(pool *pgxpool.Pool, token string) *IngestHandler {
 // WazuhAlert receives a Wazuh custom-integration alert.
 // POST /api/v1/ingest/wazuh?token=<token>
 func (h *IngestHandler) WazuhAlert(c *gin.Context) {
-	// Token validation
-	token := c.Query("token")
-	if h.IngestToken != "" && token != h.IngestToken {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
+	if !requireIngestToken(c, h.IngestToken) {
 		return
 	}
 
@@ -99,12 +104,12 @@ func (h *IngestHandler) WazuhAlert(c *gin.Context) {
 
 	var alertID string
 	err = h.Pool.QueryRow(ctx, `
-		INSERT INTO alerts (
+		INSERT INTO alerts (rule_key,
 			agent_id, title, description, severity, status,
-			mitre_technique, raw_event, source, created_at, updated_at
-		) VALUES (
+			mitre_technique, raw_event, source, created_at, updated_at, tenant_id
+		) VALUES ('detector:wazuh_ingest',
 			$1::uuid, $2, $3, $4, 'open',
-			$5, $6, 'wazuh', $7, $7
+			$5, $6, 'wazuh', $7, $7, `+store.AlertTenantFromAgentSQL("$1::uuid")+`
 		) RETURNING id::text`,
 		agentID,
 		payload.Rule.Description,
@@ -136,9 +141,14 @@ func (h *IngestHandler) upsertAgent(ctx context.Context, hostname, ip, osType st
 	}
 
 	var id string
-	// Try existing
-	_ = h.Pool.QueryRow(ctx,
-		`SELECT id::text FROM agents WHERE hostname = $1 LIMIT 1`, hostname).Scan(&id)
+	// Try existing.
+	//
+	// 読めなかったときに「まだ無い」と読むと、下の INSERT で**同じ端末をもう 1 台
+	// 作る**（P4-23）。無かった（ErrNoRows）ときだけ作り、それ以外は返す。
+	if err := h.Pool.QueryRow(ctx,
+		`SELECT id::text FROM agents WHERE hostname = $1 LIMIT 1`, hostname).Scan(&id); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", fmt.Errorf("既存の端末を引けません（引けないまま作ると同じ端末が 2 台になる）: %w", err)
+	}
 	if id != "" {
 		// update last_seen, status and (if still unknown) os_type.
 		// 'isolated' is a containment state, not a liveness state — a host
@@ -189,14 +199,27 @@ func (h *IngestHandler) WazuhStatus(c *gin.Context) {
 			return
 		}
 		if !ReadOK(c, h.Pool.QueryRow(ctx,
-			`SELECT COUNT(*) FROM agents WHERE source = 'wazuh'`).Scan(&wazuhAgents)) {
+			`SELECT COUNT(*) FROM agents WHERE source = 'wazuh' AND `+agentstatus.NotGoneSQL).Scan(&wazuhAgents)) {
 			return
 		}
 	}
-	c.JSON(http.StatusOK, gin.H{
+	// 画面の「接続テスト」はここを叩きます。**以前は DB の件数を数えるだけで、
+	// Wazuh Manager に一度も触っていませんでした** —— Manager が落ちていても
+	// 「接続成功」と出ます。実際に認証を通して確かめます。
+	resp := gin.H{
 		"total_alerts": total,
 		"alerts_24h":   last24h,
 		"wazuh_agents": wazuhAgents,
 		"token_set":    h.IngestToken != "",
-	})
+		"configured":   h.WazuhSync.Configured(),
+	}
+	if reachable, reason, checked := h.WazuhSync.Ping(c); checked {
+		resp["manager_reachable"] = reachable
+		if reason != "" {
+			resp["manager_error"] = reason
+		}
+	}
+	// checked が false のとき manager_reachable は入りません。**「到達できな
+	// かった」ではなく「確かめていない」**を、false と取り違えさせないためです。
+	c.JSON(http.StatusOK, resp)
 }

@@ -1,10 +1,24 @@
+# detection（検知エンジン）。
+#
+# ★**1 台で動かす。HPA は付けない。** 以前は replicas: 2 ＋ HPA（2〜8 台）だった
+# （見直し B15）。全台が JetStream の durable "detection-engine" を共有して
+# **メッセージを振り分け合う**ので、同じ端末のイベントが別の台に散る。閾値型の検知は
+# 1 台が約半分しか見ず（実質の閾値が約 2 倍＝見逃し）、順序型のキルチェーンは段階が
+# 別の台に届くと成立しない（docker-compose.yml の detection の注記。2026-10-14 に
+# 2 台で実際に二重に鳴った）。増やすなら、端末ごとに担当の台が決まる分け方に
+# 作り直してから。
+#
+# ★所有者の資格も JWT_SECRET も渡さない。専用ロール edr_detect（migration 562）で繋ぐ。
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: server-detect
   namespace: edr-platform
 spec:
-  replicas: 2
+  replicas: 1
+  # RollingUpdate だと入れ替えの間だけ 2 台になり、上と同じことが起きる。
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: server-detect
@@ -13,18 +27,45 @@ spec:
       labels:
         app: server-detect
     spec:
+      automountServiceAccountToken: false
+      # イメージの既定（nobody, 65534。server/Dockerfile の USER）。compose も同じ。
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: server-detect
-          image: ghcr.io/YOUR_ORG/edr-platform-server-detect:latest
+          image: ghcr.io/kizashi-labs/kizashi-server-detect:main
+          ports:
+            - containerPort: 8081
+              name: metrics
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           env:
-            - name: DATABASE_URL
-              valueFrom:
-                secretKeyRef:
-                  name: edr-platform-secrets
-                  key: DATABASE_URL
+            - name: DETECT_DATABASE_URL
+              value: postgres://edr_detect@postgres:5432/edrplatform
+            - name: DETECT_DB_PASSWORD_FILE
+              value: /run/edr-detect-db/detect-db-password
+            # detection は警報を出すだけで、commands.> を出しも読みもしない（nats.yaml）。
+            - name: NATS_USER
+              value: detection
+            - name: NATS_PASSWORD_FILE
+              value: /run/secrets/nats/password
           envFrom:
             - configMapRef:
                 name: edr-platform-config
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 10
+            periodSeconds: 15
           resources:
             requests:
               cpu: 200m
@@ -32,23 +73,27 @@ spec:
             limits:
               cpu: 2000m
               memory: 1Gi
----
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata:
-  name: server-detect-hpa
-  namespace: edr-platform
-spec:
-  scaleTargetRef:
-    apiVersion: apps/v1
-    kind: Deployment
-    name: server-detect
-  minReplicas: 2
-  maxReplicas: 8
-  metrics:
-    - type: Resource
-      resource:
-        name: cpu
-        target:
-          type: Utilization
-          averageUtilization: 70
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: detect-db
+              mountPath: /run/edr-detect-db
+              readOnly: true
+            - name: nats
+              mountPath: /run/secrets/nats
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: detect-db
+          secret:
+            secretName: edr-platform-secrets
+            items:
+              - key: detect-db-password
+                path: detect-db-password
+        - name: nats
+          secret:
+            secretName: edr-platform-secrets
+            items:
+              - key: NATS_DETECTION_PASSWORD
+                path: password

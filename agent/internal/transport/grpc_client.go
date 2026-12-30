@@ -15,17 +15,23 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/edr-platform/agent/internal/agentauth"
 	"github.com/edr-platform/agent/internal/config"
 	"github.com/edr-platform/agent/internal/heartbeat"
+	"github.com/edr-platform/agent/internal/keyfile"
+	"github.com/edr-platform/agent/internal/machineid"
 	"github.com/edr-platform/agent/internal/response"
+	"github.com/edr-platform/agent/internal/telemetryloss"
 	v1 "github.com/edr-platform/proto/agent/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -69,6 +75,13 @@ type GRPCClient struct {
 	// mTLS も再接続もそのまま使える。
 	ackMu       sync.Mutex
 	pendingAcks []*v1.CommandAck
+
+	// inflights はストリームごとの受領待ち（batch_ack.go）。キーはストリーム、
+	// 値は *inflight。openStream で作り、retireStream で閉じて書き戻す。
+	inflights sync.Map
+	// journal は受領待ちの journal（batch_journal.go）。nil なら使わない。
+	// UseInflightJournal で接続の前に決め、以後は変えない。
+	journal atomic.Pointer[RingBuffer]
 }
 
 // defaultSendTimeout bounds a single stream.Send(). A normal send completes in
@@ -112,8 +125,9 @@ type ScanCmd struct {
 }
 
 // ForensicsJobPayload is the JSON carried in the CollectArtifact target field
-// when the server dispatches a forensics job (type="forensics_job").
-// It mirrors the server's agents.forensics.{agentID} NATS message schema.
+// when the server dispatches a forensics job (type="forensics_job"). The api
+// publishes it on commands.{agentID}.forensics_job and ingestion relays it
+// with command_id = job_id; the result goes back as a CommandAck.
 type ForensicsJobPayload struct {
 	Type      string `json:"type"` // always "forensics_job"
 	JobID     string `json:"job_id"`
@@ -144,7 +158,18 @@ const (
 	CmdForensicsJob
 	CmdCertRenew
 	CmdApplyPolicy
+	CmdRulesAvailable
 )
+
+// RulesAvailableCmd は「新しいルールバンドルが公開された」という知らせ。
+//
+// **本文は載っていません。** 版だけを運び、端末が自分で引きに行きます
+// （docs/design/ルール配布設計.md 3-1。量に上限が無いのでコマンドに
+// 本文を載せない）。
+type RulesAvailableCmd struct {
+	CommandID         string `json:"command_id"`
+	RuleBundleVersion string `json:"rule_bundle_version"`
+}
 
 // ApplyPolicyCmd mirrors the server's store.ApplyPolicyPayload — the shape the
 // API, the database and the admin UI have all used from the start.
@@ -160,9 +185,27 @@ type ApplyPolicyCmd struct {
 	CommandID       string
 	PolicyID        string   `json:"policy_id"`
 	ScanIntervalMin int      `json:"scan_interval_min"`
-	CPULimitPct     int      `json:"cpu_limit_pct"`
 	EnabledModules  []string `json:"enabled_modules"`
+	// ★**ManagedModules は「サーバが面倒を見ると言った切り替えの名前」。**
+	// EnabledModules は入っているものしか運べないので、これが無いと端末は
+	// 「切れ」と「知らない」を区別できない。古いサーバは送らないので空に
+	// なり、そのときは network/dns だけを面倒を見る集合として扱う
+	// （台帳 P5-43）。
+	ManagedModules []string `json:"managed_modules"`
+	// ★MemLimitMB is honoured, unlike every other limit the policy screen
+	// offers (order 33, 2026-11-22). resource.Throttle forces a GC above it,
+	// and the endpoint record shows that mechanism working: 140 transitions in
+	// 2 days on ENDPOINT-01, each recovering within one 10s tick. The endpoint
+	// refuses a value at or below its own resident size rather than sit over
+	// the ceiling forever — see resource.SetMemLimitMB.
+	MemLimitMB int `json:"mem_limit_mb"`
 }
+
+// ★cpu_limit_pct was removed from this struct in order 31 (2026-11-18). The
+// server no longer sends it, and an unknown JSON key is ignored by
+// encoding/json, so an older server that still sends one does no harm here.
+// Nothing on the endpoint can honour a CPU ceiling: see the package doc of
+// internal/resource and debt ledger P5-38.
 
 // CertRenewCmd is the payload for CmdCertRenew commands.
 type CertRenewCmd struct {
@@ -182,10 +225,7 @@ func NewGRPCClient(cfg *config.Config, buffer *RingBuffer, handler CommandHandle
 
 // Connect establishes the mTLS gRPC connection to the server.
 func (c *GRPCClient) Connect(ctx context.Context) error {
-	serverAddr := fmt.Sprintf("%s:%d",
-		extractHost(c.cfg.Server.URL),
-		c.cfg.Server.IngestionGRPCPort,
-	)
+	serverAddr := IngestionAddr(c.cfg)
 
 	// Use insecure gRPC when no CA cert is configured (development / TLS_ENABLED=false)
 	var dialCred grpc.DialOption
@@ -231,11 +271,15 @@ func (c *GRPCClient) openStream(ctx context.Context) error {
 	if c.cfg.Server.CACert == "" && c.cfg.Agent.ID != "" {
 		ctx = metadata.AppendToOutgoingContext(ctx, "x-agent-id", c.cfg.Agent.ID)
 	}
-	stream, err := c.ingestionClient.EventStream(ctx)
+	// 受領通知を求める（batch_ack.go）。古いサーバはこのキーを読まない。
+	streamCtx := metadata.AppendToOutgoingContext(ctx, batchAckMDKey, "1")
+	stream, err := c.ingestionClient.EventStream(streamCtx)
 	if err != nil {
 		return fmt.Errorf("open event stream: %w", err)
 	}
 
+	// 受領待ちは stream を公開する前に作る（最初の Send から積めるように）。
+	c.inflights.Store(stream, &inflight{journal: c.journalWriter()})
 	c.streamMu.Lock()
 	c.stream = stream
 	c.streamMu.Unlock()
@@ -262,6 +306,17 @@ func (c *GRPCClient) receiveCommands(ctx context.Context, stream v1.IngestionSer
 	activity := make(chan recvSignal, 1)
 	go c.runRecvWatchdog(ctx, activity)
 
+	// 応答ヘッダで、サーバが受領を返すかを知る（batch_ack.go）。新しいサーバは
+	// ストリームを開いた直後に、古いサーバは最初の keepalive と一緒にヘッダを
+	// 出す。読めないまま終わったら受領待ちは unknown のままで、retireStream が
+	// 持っていた分を書き戻す。
+	// ★md が nil で err も nil なのは「ヘッダを出さずに終わった」（grpc-go の
+	// 約束）で、古いサーバという意味ではない。unknown のまま残す。
+	fl := c.inflightFor(stream)
+	if md, err := stream.Header(); err == nil && md != nil && fl != nil {
+		c.journalRelease(fl.setMode(ackModeFromHeader(md)))
+	}
+
 	for {
 		cmd, err := stream.Recv()
 		if err != nil {
@@ -280,6 +335,9 @@ func (c *GRPCClient) receiveCommands(ctx context.Context, stream v1.IngestionSer
 		// Any frame proves the downstream half of the stream is live; poke the
 		// watchdog (non-blocking). A keepalive carries no command oneof — flag it, and
 		// latch server-keepalive capability so every later stream arms from open.
+		if n := cmd.GetBatchesReceived(); n > 0 && fl != nil {
+			c.journalRelease(fl.ack(n))
+		}
 		isKeepalive := cmd.GetCommand() == nil
 		if isKeepalive {
 			c.serverKeepalive.Store(true)
@@ -456,6 +514,22 @@ func convertServerCommand(cmd *v1.ServerCommand) *ServerCommand {
 				}
 			}
 		}
+		// Rule bundle announcements ride the same tunnel with a "rules_available"
+		// marker. 本文は載っていないので、版だけを取り出す。
+		if strings.Contains(target, `"rules_available"`) {
+			var p struct {
+				Type              string `json:"type"`
+				RuleBundleVersion string `json:"rule_bundle_version"`
+			}
+			if err := json.Unmarshal([]byte(target), &p); err == nil && p.Type == "rules_available" {
+				internal.Type = CmdRulesAvailable
+				internal.Payload = RulesAvailableCmd{
+					CommandID:         cmd.GetCommandId(),
+					RuleBundleVersion: p.RuleBundleVersion,
+				}
+				return internal
+			}
+		}
 		// Forensics jobs are delivered via CollectArtifact with the target
 		// field containing a ForensicsJobPayload JSON (type="forensics_job").
 		if strings.Contains(target, `"forensics_job"`) {
@@ -541,8 +615,11 @@ func (c *GRPCClient) RunWithReconnect(ctx context.Context) {
 		}
 		c.mu.Unlock()
 		c.streamMu.Lock()
+		old := c.stream
 		c.stream = nil
 		c.streamMu.Unlock()
+		// 受領されていない通を退避へ戻す。次の接続の drainBuffer が送り直す。
+		c.retireStream(old)
 	}
 
 	for {
@@ -701,6 +778,21 @@ func (c *GRPCClient) SendAck(_ context.Context, commandID string, success bool, 
 	return nil
 }
 
+// largeAckBytes を超える結果を持つ ack は、イベントと別の通で送ります。
+const largeAckBytes = 256 << 10
+
+// splitLargeAcks は ack を、イベントに相乗りさせてよいものと、単独で送るものに分けます。
+func splitLargeAcks(acks []*v1.CommandAck) (small, large []*v1.CommandAck) {
+	for _, a := range acks {
+		if len(a.GetResult()) > largeAckBytes {
+			large = append(large, a)
+		} else {
+			small = append(small, a)
+		}
+	}
+	return small, large
+}
+
 // drainAcks removes and returns the queued acks.
 func (c *GRPCClient) drainAcks() []*v1.CommandAck {
 	c.ackMu.Lock()
@@ -761,9 +853,43 @@ func (c *GRPCClient) SendEvents(ctx context.Context, batch *v1.EventBatch) error
 	}
 	// 実行結果を相乗りさせる。SendEvents はオフライン経路も含めた唯一の
 	// 出口なので、ここに置けば取りこぼしがない。
+	//
+	// ★大きな結果（フォレンジックの収集結果など）は**イベントと同じ通に載せない**。
+	// サーバの受信上限は 1 通 8 MiB（ingestion の MaxRecvMsgSize）で、超えると
+	// サーバがストリームごと捨てる。送信側には上限が無いので Send は成功を返し、
+	// 結果も同じ通の他の ack もイベントも黙って失われる。大きな ack は 1 件ずつ
+	// イベント無しの通で送る。
 	if batch != nil && len(batch.Acks) == 0 {
-		batch.Acks = c.drainAcks()
+		small, large := splitLargeAcks(c.drainAcks())
+		batch.Acks = small
+		for _, a := range large {
+			if err := c.SendEvents(ctx, &v1.EventBatch{AgentId: c.cfg.Agent.ID, Acks: []*v1.CommandAck{a}}); err != nil {
+				slog.Warn("大きな実行結果を送れませんでした（積み直します）", "command_id", a.GetCommandId(), "error", err)
+			}
+		}
 	}
+	// 1 通の大きさを上限以下に割る（batch_split.go）。割った通は 1 通ずつ
+	// 送る・退避する。退避も割った単位なので、溜めた分を送り直すときも上限を
+	// 超えない。最初の失敗を返すが、残りの通も試す（1 通の失敗で他を捨てない）。
+	var firstErr error
+	for _, part := range splitBatchBySize(batch, maxBatchBytes) {
+		// 通ごとに一意の ID（batch_ack.go）。collector が入れた番号は
+		// 割った通どうしで同じになり、プロセスごとに 0 から数え直すので、
+		// ここで必ず付け直す。退避に書いても同じ ID のまま送り直す。
+		part.SequenceId = newBatchID()
+		if err := c.sendOneBatch(part); err != nil {
+			// 送れず退避もできなかった通。そのイベントは失われる。
+			telemetryloss.Add(telemetryloss.SendFailedEvents, uint64(len(part.GetEvents())))
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+// sendOneBatch は大きさを割った後の 1 通を送る。繋がっていなければ退避する。
+func (c *GRPCClient) sendOneBatch(batch *v1.EventBatch) error {
 	c.mu.RLock()
 	connected := c.connected
 	c.mu.RUnlock()
@@ -780,7 +906,7 @@ func (c *GRPCClient) SendEvents(ctx context.Context, batch *v1.EventBatch) error
 		return c.bufferBatch(batch)
 	}
 
-	if err := c.sendWithWatchdog(func() error { return stream.Send(batch) }); err != nil {
+	if err := c.sendTracked(stream, batch); err != nil {
 		// The stream is dead — either a plain Send error (commonly EOF when the
 		// server closed only the stream) or a watchdog timeout (half-open: server
 		// stopped reading). Force a reconnect — otherwise we would buffer forever
@@ -788,6 +914,8 @@ func (c *GRPCClient) SendEvents(ctx context.Context, batch *v1.EventBatch) error
 		// so calling it here after the watchdog already did is harmless. Then buffer.
 		slog.Warn("stream send failed, reconnecting & buffering", "error", err)
 		c.signalDisconnect()
+		// 時間切れの Send は書き終えていた可能性がある。照合させる。
+		markResend(batch)
 		if bufErr := c.bufferBatch(batch); bufErr != nil {
 			// リングバッファも溢れた。イベントは落ちるが、実行結果は積み直す。
 			// 捨てるとサーバ側は期限切れとして畳み、実際には成功した隔離が
@@ -846,30 +974,53 @@ func (c *GRPCClient) SendHeartbeat(ctx context.Context, req *heartbeat.Heartbeat
 	// Also pass os_version as gRPC metadata so the server can read it
 	// even if the proto descriptor hasn't been regenerated yet.
 	if req.OSVersion != "" {
-		ctx = metadata.AppendToOutgoingContext(ctx, "x-os-version", req.OSVersion)
+		ctx = appendHeartbeatMD(ctx, "x-os-version", req.OSVersion)
 	}
 	// os_type has no proto field on HeartbeatRequest at all, so metadata is the only
 	// channel. Without it the server falls back to a default and a Windows host that
 	// was auto-created from a heartbeat is displayed as Linux forever.
 	if req.OSType != "" {
-		ctx = metadata.AppendToOutgoingContext(ctx, "x-os-type", req.OSType)
+		ctx = appendHeartbeatMD(ctx, "x-os-type", req.OSType)
 	}
 	// Protection mode (enforce/observe/poll) travels as metadata too, avoiding a
 	// proto regen for a single string field (same pattern as os_version).
 	if req.ProtectionMode != "" {
-		ctx = metadata.AppendToOutgoingContext(ctx, "x-protection-mode", req.ProtectionMode)
+		ctx = appendHeartbeatMD(ctx, "x-protection-mode", req.ProtectionMode)
 	}
 	// Effective collection mode (ebpf/poll/off) — same metadata trick. Distinct
 	// from protection mode: that one is host capability, this one is what the
 	// collectors actually ended up running on.
 	if req.TelemetryMode != "" {
-		ctx = metadata.AppendToOutgoingContext(ctx, "x-telemetry-mode", req.TelemetryMode)
+		ctx = appendHeartbeatMD(ctx, "x-telemetry-mode", req.TelemetryMode)
 	}
 	// Per-sensor breakdown explaining the mode. The aggregate says the endpoint is
 	// degraded; this says which sensor and why, which is the difference between an
 	// alert an operator can act on and one that starts an SSH session.
 	if req.TelemetryDetail != "" {
-		ctx = metadata.AppendToOutgoingContext(ctx, "x-telemetry-detail", req.TelemetryDetail)
+		ctx = appendHeartbeatMD(ctx, "x-telemetry-detail", req.TelemetryDetail)
+	}
+	// The agent's OWN memory-ceiling state (P5-45) — same metadata trick, so no
+	// proto regen. Until this, an endpoint staying over its ceiling was visible
+	// only in its local log (the RHEL endpoint: 12 days, one log line).
+	if m := req.SelfMemory; m != nil {
+		ctx = appendHeartbeatMD(ctx, "x-mem-limit-mb", strconv.FormatUint(m.LimitMB, 10))
+		ctx = appendHeartbeatMD(ctx, "x-mem-over-limit-s", strconv.FormatUint(m.OverLimitS, 10))
+		ctx = appendHeartbeatMD(ctx, "x-mem-over-limit-sustained", strconv.FormatBool(m.Sustained))
+	}
+
+	// 端末で起きたテレメトリの欠落（起動してからの累計）。同じメタデータの形で
+	// 送り、差分はサーバが取る。0 なら付けない（telemetryloss.Header の注記）。
+	// 以前は欠落をどこからもサーバへ送っておらず、ETW の EventsLost も退避
+	// バッファの追い出しも端末の中でさえ数えていなかった（2026-12-11）。
+	if h := telemetryloss.Header(); h != "" {
+		ctx = appendHeartbeatMD(ctx, "x-events-dropped", h)
+	}
+
+	// 適用済みのルールバンドルの版（台帳 P4-21）。proto を増やさずに済む
+	// メタデータの形で送る。版は sha256 の 16 進なので ASCII のまま通る。
+	// 持っていなければ付けない —— サーバは前の値を保つ。
+	if req.RuleBundleVersion != "" {
+		ctx = appendHeartbeatMD(ctx, "x-rule-bundle-version", req.RuleBundleVersion)
 	}
 
 	// Capture the response header: a keepalive-capable server stamps x-edr-keepalive.
@@ -932,6 +1083,12 @@ func (c *GRPCClient) IsConnected() bool {
 
 // Close gracefully shuts down the connection.
 func (c *GRPCClient) Close() error {
+	// 受領されていない通を退避へ戻してから閉じる（batch_ack.go）。
+	c.streamMu.Lock()
+	old := c.stream
+	c.streamMu.Unlock()
+	c.retireStream(old)
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -967,6 +1124,32 @@ type EnrollRequest struct {
 	OSVersion string
 	IPs       []string
 	CSR       string
+	// MachineID is the hashed machine fingerprint (machineid.Fingerprint).
+	//
+	// ★**空のまま渡すと enroll が自分で読む。** 呼び手が足し忘れても印が付く
+	// ように、既定を 1 か所に置いてある。試験は値を入れて差し替えられる。
+	MachineID string
+	// RenewalCert / RenewalProof: 証明書の更新（Token が "renew:"）のときだけ。
+	// いまの証明書と、いまの鍵による所持証明（renewal_proof.go）。
+	RenewalCert  string
+	RenewalProof []byte
+}
+
+// machineFingerprint returns the caller's value, or reads one from this host.
+//
+// **指紋が取れないことは異常ではない。** 読めない端末はこれまでどおり毎回新しい
+// ID で登録されるだけなので、登録は止めず、空のまま送る（台帳 P4-36）。
+func machineFingerprint(given string) string {
+	if given != "" {
+		return given
+	}
+	fp, err := machineid.Fingerprint()
+	if err != nil {
+		slog.Debug("端末の指紋を読めませんでした（登録は続けます。世代が繋がらないだけです）",
+			"error", err)
+		return ""
+	}
+	return fp
 }
 
 // EnrollResponse contains data returned from enrollment.
@@ -974,23 +1157,63 @@ type EnrollResponse struct {
 	AgentID    string
 	SignedCert string
 	CACert     string
+	// AgentToken is the per-agent REST secret (X-Agent-Token). Empty when the
+	// agent already holds one (a certificate renewal) or the server predates it.
+	AgentToken string
 }
 
 // Enroll registers this agent with the server using a one-time enrollment token.
 func (c *GRPCClient) Enroll(ctx context.Context, req *EnrollRequest) (*EnrollResponse, error) {
-	// Build a temporary insecure connection for enrollment (server cert only, no mTLS)
-	serverAddr := fmt.Sprintf("%s:%d",
-		extractHost(c.cfg.Server.URL),
-		c.cfg.Server.GRPCPort,
-	)
+	c.mu.RLock()
+	cfg := c.cfg
+	c.mu.RUnlock()
+	return Enroll(ctx, cfg, req)
+}
+
+// enrollPort is the port the Enroll RPC is served on.
+//
+// **Enroll を提供するのは取り込み（ingestion）だけ**です。以前は grpc_port
+// （api の 9090）へ掛けていたため、インストーラが書く設定（grpc_port = 9090 /
+// ingestion_grpc_port = 9091）のままでは、証明書の更新も初回登録も api に
+// 届いて Unimplemented で落ちていました。`--enroll` は grpc_port に 9091 を
+// 入れた専用の設定を作るので、ingestion_grpc_port が無いときは従来どおり
+// grpc_port を使います。
+func enrollPort(cfg *config.Config) int {
+	if cfg.Server.IngestionGRPCPort != 0 {
+		return cfg.Server.IngestionGRPCPort
+	}
+	return cfg.Server.GRPCPort
+}
+
+// Enroll calls the Enroll RPC without needing a running GRPCClient, so the
+// agent can enroll at start-up before its transport exists.
+//
+// cfg.Agent.ID, when set, travels as x-agent-id: the server then keeps that ID
+// instead of minting a new one, as long as no certificate was issued for it yet
+// (renewal is the other case — see the server's enrollAgentID). That is what
+// lets an installer-generated ID survive enrollment.
+func Enroll(ctx context.Context, cfg *config.Config, req *EnrollRequest) (*EnrollResponse, error) {
+	return enroll(ctx, cfg, req, nil)
+}
+
+// enroll is Enroll with an optional TLS config for the dial. A renewal passes
+// the agent's own mTLS config (buildTLSConfig): the server requires the current
+// client certificate on "renew:" and checks its CN against the token's agent.
+// New enrollment passes nil and connects with the CA only (it has no
+// certificate yet).
+func enroll(ctx context.Context, cfg *config.Config, req *EnrollRequest, renewalTLS *tls.Config) (*EnrollResponse, error) {
+	// Build a temporary connection for enrollment
+	serverAddr := enrollAddr(cfg)
 
 	// Use insecure connection when no CA cert is configured (TLS_ENABLED=false)
 	var dialCreds grpc.DialOption
-	if c.cfg.Server.CACert == "" {
+	if renewalTLS != nil {
+		dialCreds = grpc.WithTransportCredentials(credentials.NewTLS(renewalTLS))
+	} else if cfg.Server.CACert == "" {
 		slog.Info("CA証明書未設定 — 平文gRPCで登録")
 		dialCreds = grpc.WithTransportCredentials(insecure.NewCredentials())
 	} else {
-		caCert, err := os.ReadFile(c.cfg.Server.CACert)
+		caCert, err := os.ReadFile(cfg.Server.CACert)
 		if err != nil {
 			return nil, fmt.Errorf("read CA cert: %w", err)
 		}
@@ -1013,6 +1236,9 @@ func (c *GRPCClient) Enroll(ctx context.Context, req *EnrollRequest) (*EnrollRes
 	}
 	defer conn.Close()
 
+	if cfg.Agent.ID != "" {
+		ctx = metadata.AppendToOutgoingContext(ctx, "x-agent-id", cfg.Agent.ID)
+	}
 	client := v1.NewIngestionServiceClient(conn)
 	resp, err := client.Enroll(ctx, &v1.EnrollRequest{
 		EnrollmentToken: req.Token,
@@ -1021,6 +1247,9 @@ func (c *GRPCClient) Enroll(ctx context.Context, req *EnrollRequest) (*EnrollRes
 		OsVersion:       req.OSVersion,
 		IpAddresses:     req.IPs,
 		Csr:             req.CSR,
+		MachineId:       machineFingerprint(req.MachineID),
+		RenewalCert:     req.RenewalCert,
+		RenewalProof:    req.RenewalProof,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("enroll rpc: %w", err)
@@ -1030,6 +1259,7 @@ func (c *GRPCClient) Enroll(ctx context.Context, req *EnrollRequest) (*EnrollRes
 		AgentID:    resp.GetAgentId(),
 		SignedCert: resp.GetSignedCert(),
 		CACert:     resp.GetCaCert(),
+		AgentToken: resp.GetAgentToken(),
 	}, nil
 }
 
@@ -1061,12 +1291,37 @@ func (c *GRPCClient) RenewCertificate(ctx context.Context, renewalToken string) 
 	}
 	csrPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER}))
 
-	// Enroll with "renew:<token>" so the server validates it as a renewal.
-	resp, err := c.Enroll(ctx, &EnrollRequest{
+	// **更新はいまの証明書を提示する。** 取り込み口は Enroll を証明書なしで
+	// 受けるが、更新 (renew:) には検証済みの証明書と、その CN が更新トークンの
+	// 端末であることを求める（server/internal/ingestion の renewalCertCN）。
+	// 積まないと TLS の取り込み口では更新が一度も通らない。本接続と同じ設定
+	// なのでピン留めも効く。平文の構成（ca_cert 未設定）では従来どおり。
+	var renewalTLS *tls.Config
+	if cfg.Server.CACert != "" {
+		renewalTLS, err = c.buildTLSConfig()
+		if err != nil {
+			return fmt.Errorf("証明書の更新にはいまの証明書が要ります: %w", err)
+		}
+	}
+
+	// **いまの鍵を持っていることを証明する**（renewal_proof.go）。CA 署名口が
+	// 確かめるので、取り込みサービスが乗っ取られても、この端末の証明書は作れない。
+	// 一度でも証明つきで更新した端末は、以後それ無しの更新を断られる。
+	// 平文の構成（いまの証明書が無い）では送らない。古いサーバは項目を無視する。
+	req := &EnrollRequest{
 		Token:    "renew:" + renewalToken,
 		Hostname: cfg.Agent.Hostname,
 		CSR:      csrPEM,
-	})
+	}
+	if renewalTLS != nil && len(renewalTLS.Certificates) > 0 {
+		req.RenewalCert, req.RenewalProof, err = signRenewalProof(renewalTLS.Certificates[0], cfg.Agent.ID, renewalToken, csrDER)
+		if err != nil {
+			return fmt.Errorf("証明書の更新の所持証明を作れません: %w", err)
+		}
+	}
+
+	// Enroll with "renew:<token>" so the server validates it as a renewal.
+	resp, err := enroll(ctx, cfg, req, renewalTLS)
 	if err != nil {
 		return fmt.Errorf("renewal Enroll RPC失敗: %w", err)
 	}
@@ -1082,8 +1337,18 @@ func (c *GRPCClient) RenewCertificate(ctx context.Context, renewalToken string) 
 	if err := atomicWrite(cfg.Server.ClientCert, []byte(resp.SignedCert), 0600); err != nil {
 		return fmt.Errorf("証明書の保存に失敗しました: %w", err)
 	}
-	if err := atomicWrite(cfg.Server.ClientKey, keyPEM, 0600); err != nil {
+	// 鍵は keyfile で書く（Windows では 0600 が効かず、置き場所の ACL を継承する）。
+	if err := keyfile.WriteAtomic(cfg.Server.ClientKey, keyPEM); err != nil {
 		return fmt.Errorf("秘密鍵の保存に失敗しました: %w", err)
+	}
+
+	// 秘密値を持たないまま更新に来た端末には、サーバがここで発行します
+	// （持っている端末には空で返り、手元の値をそのまま使います）。
+	if resp.AgentToken != "" {
+		if err := agentauth.Save(resp.AgentToken); err != nil {
+			slog.Error("証明書の更新で受け取った REST の秘密値を保存できませんでした。"+
+				"再起動すると失われ、REST が 401 になります", "error", err)
+		}
 	}
 
 	slog.Info("mTLS証明書を更新しました",
@@ -1094,6 +1359,8 @@ func (c *GRPCClient) RenewCertificate(ctx context.Context, renewalToken string) 
 }
 
 // atomicWrite writes data to path by writing a temp file then renaming it.
+// On Windows the file inherits the directory's ACL (mode is not applied), so
+// it is for the certificate only; the key goes through keyfile.WriteAtomic.
 func atomicWrite(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".cert-renew-*")
@@ -1190,10 +1457,21 @@ func (c *GRPCClient) drainBuffer(ctx context.Context) {
 		// サーバから見ると、その端末は「切れていて、報告することが何も
 		// 無かった」ように見えます。溜めた分が丸ごと出てこないことと、
 		// 本当に何も起きなかったことの区別がつきません。
+		//
+		// ★**読めなかったときも戻らない**（技術見直し 2026-12-18 の B12）。
+		// 戻ると、次に繋がり直すまで（数日のこともある）吐き出しが止まる。
+		// 待って読み直す。同じ segment が読めないまま続けば、ReadBatch が
+		// それを脇へ退けて（数えて）先へ進むので、ここで永久には回らない。
 		if err != nil {
 			slog.Error("オフラインバッファを読み出せませんでした。"+
-				"溜めたイベントは送られていません", "error", err)
-			return
+				"溜めたイベントは送られていません（待って読み直します）",
+				"error", err, "retry_in", drainReadRetry)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(drainReadRetry):
+			}
+			continue
 		}
 		if len(rawBatch) == 0 {
 			return // 送るものが無い
@@ -1222,18 +1500,40 @@ func (c *GRPCClient) drainBuffer(ctx context.Context) {
 			// forces a reconnect; we stop draining and the batch stays buffered.
 			// sendWithWatchdog joins the send goroutine before returning, so passing
 			// &batch (a loop-local) is safe — it never outlives this iteration.
-			if err := c.sendWithWatchdog(func() error { return stream.Send(&batch) }); err != nil {
-				slog.Warn("drain send failed", "error", err)
-				return
+			// 古い版の agent が退避した通は大きさを割っていない。送り直す前に
+			// 割る（上限を超えた 1 通はサーバがストリームごと捨てる）。
+			// 途中で失敗したら Ack しないので、次の回に先頭から送り直す
+			// （送れた分は重なって届くが、失うよりよい）。
+			parts := splitBatchBySize(&batch, maxBatchBytes)
+			for i, part := range parts {
+				if err := c.sendTracked(stream, part); err != nil {
+					slog.Warn("drain send failed", "error", err)
+					// 失敗した通はサーバが受け取っていたかもしれない（時間切れの
+					// Send は書き終えていることがある）。ID と送り直しの印を付けて
+					// 書き直し、元の記録を外す（batch_ack.go）。元の記録のまま
+					// 残すと、次の接続で印なし（古い記録なら別の ID）で送り直され、
+					// サーバが重なりを落とせない。送れた前の通は受領待ちにある。
+					// 書けなかったら元の記録を残す（重なり得るが失わない）。
+					// ★Ack(1) を別に呼ばない。上限近くで書き直しが元の記録を
+					// 追い出すと、次の未送信の記録を消す（ReplaceHead）。
+					if rerr := c.rebufferUnsent(raw, parts[i:]); rerr != nil {
+						slog.Warn("送れなかった通を退避へ書き直せませんでした（元の記録を残します）", "error", rerr)
+					}
+					return
+				}
 			}
 			c.buffer.Ack(1)
 		}
-
-		if len(rawBatch) < batchSize {
-			return // drained
-		}
+		// ★「batchSize より少なかった＝吐き切った」とは読まない。ReadBatch は
+		// 後ろの segment が一時的に読めないとき、そこまでの分だけを返す。
+		// 吐き切ったかは、次の ReadBatch が空と nil を返すことで決める。
 	}
 }
+
+// drainReadRetry は、退避バッファを読めなかったときに読み直すまでの間隔。
+// ReadBatch が読めない segment を脇へ退けるのは 5 回以上・2 分以上続いてから
+// なので、この間隔なら約 2 分で先へ進む。試験が差し替える。
+var drainReadRetry = 30 * time.Second
 
 func (c *GRPCClient) waitForDisconnect(ctx context.Context) {
 	if c.conn == nil {
@@ -1255,6 +1555,51 @@ func (c *GRPCClient) waitForDisconnect(ctx context.Context) {
 		}
 	}
 }
+
+// IngestionAddr は Connect が gRPC で繋ぐ先（"ホスト:ポート"）を返す。
+//
+// server.grpc_address があればそれをそのまま使う。無ければ従来どおり
+// server.url のホストに ingestion_grpc_port を付ける —— 既存の端末の
+// 送り先はこの関数を入れる前と 1 文字も変わらない（書式も以前の
+// fmt.Sprintf("%s:%d", …) のまま）。
+//
+// ★REST（server.url）と gRPC の送り先を別々に動かせるようにするためのもの。
+// ライブレスポンスの callback_url の照合はこれを見ない（config.ServerConfig.GRPCAddress）。
+func IngestionAddr(cfg *config.Config) string {
+	if a := strings.TrimSpace(cfg.Server.GRPCAddress); a != "" {
+		return a
+	}
+	return fmt.Sprintf("%s:%d", extractHost(cfg.Server.URL), cfg.Server.IngestionGRPCPort)
+}
+
+// enrollAddr は Enroll RPC を掛ける先を返す。Enroll を提供するのは ingestion
+// なので、grpc_address があればイベントと同じ先へ掛ける。無ければ従来どおり
+// server.url のホストに enrollPort を付ける。
+func enrollAddr(cfg *config.Config) string {
+	if a := strings.TrimSpace(cfg.Server.GRPCAddress); a != "" {
+		return a
+	}
+	return fmt.Sprintf("%s:%d", extractHost(cfg.Server.URL), enrollPort(cfg))
+}
+
+// GRPCHost は gRPC で繋ぐ先のホスト名（ポートなし）を返す。隔離中も残す経路と、
+// エージェント自身の DNS 問い合わせを見分ける照合表に使う。grpc_address が
+// 無ければ ServerHost(server.url) と同じもの。
+func GRPCHost(cfg *config.Config) string {
+	if a := strings.TrimSpace(cfg.Server.GRPCAddress); a != "" {
+		if h, _, err := net.SplitHostPort(a); err == nil {
+			return h
+		}
+		return a
+	}
+	return extractHost(cfg.Server.URL)
+}
+
+// ServerHost は server.url のホスト名を返す（extractHost と同じもの）。
+// server.grpc_address が無ければ、Connect が gRPC で繋ぐ先のホストと同じ。
+// エージェント自身の DNS 問い合わせを見分けるのに、接続先と同じ取り出し方を使うため
+// （cmd/agent/selfdns.go）。grpc_address があるときの gRPC の先は GRPCHost。
+func ServerHost(rawURL string) string { return extractHost(rawURL) }
 
 func extractHost(rawURL string) string {
 	// Strip scheme (e.g. "http://")

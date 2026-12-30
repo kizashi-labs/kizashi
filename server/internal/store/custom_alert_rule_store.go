@@ -82,12 +82,22 @@ func scanCustomAlertRule(row interface {
 	return &r, nil
 }
 
-// List returns all custom alert rules ordered by created_at.
-func (s *CustomAlertRuleStore) List(ctx context.Context) ([]*CustomAlertRule, error) {
+// ★**どのメソッドもテナントを引数で取り、SQL で tenant_id を絞る**（migration 609）。
+// 072 からテナント列が無く、A 社の利用者が作ったルールが全テナントのイベントで
+// 発火し、B 社のルールを一覧・変更・削除できた（技術見直し 2026-12-18 の B10）。
+// RLS もあるが、試験の接続や名乗った接続では効かないので、絞り込みは SQL で持つ。
+// テナントが空なら何もしない（全テナントの意味に倒さない）。
+var errCustomAlertRuleNoTenant = errors.New("custom_alert_rules: テナントが空です")
+
+// List returns the tenant's custom alert rules ordered by created_at.
+func (s *CustomAlertRuleStore) List(ctx context.Context, tenantID string) ([]*CustomAlertRule, error) {
+	if tenantID == "" {
+		return nil, errCustomAlertRuleNoTenant
+	}
 	rows, err := s.pool.Query(ctx, fmt.Sprintf(
-		`SELECT %s FROM custom_alert_rules ORDER BY created_at ASC`,
+		`SELECT %s FROM custom_alert_rules WHERE tenant_id = $1::uuid ORDER BY created_at ASC`,
 		customAlertRuleSelectCols,
-	))
+	), tenantID)
 	if err != nil {
 		return nil, fmt.Errorf("custom_alert_rules list: %w", err)
 	}
@@ -127,7 +137,10 @@ type CreateCustomAlertRuleInput struct {
 }
 
 // Create inserts a new custom alert rule and returns the created record.
-func (s *CustomAlertRuleStore) Create(ctx context.Context, in CreateCustomAlertRuleInput) (*CustomAlertRule, error) {
+func (s *CustomAlertRuleStore) Create(ctx context.Context, tenantID string, in CreateCustomAlertRuleInput) (*CustomAlertRule, error) {
+	if tenantID == "" {
+		return nil, errCustomAlertRuleNoTenant
+	}
 	cond := in.Conditions
 	if len(cond) == 0 {
 		cond = json.RawMessage(`[]`)
@@ -140,12 +153,12 @@ func (s *CustomAlertRuleStore) Create(ctx context.Context, in CreateCustomAlertR
 		INSERT INTO custom_alert_rules
 		    (name, description, enabled, event_type, conditions,
 		     threshold_count, time_window_seconds, severity,
-		     alert_title, alert_description, mitre_tags, created_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		     alert_title, alert_description, mitre_tags, created_by, tenant_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::uuid)
 		RETURNING %s`, customAlertRuleSelectCols),
 		in.Name, in.Description, in.Enabled, in.EventType, []byte(cond),
 		in.ThresholdCount, in.TimeWindowSeconds, in.Severity,
-		in.AlertTitle, in.AlertDescription, tags, in.CreatedBy,
+		in.AlertTitle, in.AlertDescription, tags, in.CreatedBy, tenantID,
 	)
 	r, err := scanCustomAlertRule(row)
 	if err != nil {
@@ -154,12 +167,19 @@ func (s *CustomAlertRuleStore) Create(ctx context.Context, in CreateCustomAlertR
 	return r, nil
 }
 
-// Get returns a single custom alert rule by ID.
-func (s *CustomAlertRuleStore) Get(ctx context.Context, id string) (*CustomAlertRule, error) {
+// Get returns a single custom alert rule of the tenant by ID.
+// 他テナントの ID・UUID でない ID は ErrNotFound（他社のルールの有無を漏らさない）。
+func (s *CustomAlertRuleStore) Get(ctx context.Context, tenantID, id string) (*CustomAlertRule, error) {
+	if tenantID == "" {
+		return nil, errCustomAlertRuleNoTenant
+	}
+	if !isUUID(id) {
+		return nil, fmt.Errorf("custom alert rule not found: %s: %w", id, ErrNotFound)
+	}
 	row := s.pool.QueryRow(ctx, fmt.Sprintf(
-		`SELECT %s FROM custom_alert_rules WHERE id = $1`,
+		`SELECT %s FROM custom_alert_rules WHERE id = $1::uuid AND tenant_id = $2::uuid`,
 		customAlertRuleSelectCols,
-	), id)
+	), id, tenantID)
 	r, err := scanCustomAlertRule(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -186,7 +206,13 @@ type UpdateCustomAlertRuleInput struct {
 }
 
 // Update modifies an existing custom alert rule and returns the updated record.
-func (s *CustomAlertRuleStore) Update(ctx context.Context, id string, in UpdateCustomAlertRuleInput) (*CustomAlertRule, error) {
+func (s *CustomAlertRuleStore) Update(ctx context.Context, tenantID, id string, in UpdateCustomAlertRuleInput) (*CustomAlertRule, error) {
+	if tenantID == "" {
+		return nil, errCustomAlertRuleNoTenant
+	}
+	if !isUUID(id) {
+		return nil, fmt.Errorf("custom alert rule not found: %s: %w", id, ErrNotFound)
+	}
 	cond := in.Conditions
 	if len(cond) == 0 {
 		cond = json.RawMessage(`[]`)
@@ -209,11 +235,11 @@ func (s *CustomAlertRuleStore) Update(ctx context.Context, id string, in UpdateC
 		    alert_description  = $11,
 		    mitre_tags         = $12,
 		    updated_at         = NOW()
-		WHERE id = $1
+		WHERE id = $1::uuid AND tenant_id = $13::uuid
 		RETURNING %s`, customAlertRuleSelectCols),
 		id, in.Name, in.Description, in.Enabled, in.EventType, []byte(cond),
 		in.ThresholdCount, in.TimeWindowSeconds, in.Severity,
-		in.AlertTitle, in.AlertDescription, tags,
+		in.AlertTitle, in.AlertDescription, tags, tenantID,
 	)
 	r, err := scanCustomAlertRule(row)
 	if err != nil {
@@ -226,8 +252,15 @@ func (s *CustomAlertRuleStore) Update(ctx context.Context, id string, in UpdateC
 }
 
 // Delete removes a custom alert rule by ID.
-func (s *CustomAlertRuleStore) Delete(ctx context.Context, id string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM custom_alert_rules WHERE id = $1`, id)
+func (s *CustomAlertRuleStore) Delete(ctx context.Context, tenantID, id string) error {
+	if tenantID == "" {
+		return errCustomAlertRuleNoTenant
+	}
+	if !isUUID(id) {
+		return fmt.Errorf("custom alert rule not found: %s: %w", id, ErrNotFound)
+	}
+	tag, err := s.pool.Exec(ctx,
+		`DELETE FROM custom_alert_rules WHERE id = $1::uuid AND tenant_id = $2::uuid`, id, tenantID)
 	if err != nil {
 		return fmt.Errorf("custom_alert_rules delete: %w", err)
 	}
@@ -238,12 +271,18 @@ func (s *CustomAlertRuleStore) Delete(ctx context.Context, id string) error {
 }
 
 // Toggle flips the enabled state of a custom alert rule and returns the updated record.
-func (s *CustomAlertRuleStore) Toggle(ctx context.Context, id string) (*CustomAlertRule, error) {
+func (s *CustomAlertRuleStore) Toggle(ctx context.Context, tenantID, id string) (*CustomAlertRule, error) {
+	if tenantID == "" {
+		return nil, errCustomAlertRuleNoTenant
+	}
+	if !isUUID(id) {
+		return nil, fmt.Errorf("custom alert rule not found: %s: %w", id, ErrNotFound)
+	}
 	row := s.pool.QueryRow(ctx, fmt.Sprintf(`
 		UPDATE custom_alert_rules
 		SET enabled = NOT enabled, updated_at = NOW()
-		WHERE id = $1
-		RETURNING %s`, customAlertRuleSelectCols), id)
+		WHERE id = $1::uuid AND tenant_id = $2::uuid
+		RETURNING %s`, customAlertRuleSelectCols), id, tenantID)
 	r, err := scanCustomAlertRule(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -254,12 +293,15 @@ func (s *CustomAlertRuleStore) Toggle(ctx context.Context, id string) (*CustomAl
 	return r, nil
 }
 
-// ListEnabled returns all enabled custom alert rules.
-func (s *CustomAlertRuleStore) ListEnabled(ctx context.Context) ([]*CustomAlertRule, error) {
+// ListEnabled returns the tenant's enabled custom alert rules.
+func (s *CustomAlertRuleStore) ListEnabled(ctx context.Context, tenantID string) ([]*CustomAlertRule, error) {
+	if tenantID == "" {
+		return nil, errCustomAlertRuleNoTenant
+	}
 	rows, err := s.pool.Query(ctx, fmt.Sprintf(
-		`SELECT %s FROM custom_alert_rules WHERE enabled = true ORDER BY created_at ASC`,
+		`SELECT %s FROM custom_alert_rules WHERE enabled = true AND tenant_id = $1::uuid ORDER BY created_at ASC`,
 		customAlertRuleSelectCols,
-	))
+	), tenantID)
 	if err != nil {
 		return nil, fmt.Errorf("custom_alert_rules list_enabled: %w", err)
 	}

@@ -25,6 +25,8 @@ type WebhookTarget struct {
 	// It is part of the target rather than a separate lookup because the
 	// notifier already has the target in hand when it delivers.
 	RetryPolicy WebhookRetryPolicy `json:"retry_policy"`
+	// TenantID is the owner (migration 499). Empty means the default tenant.
+	TenantID string `json:"-"`
 }
 
 // WebhookRetryPolicy is how hard to try before a notification is dropped.
@@ -66,7 +68,8 @@ func (p WebhookRetryPolicy) Valid() bool {
 // there would be invisible until a delivery failed.
 const webhookColumns = `id, name, url, COALESCE(secret, ''), events, enabled,
 		       last_triggered_at, last_status, created_at, updated_at,
-		       max_retries, retry_delay_seconds, timeout_seconds`
+		       max_retries, retry_delay_seconds, timeout_seconds,
+		       COALESCE(tenant_id::text, '')`
 
 // WebhookStore handles CRUD for webhook_targets.
 type WebhookStore struct {
@@ -101,7 +104,7 @@ func (s *WebhookStore) List(ctx context.Context) ([]WebhookTarget, error) {
 			&t.ID, &t.Name, &t.URL, &t.Secret, &t.Events, &t.Enabled,
 			&t.LastTriggeredAt, &t.LastStatus, &t.CreatedAt, &t.UpdatedAt,
 			&t.RetryPolicy.MaxRetries, &t.RetryPolicy.RetryDelaySeconds,
-			&t.RetryPolicy.TimeoutSeconds,
+			&t.RetryPolicy.TimeoutSeconds, &t.TenantID,
 		); err != nil {
 			return nil, fmt.Errorf("webhookターゲット行のスキャンに失敗しました: %w", err)
 		}
@@ -116,6 +119,31 @@ func (s *WebhookStore) List(ctx context.Context) ([]WebhookTarget, error) {
 	return targets, nil
 }
 
+// ListForTenant returns one tenant's webhook targets.
+//
+// webhook_targets had no tenant column before migration 499: List returned
+// every tenant's targets (URL and signing secret) and the notifier sent every
+// tenant's alerts to all of them.
+func (s *WebhookStore) ListForTenant(ctx context.Context, tenantID string) ([]WebhookTarget, error) {
+	all, err := s.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]WebhookTarget, 0, len(all))
+	for _, t := range all {
+		if SameTenant(t.TenantID, tenantID) {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+// OwnedBy reports whether webhook target id belongs to tenantID.
+func (s *WebhookStore) OwnedBy(ctx context.Context, id, tenantID string) bool {
+	t, err := s.Get(ctx, id)
+	return err == nil && SameTenant(t.TenantID, tenantID)
+}
+
 // Get returns a single webhook target by ID.
 func (s *WebhookStore) Get(ctx context.Context, id string) (*WebhookTarget, error) {
 	var t WebhookTarget
@@ -127,7 +155,7 @@ func (s *WebhookStore) Get(ctx context.Context, id string) (*WebhookTarget, erro
 		&t.ID, &t.Name, &t.URL, &t.Secret, &t.Events, &t.Enabled,
 		&t.LastTriggeredAt, &t.LastStatus, &t.CreatedAt, &t.UpdatedAt,
 		&t.RetryPolicy.MaxRetries, &t.RetryPolicy.RetryDelaySeconds,
-		&t.RetryPolicy.TimeoutSeconds,
+		&t.RetryPolicy.TimeoutSeconds, &t.TenantID,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("webhookターゲットの取得に失敗しました: %w", err)
@@ -139,16 +167,16 @@ func (s *WebhookStore) Get(ctx context.Context, id string) (*WebhookTarget, erro
 func (s *WebhookStore) Create(ctx context.Context, t WebhookTarget) (*WebhookTarget, error) {
 	var created WebhookTarget
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO webhook_targets (name, url, secret, events, enabled)
-		VALUES ($1, $2, NULLIF($3, ''), $4, $5)
+		INSERT INTO webhook_targets (name, url, secret, events, enabled, tenant_id)
+		VALUES ($1, $2, NULLIF($3, ''), $4, $5, NULLIF($6, '')::uuid)
 		RETURNING `+webhookColumns,
-		t.Name, t.URL, t.Secret, t.Events, t.Enabled,
+		t.Name, t.URL, t.Secret, t.Events, t.Enabled, t.TenantID,
 	).Scan(
 		&created.ID, &created.Name, &created.URL, &created.Secret, &created.Events,
 		&created.Enabled, &created.LastTriggeredAt, &created.LastStatus,
 		&created.CreatedAt, &created.UpdatedAt,
 		&created.RetryPolicy.MaxRetries, &created.RetryPolicy.RetryDelaySeconds,
-		&created.RetryPolicy.TimeoutSeconds,
+		&created.RetryPolicy.TimeoutSeconds, &created.TenantID,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("webhookターゲットの作成に失敗しました: %w", err)
@@ -171,7 +199,7 @@ func (s *WebhookStore) Update(ctx context.Context, id string, t WebhookTarget) (
 		&updated.Enabled, &updated.LastTriggeredAt, &updated.LastStatus,
 		&updated.CreatedAt, &updated.UpdatedAt,
 		&updated.RetryPolicy.MaxRetries, &updated.RetryPolicy.RetryDelaySeconds,
-		&updated.RetryPolicy.TimeoutSeconds,
+		&updated.RetryPolicy.TimeoutSeconds, &updated.TenantID,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("webhookターゲットの更新に失敗しました: %w", err)
@@ -242,7 +270,7 @@ func (s *WebhookStore) ListEnabledForEvent(ctx context.Context, event string) ([
 			&t.ID, &t.Name, &t.URL, &t.Secret, &t.Events, &t.Enabled,
 			&t.LastTriggeredAt, &t.LastStatus, &t.CreatedAt, &t.UpdatedAt,
 			&t.RetryPolicy.MaxRetries, &t.RetryPolicy.RetryDelaySeconds,
-			&t.RetryPolicy.TimeoutSeconds,
+			&t.RetryPolicy.TimeoutSeconds, &t.TenantID,
 		); err != nil {
 			return nil, fmt.Errorf("webhook行のスキャンに失敗しました: %w", err)
 		}

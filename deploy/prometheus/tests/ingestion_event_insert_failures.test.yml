@@ -1,0 +1,65 @@
+# EDRIngestionEventWritesFailing の単体検査。
+#
+# **鳴る側と鳴らない側の両方**を固定します。片側だけだと、expr を
+# `vector(0)` に潰しても緑のままになります。
+rule_files:
+  - ../rules/edr-infra-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ── 捨てていなければ鳴らない（系列はあるが増えない）────────
+  - interval: 1m
+    name: "カウンタが増えなければ鳴らない"
+    input_series:
+      - series: 'edr_ingestion_event_insert_failures_total{job="edr-ingestion",instance="ingestion:8082"}'
+        values: '3+0x60'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: EDRIngestionEventWritesFailing
+        exp_alerts: []
+
+  # ── 捨て続けていれば for: 5m の後に鳴る ───────────────────
+  - interval: 1m
+    name: "捨て続けると鳴る"
+    input_series:
+      - series: 'edr_ingestion_event_insert_failures_total{job="edr-ingestion",instance="ingestion:8082"}'
+        values: '0+10x60'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: EDRIngestionEventWritesFailing
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EDRIngestionEventWritesFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: "edr-ingestion"
+              instance: "ingestion:8082"
+            exp_annotations:
+              summary: "取り込み口がイベントを DB に書けずに捨てています"
+              description: >-
+                直近 15 分で 150 件のイベントを events に書けず、捨てました。
+                agent は再送しないので、この分は戻りません。ingestion のログで
+                「イベントのDB保存に失敗しました」の error を見てください（DB の停止・
+                容量、または events の CHECK に無い event_type）。
+
+  # ── 1 件だけ捨てた後は、窓を過ぎれば戻る ─────────────────────
+  - interval: 1m
+    name: "1 件の後、15 分の窓を過ぎれば鳴り止む"
+    input_series:
+      - series: 'edr_ingestion_event_insert_failures_total{job="edr-ingestion",instance="ingestion:8082"}'
+        values: '0x10 1+0x60'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: EDRIngestionEventWritesFailing
+        exp_alerts: []
+
+  # ── 系列が無いときは鳴らない ───────────────────────────────
+  - interval: 1m
+    name: "系列が無いときは鳴らない"
+    input_series: []
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: EDRIngestionEventWritesFailing
+        exp_alerts: []

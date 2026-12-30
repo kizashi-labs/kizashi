@@ -47,6 +47,35 @@ type Reporter struct {
 	// on the on-disk layout, and so tests can observe delivery without touching
 	// a filesystem. Nil until SetUninstallGuardApplier is called.
 	applyGuard func(*UninstallGuardMaterial) error
+	// selfMemory reads the agent's OWN memory-ceiling state (P5-45). Nil until
+	// SetSelfMemoryFunc is called; then each heartbeat carries it.
+	selfMemory func() *SelfMemory
+	// ruleBundleVersion reads the rule-bundle version this endpoint has
+	// verified and applied (rulebundle.Client.CurrentVersion). Nil until
+	// SetRuleBundleVersionFunc is called.
+	ruleBundleVersion func() string
+}
+
+// SetRuleBundleVersionFunc sets where the applied rule-bundle version comes from.
+//
+// ★台帳 P4-21 の残り。端末はハートビートの応答で**配っている版**を受け取る
+// だけで、**自分が適用した版**を申告していなかった。どの端末に一式が届いたかは、
+// 端末のログを SSM で読むしか確かめられなかった。申告するのは検証を通って
+// 置いた版だけで（控えの検証に落ちた版は名乗らない）、まだ何も無ければ
+// 欄ごと送らない —— サーバは前の値を保つ。
+func (r *Reporter) SetRuleBundleVersionFunc(f func() string) {
+	r.ruleBundleVersion = f
+}
+
+// SetSelfMemoryFunc sets where the agent's own memory-ceiling state comes from.
+//
+// ★P5-45 の残り半分です。上限を超え続けていることは 1.4.55 から
+// 300 秒ごとの資源の行（`mem_over_limit_sustained`）に出ますが、**それは
+// 端末のログにしか無く、サーバからは見えませんでした。** RHEL 機は 12 日間
+// 超え続け、気づいたのは人が端末のログを読んだからです。ハートビートに
+// 載せると、サーバは `agents` の列に持ち、健全性アラータが数えて鳴らします。
+func (r *Reporter) SetSelfMemoryFunc(f func() *SelfMemory) {
+	r.selfMemory = f
 }
 
 // SetIsolateFunc sets what to run when the server says this host should be
@@ -129,6 +158,27 @@ type HeartbeatRequest struct {
 	// "file=poll(eBPF非対応) network=ebpf process=ebpf". Free-form and for humans:
 	// alerting keys off TelemetryMode, this explains it.
 	TelemetryDetail string
+	// SelfMemory is the agent's OWN memory-ceiling state — not the endpoint's
+	// (that is MemoryUsageMB). Nil when not wired: the server then leaves its
+	// columns as they were, so "not reported" stays distinct from "under".
+	SelfMemory *SelfMemory
+	// RuleBundleVersion is the rule-bundle version this endpoint has verified
+	// and applied. Empty when it holds none; then neither transport sends the
+	// field, and the server keeps what it had (an empty value never overwrites).
+	RuleBundleVersion string
+}
+
+// SelfMemory is what the resource throttle knows about the agent's own memory
+// ceiling (P5-45).
+//
+// ★Sustained is decided on the endpoint, not recomputed by the server from
+// OverLimitS: the threshold (resource.sustainedOverLimitTicks) lives next to
+// the measurement, and two copies of it would drift. OverLimitS is sent too so
+// a reader can tell 5 minutes from 12 days.
+type SelfMemory struct {
+	LimitMB    uint64 // the ceiling in force (built-in default or policy)
+	OverLimitS uint64 // consecutive seconds over it; 0 when under
+	Sustained  bool   // over it long enough to count as staying over
 }
 
 // HeartbeatResponse from the server.
@@ -255,6 +305,14 @@ func (r *Reporter) sendOnce(ctx context.Context) {
 
 	if r.buffered != nil {
 		req.EventsBuffered = r.buffered()
+	}
+
+	if r.selfMemory != nil {
+		req.SelfMemory = r.selfMemory()
+	}
+
+	if r.ruleBundleVersion != nil {
+		req.RuleBundleVersion = r.ruleBundleVersion()
 	}
 
 	resp, err := r.sender.SendHeartbeat(ctx, req)

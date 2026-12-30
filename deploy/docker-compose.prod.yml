@@ -13,18 +13,38 @@
 #   docker compose -f docker-compose.prod.yml up -d --build
 # Prerequisites: copy .env.prod.example to .env.prod and fill in all values
 
+# コンテナのログの上限（1 コンテナあたり 100MB × 3 本 = 300MB）。
+#
+# Docker の既定（json-file）には上限がなく、消えるのはコンテナを作り直したときだけ。
+# ホストの daemon.json で抑えていない環境では、ログがディスクを使い切るまで増える
+# （2026-12-28 実測: 手元のデモで 14GB）。サービスを足すときは logging も書くこと。
+x-logging: &capped-logging
+  driver: json-file
+  options:
+    max-size: "100m"
+    max-file: "3"
+
 services:
 
   # ─── Reverse Proxy & SSL ──────────────────────────────────────
 
   nginx:
+    logging: *capped-logging
     image: nginx:1.27-alpine
     restart: unless-stopped
+    # ★設定は**ディレクトリごと**配り、-c で指す（P4-25）。単一ファイルの mount
+    # （./nginx/nginx.conf:/etc/nginx/nginx.conf）は、エディタや git checkout が
+    # ファイルを置き換える（＝新しい inode になる）と、コンテナが古い実体を掴んだ
+    # ままになり、`nginx -s reload` しても古い設定を読み直すだけだった
+    # （prometheus.yml は 2026-11-12 に検証EC2 で実際にずれた。#1992）。
+    # /etc/nginx そのものに被せると mime.types などイメージ側のファイルが
+    # 隠れるので、別の場所に置く（nginx.conf は mime.types を絶対パスで読む）。
+    command: ["nginx", "-c", "/etc/nginx/edr/nginx.conf", "-g", "daemon off;"]
     ports:
       - "80:80"
       - "443:443"
     volumes:
-      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx:/etc/nginx/edr:ro
       - ./certbot/www:/var/www/certbot:ro
       - ./certbot/conf:/etc/letsencrypt:ro
     networks:
@@ -33,7 +53,7 @@ services:
       - frontend
       - api
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost/healthz 2>/dev/null || nginx -t"]
+      test: ["CMD-SHELL", "wget -qO- http://localhost/healthz 2>/dev/null || nginx -t -c /etc/nginx/edr/nginx.conf"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -43,6 +63,7 @@ services:
           memory: 128M
 
   certbot:
+    logging: *capped-logging
     image: certbot/certbot
     restart: unless-stopped
     volumes:
@@ -56,6 +77,7 @@ services:
   # ─── Frontend ─────────────────────────────────────────────────
 
   frontend:
+    logging: *capped-logging
     build:
       context: ..
       dockerfile: deploy/docker/frontend.Dockerfile
@@ -68,14 +90,16 @@ services:
     restart: unless-stopped
     expose:
       - "3000"
-    environment:
-      NEXTAUTH_URL: ${EDR_BASE_URL}
-      NEXTAUTH_SECRET: ${NEXTAUTH_SECRET}
+    # ★NEXTAUTH_URL / NEXTAUTH_SECRET は置かないこと。**next-auth は
+    # 依存に入っておらず（frontend/package.json）、frontend は
+    # process.env.NEXTAUTH_* を 1 か所も読みません**（2026-11-11 実測）。
+    # 認証は lib/auth.tsx の自前 AuthProvider（JWT を localStorage）です。
     networks:
       - internal
       - public
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/ || exit 1"]
+      # localhost は ::1 が先に選ばれる。画面は 0.0.0.0（IPv4）でしか待ち受けない。
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3000/ || exit 1"]
       interval: 30s
       timeout: 10s
       start_period: 20s
@@ -88,18 +112,40 @@ services:
   # ─── API Service ──────────────────────────────────────────────
 
   api:
+    logging: *capped-logging
     build:
       context: ..
       dockerfile: deploy/docker/server.Dockerfile
       args:
         SERVICE: api
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
     restart: unless-stopped
     expose:
       - "8080"
     env_file:
       - .env.prod
+    environment:
+      # ingestion と同じ値を渡す。true のとき、サーバが配るインストーラ
+      # （/api/v1/installer/...）は CERT_DIR/ca.crt を持ち、TLS で登録する。
+      # 食い違うと、配ったインストーラの端末が取り込み口に繋がらない。
+      INGESTION_TLS_ENABLED: ${INGESTION_TLS_ENABLED:-true}
+      CERT_DIR: /certs
+      # 取り込み口のサーバ証明書を発行してよい名前（ingestion と同じ値）。
+      # CA の秘密鍵は api だけが持ち、ingestion は api の内部署名口に依頼する。
+      INGESTION_TLS_HOSTS: ${INGESTION_TLS_HOSTS:-}
+    volumes:
+      # ../certs（ca.key を含む）を載せてよいのは api だけ。
+      - ../certs:/certs:ro
+      # CA 署名口の共有鍵。api が作り、ingestion が読み取りのみで載せる。
+      - ca_signer:/run/edr-signer
+      # 検知エンジンの DB パスワード（edr_detect）。api が置き、detection が読み取りのみで載せる。
+      - detect_db:/run/edr-detect-db
     networks:
       - internal
+      # 通知（SMTP/webhook/Slack）・ライセンス確認・更新の取得はここから出る。
+      # internal は internal:true で既定ゲートウェイが無いため、片方だけだと
+      # 送信は "network is unreachable" で全滅する。
+      - public
     depends_on:
       postgres:
         condition: service_healthy
@@ -119,31 +165,59 @@ services:
   # ─── Detection Engine ─────────────────────────────────────────
 
   detection:
+    logging: *capped-logging
     build:
       context: ..
       dockerfile: deploy/docker/server.Dockerfile
       args:
         SERVICE: detection
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
     restart: unless-stopped
     expose:
-      - "9090"
+      - "8081"
     env_file:
       - .env.prod
     environment:
-      GRPC_PORT: "9090"
+      # GRPC_PORT は渡しません。cmd/detection は gRPC サーバを持たず、
+      # 読むのは METRICS_PORT だけです（実測 2026-10-12）。
       RULES_DIR: /rules
+      # **detection に所有者の資格情報は渡さない。** 専用ロール edr_detect
+      # （migration 562。認証・資格情報の表に届かない）で繋ぎ、パスワードは api が
+      # detect_db ボリュームに置いたファイルから読む（cmd/detection/dburl.go）。
+      DETECT_DATABASE_URL: postgres://edr_detect@postgres:5432/edrplatform?sslmode=disable
+      # env_file は SMTP・Claude の鍵など detection が使う値も運ぶので残すが、
+      # .env.prod にある**所有者の資格情報と、detection が使わない秘密は空で上書きする**
+      # （environment は env_file に勝つ）。ingestion と違って env_file を外さないのは、
+      # この版では `${…}` の展開元が .env.prod ではなく、列挙すると値が届かないから。
+      # envcheck の TestDetectionGetsNoOwnerCredentials が固定している。
+      PGPASSWORD: ""
+      POSTGRES_PASSWORD: ""
+      DATABASE_URL: ""
+      APP_DATABASE_URL: ""
+      JWT_SECRET: ""
+      ADMIN_PASSWORD: ""
+      MDM_MASTER_KEY: ""
+      STRIPE_SECRET_KEY: ""
+      STRIPE_WEBHOOK_SECRET: ""
+      AWS_ACCESS_KEY_ID: ""
+      AWS_SECRET_ACCESS_KEY: ""
+      GRAFANA_PASSWORD: ""
     volumes:
       - ../rules:/rules:ro
-      - ../certs:/certs:ro
+      # edr_detect のパスワード。api が置き、detection は読み取りのみ。
+      - detect_db:/run/edr-detect-db:ro
     networks:
       - internal
+      # ★通知・SOAR・エンリッチの送信元は detection。internal だけでは出られない。
+      - public
     depends_on:
       postgres:
         condition: service_healthy
       nats:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "nc -z localhost 9090 || exit 1"]
+      # cmd/detection が開けるのは METRICS_PORT（既定 8081）だけ。/readyz は DB と NATS も見る。
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8081/readyz || exit 1"]
       interval: 30s
       timeout: 10s
       start_period: 20s
@@ -156,26 +230,68 @@ services:
   # ─── Ingestion (Agent gRPC endpoint) ──────────────────────────
   # Agents open mTLS gRPC connections directly to this port,
   # bypassing nginx (gRPC termination not configured on reverse proxy).
+  #
+  # Enroll だけはクライアント証明書なしで受け（証明書をもらうための RPC）、
+  # それ以外の RPC と証明書の更新には検証済みの証明書を要求する
+  # （server/internal/ingestion/client_auth.go）。登録の認証は登録トークン
+  # なので、管理画面で発行してから端末を登録すること（未発行なら全て拒否）。
+  #
+  # ../certs に置くもの（手で作る。docs/ops/取り込み口のTLS有効化.md の手順 1。
+  # deploy/scripts/server-setup.sh はルートの compose で起動するので作らない）:
+  #   ca.crt / ca.key   端末証明書に署名する CA。ca.crt は端末にも配る。
+  #                     **api だけが載せる**（ingestion は api の署名口に依頼する）
+  #   server.crt / .key 取り込み口のサーバ証明書。ca.crt で署名し、端末が
+  #                     接続に使うホスト名／IP を SAN に入れる（CN だけでは
+  #                     Go のクライアントが検証に失敗する）
+  #
+  # 平文で動いている端末がいる配備は、先に docs/ops/エージェントのmTLS移行手順.md
+  # で移すこと。それまでは INGESTION_TLS_ENABLED=false で平文のまま（api も同じ
+  # 値を読む）。**.env.prod に書いても効かない**: ${...} の展開はシェルの環境変数か
+  # deploy/.env から読まれ、env_file の値は下の environment に上書きされる。
 
   ingestion:
+    logging: *capped-logging
     build:
       context: ..
       dockerfile: deploy/docker/server.Dockerfile
       args:
         SERVICE: ingestion
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
     restart: unless-stopped
     ports:
       - "9091:9091"
-    env_file:
-      - .env.prod
+    # ★**env_file: .env.prod は渡さない。** .env.prod には JWT_SECRET・ADMIN_PASSWORD・
+    # MDM_MASTER_KEY・Stripe / AWS / SMTP の秘密・CLAUDE_API_KEY、そしてスーパーユーザの
+    # PGPASSWORD / POSTGRES_PASSWORD が入っている。以前はこれを丸ごと渡していたので、
+    # 9091 から乗っ取られれば全部が出ていった。ingestion が読む変数だけをここに書く
+    # （足すときは server/cmd/ingestion と、それが取り込むパッケージが読むものに限る）。
     environment:
       GRPC_PORT: "9091"
+      NATS_URL: nats://nats:4222
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      # 専用の最小権限ロール edr_ingest（migration 560）。パスワードは api が
+      # ca_signer ボリュームに置く。**このオンサイト版は migration を手で流す
+      # （RUN_MIGRATIONS=false）ので、560 を当てるまで ingestion は起動しない**
+      # （黙って所有者で繋ぎ直しはしない）。
+      INGEST_DATABASE_URL: postgres://edr_ingest@postgres:5432/edrplatform?sslmode=disable
       # 隔離中も到達させるアドレス（IPv4 の単一アドレスまたは CIDR、カンマ区切り）。
       # 隔離コマンドを組み立てるのは ingestion なので、このサービスに配らないと効かない。
       ISOLATION_ALLOW_IPS: ${ISOLATION_ALLOW_IPS:-}
-      TLS_ENABLED: "false"
+      TLS_ENABLED: ${INGESTION_TLS_ENABLED:-true}
+      # 下の volumes でサーバ証明書の 2 ファイルだけを /tls に載せている。
+      # INGESTION_TLS_CERT_FILE を空にすると、起動時に鍵をここで作り、api の
+      # 署名口から INGESTION_TLS_HOSTS 宛ての証明書を受け取る（server/cmd/ingestion/tls.go）。
+      TLS_CERT_FILE: ${INGESTION_TLS_CERT_FILE-/tls/server.crt}
+      TLS_KEY_FILE: ${INGESTION_TLS_KEY_FILE-/tls/server.key}
+      INGESTION_TLS_HOSTS: ${INGESTION_TLS_HOSTS:-}
+      # ★**CA の秘密鍵はこのコンテナに渡さない**（9091 を公開している）。
+      # 端末証明書の署名と CA 証明書は api の内部署名口から受け取る。
+      CA_SIGNER_URL: http://api:8092
     volumes:
-      - ../certs:/certs:ro
+      # ../certs をディレクトリごと載せない（ca.key が入っている）。
+      - ../certs/server.crt:/tls/server.crt:ro
+      - ../certs/server.key:/tls/server.key:ro
+      - ca_signer:/run/edr-signer:ro
     networks:
       - internal
       - public
@@ -198,12 +314,32 @@ services:
   # ─── Database ─────────────────────────────────────────────────
 
   postgres:
+    logging: *capped-logging
     image: timescale/timescaledb:latest-pg16
     restart: unless-stopped
+    # ★**この compose は単独で起動する**（冒頭の Usage と
+    # `deploy/scripts/signup-deploy.sh` の `COMPOSE=` を見ること）。root の
+    # docker-compose.yml を重ねないので、**telemetry は自分で止める。**
+    #
+    # 既定の `basic` は 24 時間ごとに Timescale Inc.（米国）へ報告を送ろうと
+    # する。顧客データではないが `db_uuid`（導入ごとに永続する識別子）・
+    # データ量・SQL エラーコードの集計などが入り、
+    # `docs/enterprise/データ居住要件.md` の「越境転送は明示的オプトイン」と
+    # 食い違う。理由の詳細は root の docker-compose.yml の注記を参照。
+    #
+    # `max_connections` はここでは指定しない（この構成には root 側の
+    # 事情が無く、以前からイメージの既定で動いている）。**この行で増やすのは
+    # telemetry の指定だけ。**
+    command: ["postgres", "-c", "timescaledb.telemetry_level=off"]
     environment:
       POSTGRES_DB: edrplatform
       POSTGRES_USER: edr
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    # Docker の /dev/shm 既定は 64 MB。PostgreSQL の並列ワーカー（VACUUM も含む）は
+    # 動的共有メモリをここに置くので、既定のままだと "could not resize shared
+    # memory segment … No space left on device" で落ちる。VACUUM が落ちると
+    # 可視性マップが古いままになり、Index Only Scan が行ごとにヒープを読む。
+    shm_size: 1gb
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ../server/migrations:/docker-entrypoint-initdb.d:ro
@@ -224,6 +360,7 @@ services:
   # ─── Messaging ────────────────────────────────────────────────
 
   nats:
+    logging: *capped-logging
     image: nats:2-alpine
     restart: unless-stopped
     command: >
@@ -259,3 +396,5 @@ networks:
 volumes:
   pgdata:
   nats_data:
+  ca_signer:
+  detect_db:

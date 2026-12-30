@@ -63,6 +63,57 @@ type FIMCollector struct {
 	// ディレクトリ配下のファイルを「削除された」と報告すると、
 	// `/usr/bin` の1回の失敗で 1000 件以上の偽の削除が出ます。
 	blocked []string
+
+	// meta — 前回ハッシュを計算したときのサイズと更新時刻。
+	//
+	// ★**変わっていないファイルを毎回読み直さない。** 以前は 60 秒ごとに
+	// 全対象を開いて SHA-256 を計算し直していた。Windows の既定の対象
+	// （System32 直下 3,955 件＋SysWOW64 直下 2,622 件＝2.61 GB）を毎分読み、
+	// 検証端末 ENDPOINT-02 でエージェントの読み込みが 62 時間で 9,747 GB、
+	// CPU が 1 コアの 148%（2 コアの端末の約 74%）に張り付いていた
+	// （2026-10-18 実測。FIM が無効の ENDPOINT-01 は 14%）。
+	//
+	// サイズと更新時刻が前回と同じなら前回のハッシュを使い、変わったものだけ
+	// 読む。タイムスタンプを戻して中身だけ書き換える改ざんは、fullEvery ごとの
+	// 全件の計算し直しで拾う（Tripwire / OSSEC と同じ考え方）。
+	meta map[string]fileMeta
+	// lastFull — 最後に全件を計算し直した時刻。fullEvery — その間隔。
+	lastFull  time.Time
+	fullEvery time.Duration
+	// now は試験で差し替える。
+	now func() time.Time
+}
+
+// fileMeta is the cheap fingerprint checked before re-hashing a file.
+type fileMeta struct {
+	size    int64
+	modTime int64 // UnixNano
+}
+
+// fimFullRehashEvery is how often every watched file is re-hashed regardless of
+// its size / mtime (catches content changes with a restored timestamp).
+const fimFullRehashEvery = 6 * time.Hour
+
+// statFn is the stat the collector calls (swapped in tests).
+var statFn = os.Stat
+
+// ensureMetaState fills fields a struct literal may leave zero. fullEvery 0
+// means "re-hash everything every scan" (the behaviour before meta existed).
+func (f *FIMCollector) ensureMetaState() {
+	if f.meta == nil {
+		f.meta = make(map[string]fileMeta)
+	}
+	if f.now == nil {
+		f.now = time.Now
+	}
+}
+
+func metaOf(p string) (fileMeta, bool) {
+	fi, err := statFn(p)
+	if err != nil || !fi.Mode().IsRegular() {
+		return fileMeta{}, false
+	}
+	return fileMeta{size: fi.Size(), modTime: fi.ModTime().UnixNano()}, true
 }
 
 // NewFIMCollector creates a FIMCollector with the platform default rules.
@@ -77,6 +128,9 @@ func NewFIMCollector(sender EventSender, agentID string, interval time.Duration)
 		rules:      defaultFIMRules(),
 		interval:   interval,
 		hashes:     make(map[string]string),
+		meta:       make(map[string]fileMeta),
+		fullEvery:  fimFullRehashEvery,
+		now:        time.Now,
 		unreadable: make(map[string]struct{}),
 	}
 }
@@ -137,8 +191,11 @@ func (f *FIMCollector) Run(ctx context.Context) {
 // seedHashes performs the first scan without emitting events, establishing
 // the baseline state for subsequent comparisons.
 func (f *FIMCollector) seedHashes() {
+	f.ensureMetaState()
 	paths := f.expandRules()
+	f.lastFull = f.now()
 	for _, p := range paths {
+		m, mok := metaOf(p)
 		h, err := hashFileFn(p)
 		if err != nil {
 			// Permission errors etc. — record empty string as sentinel.
@@ -147,6 +204,9 @@ func (f *FIMCollector) seedHashes() {
 			continue
 		}
 		f.hashes[p] = h
+		if mok {
+			f.meta[p] = m
+		}
 	}
 	f.reportCoverage()
 }
@@ -187,8 +247,26 @@ func (f *FIMCollector) scan(ctx context.Context) {
 		currentSet[p] = struct{}{}
 	}
 
+	// 全件を計算し直す周回か（タイムスタンプを戻した改ざんを拾う）。
+	f.ensureMetaState()
+	now := f.now()
+	full := now.Sub(f.lastFull) >= f.fullEvery
+	if full {
+		f.lastFull = now
+	}
+
 	// Check for modified / created files.
 	for _, p := range current {
+		m, mok := metaOf(p)
+		if !full && mok {
+			if prevMeta, ok := f.meta[p]; ok && prevMeta == m {
+				if prev, known := f.hashes[p]; known && prev != "" {
+					// サイズも更新時刻も前回と同じ。読み直さない。
+					delete(f.unreadable, p)
+					continue
+				}
+			}
+		}
 		h, err := hashFileFn(p)
 		if err != nil {
 			if !os.IsPermission(err) && !os.IsNotExist(err) {
@@ -224,6 +302,11 @@ func (f *FIMCollector) scan(ctx context.Context) {
 			f.emitEvent(ctx, p, "modified", prev, h)
 		}
 		f.hashes[p] = h
+		if mok {
+			f.meta[p] = m
+		} else {
+			delete(f.meta, p)
+		}
 	}
 
 	// Check for deleted files (were in previous scan, not in current).
@@ -247,9 +330,52 @@ func (f *FIMCollector) scan(ctx context.Context) {
 		f.emitEvent(ctx, p, "deleted", prevHash, "")
 		delete(f.hashes, p)
 		delete(f.unreadable, p)
+		delete(f.meta, p)
 	}
 
 	f.reportCoverage()
+}
+
+// markBlocked records base as a watch target this scan could not look at, in
+// both the configured form and the resolved form.
+//
+// ★ **両方の形で控える。** ディレクトリの走査は根を実体に解決してから歩き、
+// 配下を実体側のパスで記録する（#1328。`/bin` と `/usr/bin` を二重に数えない
+// ため）。設定どおりのパスだけを控えると、実体側のパスで記録した基準値が
+// isBlocked に当たらず、根が一時的に見えなくなっただけで**全部が削除として
+// 上がる**。2026-10-01 の Windows CI で実際に出た（8.3 短縮名 `RUNNER~1` が
+// 実体の `runneradmin` に解決されていた）。Linux でも、symlink を祖先に持つ
+// 監視対象で同じ形になる。
+func (f *FIMCollector) markBlocked(base string) {
+	f.blocked = append(f.blocked, base)
+	if r := resolveExistingPrefix(base); r != base {
+		f.blocked = append(f.blocked, r)
+	}
+}
+
+// resolveExistingPrefix resolves symlinks (and, on Windows, 8.3 short names)
+// in the longest existing prefix of p and re-attaches the rest.
+//
+// 見に行けない根は、それ自体を EvalSymlinks できない（stat が失敗している）。
+// 親を辿って、解決できたところまでを実体に直す。どこも解決できなければ p を
+// そのまま返す。
+func resolveExistingPrefix(p string) string {
+	var rest []string
+	cur := p
+	for {
+		if r, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(rest) - 1; i >= 0; i-- {
+				r = filepath.Join(r, rest[i])
+			}
+			return r
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return p
+		}
+		rest = append(rest, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 // isBlocked reports whether p sits under a watch target this scan could not
@@ -303,7 +429,7 @@ func (f *FIMCollector) expandRules() []string {
 				// 黙って飛ばすと、配下のファイルが currentSet から落ちて
 				// 削除として報告され、基準値まで消えます。
 				if !os.IsNotExist(err) || ancestorIsNotADirectory(base) {
-					f.blocked = append(f.blocked, base)
+					f.markBlocked(base)
 					slog.Warn("[fim] 監視対象を見に行けません。"+
 						"**この配下は「変更なし」ではなく「見ていない」です**",
 						"path", base, "error", err)
@@ -317,6 +443,31 @@ func (f *FIMCollector) expandRules() []string {
 			}
 
 			// Directory — walk it.
+			//
+			// **root が symlink のときは実体に解決してから歩く。**
+			// `os.Stat` は symlink を辿るのでここまで来られるが、
+			// `filepath.WalkDir` は辿らない —— root を `os.Lstat` で見るため、
+			// symlink は「ディレクトリではないもの」として walkFn に渡り、
+			// ファイルとしてハッシュ計算に回る。開く側 (`os.Open`) は辿るので
+			// 開いた先はディレクトリになり、`read /bin: is a directory` で
+			// 永久に失敗する。
+			//
+			// `/bin` と `/sbin` は usrmerge のディストリ（RHEL 10、近年の
+			// Debian / Ubuntu）では `/usr/bin` `/usr/sbin` への symlink で、
+			// 既定の監視対象に入っている。実測 (2026-09-28、検証環境の RHEL):
+			// 60 秒ごとに unreadable=2 が立ち続け、**telemetry_mode が恒久的に
+			// failed** になっていた。そうなると本当に読めないファイルが出ても
+			// 区別が付かない（件数が 2 から 3 に変わるだけ）。
+			//
+			// 解決するのは root 自体の symlink だけ（resolveRootLink）。
+			// filepath.EvalSymlinks はパス全体を正規化し、Windows では 8.3 の
+			// 短い名前（C:\Users\RUNNER~1）を長い名前に書き換える。そうすると
+			// 走査で記録するパスが、ルールに書かれた綴りや「見に行けなかった」
+			// 範囲（blocked）の綴りと食い違い、イベントが別のパスで出て、
+			// 見に行けなかっただけの配下を削除として報告する（2026-10-01、
+			// Windows の CI で FIM の検査 6 本が落ちて見つかった）。
+			walkRoot := resolveRootLink(base)
+
 			walkFn := func(path string, d os.DirEntry, walkErr error) error {
 				if walkErr != nil {
 					slog.Warn("[fim] ディレクトリ走査エラー", "path", path, "error", walkErr)
@@ -328,7 +479,7 @@ func (f *FIMCollector) expandRules() []string {
 					return nil // keep walking
 				}
 				if d.IsDir() {
-					if !rule.Recursive && path != base {
+					if !rule.Recursive && path != walkRoot {
 						return filepath.SkipDir
 					}
 					return nil
@@ -337,13 +488,67 @@ func (f *FIMCollector) expandRules() []string {
 				return nil
 			}
 
-			if err := filepath.WalkDir(base, walkFn); err != nil {
-				slog.Warn("[fim] WalkDir エラー", "path", base, "error", err)
+			if err := filepath.WalkDir(walkRoot, walkFn); err != nil {
+				slog.Warn("[fim] WalkDir エラー", "path", walkRoot, "error", err)
 			}
 		}
 	}
 
 	return paths
+}
+
+// maxRootLinkHops bounds resolveRootLink, so a symlink loop cannot hang the scan.
+const maxRootLinkHops = 40
+
+// resolveRootLink follows p while p itself is a symlink and returns where it
+// ends. Unlike filepath.EvalSymlinks it leaves the rest of the path as written:
+// ancestors are not resolved and, on Windows, 8.3 short names are not expanded.
+// A relative link target is taken relative to the link's own directory, so
+// /bin -> usr/bin becomes /usr/bin, the same spelling a rule for /usr/bin
+// walks; the two rules then list each file once.
+//
+// 字句で組んだ行き先は、実体と食い違うことがある。相対の行き先の `..` を
+// カーネルは実体の親で辿るが、ここでは名前の上で畳む（/opt が symlink のとき、
+// /opt/app -> ../data の実体は /opt の実体の隣で、字句の /data ではない）。
+// 食い違うと、そのルールは何も見ないか、別の中身を見る。字句の結果が symlink
+// でなく、p と同じ実体のときだけそれを使い、それ以外（食い違い、Readlink の
+// 失敗で symlink のまま残った場合）は filepath.EvalSymlinks の名前で歩く ——
+// 綴りは揃わないが、見る中身は正しい。
+func resolveRootLink(p string) string {
+	lexical := p
+	for i := 0; i < maxRootLinkHops; i++ {
+		fi, lErr := os.Lstat(lexical)
+		if lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			if target, rErr := os.Readlink(lexical); rErr == nil {
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(lexical), target)
+				}
+				lexical = filepath.Clean(target)
+				continue
+			}
+		}
+		break
+	}
+	if lexical == p || (!isSymlink(lexical) && sameFile(lexical, p)) {
+		return lexical
+	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	// 解決できない（壊れたリンクなど）。続く WalkDir の walkErr が blocked に控える。
+	return p
+}
+
+func isSymlink(p string) bool {
+	fi, err := os.Lstat(p)
+	return err == nil && fi.Mode()&os.ModeSymlink != 0
+}
+
+// sameFile は、a と b が（symlink を辿った先で）同じ実体か。
+func sameFile(a, b string) bool {
+	ai, aErr := os.Stat(a)
+	bi, bErr := os.Stat(b)
+	return aErr == nil && bErr == nil && os.SameFile(ai, bi)
 }
 
 // expandGlob returns the concrete paths a rule Path refers to. If the path
@@ -425,6 +630,10 @@ var hashFileFn = hashFile
 // hashFile reads a file and returns its SHA-256 hex digest.
 // Errors (including permission errors) are returned to the caller.
 func hashFile(path string) (string, error) {
+	// **読む前に記録する。** これを怠ると、自分のハッシュ計算が Linux の
+	// IN_ACCESS 監視に拾われ、エージェントが自分の読み取りを
+	// 「機微ファイルの不審な読み取り」として報告します（selfread.go 参照）。
+	defer MarkSelfRead(path)()
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err

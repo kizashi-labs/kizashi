@@ -2,4 +2,4 @@
 
 package main
 
-func startWindowsServiceIfNeeded(_ func()) {}
+func startWindowsServiceIfNeeded(_ func()) error { return nil }

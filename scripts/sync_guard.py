@@ -65,6 +65,19 @@ import tarfile
 
 import yaml
 
+# **手元（Windows の cp932）でも読める形で出す。** 既定のままだと日本語の
+# 書き出しで UnicodeEncodeError になり、**検査の中身ではなく環境のせいで落ちる**
+# （通ったのに非ゼロで終わるので「手元で回したら赤だった」と読めてしまう）。
+#
+# ★**共通モジュールに出せない。** CI は `python3 -I` で流すので、兄弟モジュールの
+#   import が通らない（`-I` は `-P` を含む。実測 2026-11-16: ModuleNotFoundError）。
+#   この 6 行の重複はそのための形である。まとめないこと。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):
+        pass
+
 # ── 1. ジョブの上限 ───────────────────────────────────────────────
 # workflow-lint.yml と同じ規則を、**base 側から**当てます。あちらが
 # 消されていても、ここは main の版で走ります。
@@ -120,7 +133,6 @@ RATCHETS = [
     'frontend/tests/lib/login-clients.test.ts',
     'frontend/tests/lib/mutation-failure-surface.test.ts',
     'frontend/tests/lib/no-test-imports.test.ts',
-    'frontend/tests/lib/raw-fetch.test.ts',
     'frontend/tests/lib/server-routes.test.ts',
     'server/internal/scheduler/bare_log_and_return_test.go',
     'server/internal/store/reachable_test.go',
@@ -193,20 +205,31 @@ GUARD_ALLOWED_RUNS = {
     'python3 scripts/sync_guard.py head.tar.gz',
     # PR head を書庫のまま取る。**展開しません。** 宛先は base 側が決めた
     # 固定名で、PR 側の値は URL の SHA にしか入りません。
-    'curl --fail --silent --show-error --location'
+    #
+    # 2026-10-29 に `--http1.1` と `--retry` を足しました。**足した語が
+    # なぜ安全かを確かめた結果**を残します:
+    #
+    #   --http1.1                 HTTP のバージョンを選ぶだけ。宛先も出力先も
+    #                             変えない。これが無いとセルフホストの
+    #                             コンテナ内で書庫が 10 MiB で切れる（実測）
+    #   --retry / --retry-delay   同じ URL を取り直す回数と間隔
+    #   --retry-all-errors        取り直す対象を広げる
+    #
+    # いずれも **URL も `--output` も増やさず、シェルに渡す語も増やしません**。
+    # `--fail` が残っているので、取り切れなければ非ゼロで落ちます
+    # （切れた回は実際に `curl: (18)` で落ちていました）。
+    'curl --fail --silent --show-error --location --http1.1'
+    ' --retry 5 --retry-delay 5 --retry-all-errors'
     ' --header "Authorization: Bearer $GH_TOKEN"'
     ' --header "Accept: application/vnd.github+json"'
     ' "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$HEAD_SHA"'
     ' --output head.tar.gz',
 }
 
-# ── 8. agent-ebpf の mkdir ────────────────────────────────────────
-# downloads/ は .gitignore に入っているので、クローン直後には存在しません。
-# 再試行の間に挟まる `git reset --hard` が消すので、**ループの中**に
-# 無いと 2 回目以降の cp が落ちます。この step は PR では走らない
-# （`if: github.ref == 'refs/heads/main'`）ので、**消えても PR は緑です。**
-EBPF = '.github/workflows/agent-ebpf.yml'
-EBPF_STEP = 'Commit binary to downloads/'
+# ── 8. （2026-12-15 に外した）agent-ebpf の mkdir ─────────────────────
+# agent-ebpf.yml が downloads/ にコミットしていた頃、再試行ループの中に
+# `mkdir -p downloads` があることを見張っていた。強制版はリリースの組み立てが
+# scripts/release/build-forced.sh で焼くようになり、コミットの段ごと無くなった。
 
 
 def canon(script: str) -> str:
@@ -382,58 +405,6 @@ def files_exist(tree, rels: list[str], why: str) -> list[str]:
             for rel in rels if not tree.exists(rel)]
 
 
-def ebpf_mkdir(tree) -> list[str]:
-    """`mkdir -p downloads` が、再試行ループの中にあること。"""
-    src = tree.read(EBPF)
-    if src is None:
-        return [f'{EBPF} が消えています']
-    try:
-        doc = yaml.safe_load(src)
-    except yaml.YAMLError as e:
-        return [f'{EBPF}: YAML として読めません: {e}']
-
-    for job in (doc.get('jobs') or {}).values():
-        if not isinstance(job, dict):
-            continue
-        for step in (job.get('steps') or []):
-            if not isinstance(step, dict) or step.get('name') != EBPF_STEP:
-                continue
-            script = step.get('run') or ''
-            lines = script.splitlines()
-
-            # **注釈行は飛ばします。** ループの中に置いた理由を書いた
-            # 注釈が `git reset --hard` に触れているので、拾うと
-            # 「reset のほうが先にある」と読めてしまいます。
-            # workflow-lint.yml の `grep -q` 検査が同じ理由で注釈を
-            # 飛ばしているのと同じ形です —— **直した場所ほど怒られます。**
-            def where(pat: str) -> int:
-                for i, ln in enumerate(lines):
-                    if ln.lstrip().startswith('#'):
-                        continue
-                    if re.search(pat, ln):
-                        return i
-                return -1
-
-            mk, loop, reset = (where(r'mkdir\s+-p\s+downloads'),
-                               where(r'^\s*for\s+i\s+in\b'),
-                               where(r'git\s+reset\s+--hard'))
-            if mk < 0:
-                return [f'{EBPF} / {EBPF_STEP}: `mkdir -p downloads` が消えています。'
-                        '**downloads/ は .gitignore に入っていて、クローン直後には'
-                        '存在しません。** この step は PR では走らないので、'
-                        '消えても PR は緑のままです']
-            if loop < 0 or reset < 0:
-                return [f'{EBPF} / {EBPF_STEP}: 再試行ループの形が変わりました。'
-                        '`mkdir -p downloads` がループの中にあるかを確かめられません']
-            if not loop < mk < reset:
-                return [f'{EBPF} / {EBPF_STEP}: `mkdir -p downloads` が'
-                        '再試行ループの外にあります。**間に挟まる '
-                        '`git reset --hard` が downloads/ を消すので、'
-                        '2 回目以降の cp が落ちます**']
-            return []
-    return [f'{EBPF}: 「{EBPF_STEP}」の step がありません']
-
-
 def guard_is_inert(tree) -> list[str]:
     """この検査自身が、PR のコードを実行しうる形になっていないこと。"""
     src = tree.read(GUARD_WORKFLOW)
@@ -556,7 +527,6 @@ def main() -> int:
             '**49 件の「値」が書いてあるのはこの表だけです。** 他の検査は'
             '「無い」とは言えますが、「いくつだったか」は言えません —— '
             '一緒に消えると、戻す先が分からなくなります')),
-        ('agent-ebpf の downloads/', ebpf_mkdir(tree)),
     ]
 
     total = sum(len(p) for _, p in sections)

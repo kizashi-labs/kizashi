@@ -92,7 +92,9 @@ func readOneProcess(pid uint32, name string) (processStatRaw, bool) {
 	}
 	defer windows.CloseHandle(h)
 
-	st := processStatRaw{pid: int(pid), name: name}
+	// mem は明示して置く。零値が memUnknown であることに依存すると、
+	// const の並びが変わっただけで**測れなかったものが「測った」に化ける**。
+	st := processStatRaw{pid: int(pid), name: name, mem: memUnknown}
 
 	var creation, exit, kernel, user windows.Filetime
 	if err := windows.GetProcessTimes(h, &creation, &exit, &kernel, &user); err == nil {
@@ -106,7 +108,7 @@ func readOneProcess(pid uint32, name string) (processStatRaw, bool) {
 		st.memKB = uint64(pmc.workingSetSize) / 1024
 		st.mem = memMeasured
 	}
-	// 失敗したときは mem を触りません。**memState の零値は memUnknown です**
+	// 失敗したときは mem を触りません。上で memUnknown を入れてあります
 	// —— 触り忘れたフィールドが「測った 0」になる向きには倒れません。
 	return st, true
 }

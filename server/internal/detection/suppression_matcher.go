@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/edr-platform/server/internal/safego"
 	"github.com/edr-platform/server/internal/tick"
 )
 
@@ -42,7 +43,33 @@ type SuppressionRule struct {
 	// every child. "ssm-document-worker.exe" excludes what AWS SSM launches
 	// without excluding the same binary launched by anything else.
 	ParentProcess string
-	ExpiresAt     *time.Time
+	// DNSQuery matches the DNS query name on a **label boundary suffix**:
+	// "nip.io" matches "a.nip.io" and "nip.io" itself, but not "evil-nip.io".
+	//
+	// ★**部分一致にしていない。** `command_line_contains` が部分一致なのは
+	// コマンドラインが自由文字列で、境界が無いからである。DNS 名には
+	// 境界（`.`）があり、**部分一致はその境界を越えて当たる** ——
+	// `nip.io` という条件が `evil-nip.io.attacker.test` にも当たり、
+	// 攻撃者が条件文字列を自分のドメインに含めるだけで抑制を乗っ取れる。
+	// 抑制は検知を意図的に止める仕掛けなので、**広げる側の間違いは
+	// 高くつく**（`ParentProcess` に `parent_name` を混ぜない理由と同じ）。
+	//
+	// 用途は、エージェント自身のサーバ宛ての問い合わせのような
+	// 「名前だけが手掛かりの自己ノイズ」。agent/cmd/agent/selfdns.go の
+	// 取りこぼし（PID を持たない生ソケット経路の写し）がこれに当たる。
+	// **イベントは捨てず、アラートだけを止める**ので、後から数えられる。
+	DNSQuery string
+	// FileHash はイベントのハッシュ（sha256 / sha1 / md5）の**完全一致**
+	// （大小文字は無視）。ファイルハッシュの許可リスト（/admin/file-hashes）が書く。
+	//
+	// ★**部分一致にしていない。** 許可は検知を止める仕掛けなので、16 進の
+	// 断片が別のファイルのハッシュに含まれて当たる形にすると、攻撃者は
+	// 当たるハッシュを探せば抑制を乗っ取れる。完全一致なら、許可された
+	// 中身と同じファイルを持ち込む以外に当てる方法が無い。
+	//
+	// ハッシュを持たない事象では当たらない（抑制しない方向に倒す）。
+	FileHash  string
+	ExpiresAt *time.Time
 }
 
 // hostnameRegexCache memoises compiled hostname_regex patterns.
@@ -88,6 +115,9 @@ func compileHostnameRegex(pattern string) *regexp.Regexp {
 type SuppressionContext struct {
 	CommandLine string
 	ParentImage string
+	DNSQuery    string
+	// FileHashes は事象が運ぶハッシュ（小文字）。IOC 照合と同じ綴りから読む。
+	FileHashes []string
 }
 
 // SuppressionContextFrom reads the matching inputs out of a flattened event.
@@ -97,6 +127,32 @@ type SuppressionContext struct {
 // parentImagePath / parent_image_path / parentProcessName. Reading one spelling
 // would make the condition silently inert for the other paths — the failure mode
 // this codebase keeps hitting.
+//
+// ★**その戒めを書きながら、肝心の綴りが抜けていた。**
+//
+// `parent_resolver.hasParent` は **`parent_image` を親として認める**ので、
+// その欄を持つ事象にはサーバ側の推定（`parent_process`）を入れない ——
+// 端末の上で生きている親を見て解決した答えのほうが良いから、という理由で
+// 正しい。ところがこの一覧に `parent_image` が無かったので、
+// **`ParentProcess` の抑制条件は、エージェントが親を解決した事象では
+// 一度も当たらなかった。** `strings.HasSuffix("", …)` は常に false なので、
+// 条件が「無い」のと区別がつかない。
+//
+// つまり**弱いデータ（サーバ側の推定）でだけ働き、強いデータで黙って
+// 効かない**という逆転だった。
+//
+// 実測 (2026-11-19、検証 EC2、直近 2 日の Windows の process イベント):
+//
+//	10,219 件のうち 5,108 件が parent_image を持つ（フルパス。
+//	例 `C:\Program Files\Amazon\SSM\ssm-document-worker.exe`）
+//	parent_process は 0 件（hasParent が認めるので注入されない）
+//
+// この半分に対して、運用者が書いた `ParentProcess` の条件は無効だった。
+// Linux も `parent_image`（`/usr/bin/bash` など）で同じ。
+//
+// 綴りは `parentPathSpellings` の 1 か所で持ち、`hasParent` と突き合わせる
+// 検査を置いた（`suppression_parent_spelling_test.go`）。**2 つの手書きの
+// 一覧がある限り、また片方だけが増える。**
 func SuppressionContextFrom(flat map[string]interface{}) SuppressionContext {
 	str := func(keys ...string) string {
 		for _, k := range keys {
@@ -108,9 +164,61 @@ func SuppressionContextFrom(flat map[string]interface{}) SuppressionContext {
 	}
 	return SuppressionContext{
 		CommandLine: str("command_line", "commandLine", "CommandLine"),
-		ParentImage: str("parent_process", "parentProcessName", "parent_image_path", "parentImagePath", "ParentImage"),
+		ParentImage: str(parentPathSpellings...),
+		DNSQuery:    str(dnsQuerySpellings...),
+		FileHashes:  hashesFrom(flat),
 	}
 }
+
+// hashFieldSpellings — 事象のハッシュが入り得る欄の綴り。IOC のハッシュ照合
+// （ioc_matcher.go）と抑制の file_hash が**同じ一覧を読む**。別々に持つと、
+// 拒否リストでは当たるのに許可リストでは当たらない（またはその逆）が起きる。
+//
+// ★`sha1` は ingestion.addHashes が書く綴りそのもの。以前の IOC 照合の一覧には
+// 無く、**SHA-1 の IOC は一度も当たっていなかった**（許可でも同じになるところだった）。
+var hashFieldSpellings = []string{
+	"sha256", "sha256Hash", "sha1", "md5", "md5Hash",
+	"fileSha256", "fileHash", "imageSha256",
+}
+
+// hashesFrom は事象の持つハッシュを小文字で集める。
+func hashesFrom(flat map[string]interface{}) []string {
+	var out []string
+	for _, k := range hashFieldSpellings {
+		if v, ok := flat[k].(string); ok && v != "" {
+			out = append(out, strings.ToLower(strings.TrimSpace(v)))
+		}
+	}
+	return out
+}
+
+// parentPathSpellings — 親の**フルパス**が入り得る欄の綴り。
+//
+// 順序は `aliasSourcesFirst` と同じ考えで、フルパスの出どころを先に置く。
+//
+// ★**`parent_name` は入れない。** あれは実行ファイル名だけ（`cmd.exe`）で、
+// パスではない。`ParentProcess` は後方一致なので、名前を混ぜると
+// **`ssm-document-worker.exe` という条件が、どの場所にある同名の実行体でも
+// 当たる**ようになる。抑制は検知を意図的に止める仕掛けなので、
+// **広げる側の間違いは高くつく**（パスを要求すれば、`C:\Program Files\
+// Amazon\SSM\` に書ける権限が別に必要になる）。
+var parentPathSpellings = []string{
+	"parent_image", "parent_image_path", "parentImagePath",
+	"parent_process", "parentProcessName", "ParentImage",
+}
+
+// dnsQuerySpellings — DNS の問い合わせ名が入り得る欄の綴り。
+//
+// `query` が ingestion の出す綴り（internal/ingestion/handler.go）で、
+// `QueryName` は Sigma の別名表（alert_pipeline.go の alias table）が
+// 使う綴り。どちらか一方だけを読むと、**片方の経路で条件が黙って
+// 効かなくなる** —— `parent_image` の綴りが抜けていて `ParentProcess` が
+// エージェント解決済みの事象で一度も当たらなかったのと同じ形。
+//
+// ★**`hostname` は入れない。** network イベントの `hostname` は接続先の
+// 名前で、DNS の問い合わせ名ではない。混ぜると、DNS を絞ったつもりの
+// 条件が network イベントのアラートにも当たる。
+var dnsQuerySpellings = []string{"query", "QueryName", "query_name", "dns_query"}
 
 // SuppressionLoader loads active suppression rules from the data store.
 type SuppressionLoader interface {
@@ -136,7 +244,7 @@ func (m *SuppressionMatcher) Start(ctx context.Context) {
 	if err := m.load(ctx); err != nil {
 		slog.Warn("初期抑制ルール読み込みに失敗しました", "error", err)
 	}
-	go func() {
+	safego.Loop("detection.SuppressionMatcher.Start", func() {
 		ticker := time.NewTicker(5 * time.Minute)
 		defer ticker.Stop()
 		for {
@@ -151,7 +259,7 @@ func (m *SuppressionMatcher) Start(ctx context.Context) {
 				})
 			}
 		}
-	}()
+	})
 }
 
 // RefreshNow synchronously reloads suppression rules from the store.
@@ -296,7 +404,53 @@ func (m *SuppressionMatcher) matches(r SuppressionRule, alert *StoredAlert, sctx
 			return false
 		}
 	}
+	if r.DNSQuery != "" {
+		if !dnsNameHasSuffix(sctx.DNSQuery, r.DNSQuery) {
+			return false
+		}
+	}
+	if r.FileHash != "" {
+		if !hasHash(sctx.FileHashes, r.FileHash) {
+			return false
+		}
+	}
 	return true
+}
+
+// hasHash は hashes に want と完全一致（大小文字は無視）するものがあるか。
+func hasHash(hashes []string, want string) bool {
+	want = strings.ToLower(strings.TrimSpace(want))
+	if want == "" {
+		return false
+	}
+	for _, h := range hashes {
+		if h == want {
+			return true
+		}
+	}
+	return false
+}
+
+// dnsNameHasSuffix reports whether name is suffix itself or a subdomain of it.
+//
+// 比較の前に末尾の `.`（完全修飾形）と大小文字を落とす。`a.NIP.IO.` と
+// `nip.io` は同じ名前を指すので、ここで揃えないと**運用者が書いた条件が
+// 経路によって効いたり効かなかったりする**。
+//
+// 空の name には当たらない。DNS 以外の事象では `sctx.DNSQuery` が空なので、
+// この条件を持つルールは**抑制しない方向**に倒れる（この一連の実装の方針）。
+func dnsNameHasSuffix(name, suffix string) bool {
+	norm := func(s string) string {
+		return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+	}
+	name, suffix = norm(name), norm(suffix)
+	if name == "" || suffix == "" {
+		return false
+	}
+	if name == suffix {
+		return true
+	}
+	return strings.HasSuffix(name, "."+suffix)
 }
 
 // Count returns the number of cached suppression rules.

@@ -13,3 +13,8 @@ func orUnknown(s string) string {
 	}
 	return s
 }
+
+// MaxConfigBackupBytes は router の本文の上限が参照する値です。
+// 設定バックアップの復元はこの版に含まれないため、全体の上限（10MB）と同じにして
+// あり、本文の上限を広げる経路はありません。
+const MaxConfigBackupBytes = 10 << 20

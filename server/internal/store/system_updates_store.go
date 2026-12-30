@@ -272,6 +272,41 @@ func (s *SystemUpdatesStore) Cancel(ctx context.Context, id string) (SystemUpdat
 	return u, nil
 }
 
+// Discard transitions an update from 'available' to 'cancelled'.
+//
+// **Cancel と取り違えないこと。** Cancel は 'approved' を 'available' に*戻す*
+// もので、候補そのものを片付けることはできません。available を終端に落とす口が
+// 無かったため、稼働版より古くなった候補を消すには DB を直接更新するしかなく、
+// 「承認を DB 行更新でやるのは逸脱」として一度是正したはずの形に逆戻りして
+// いました。実際に検証機では 2026-04-29 に検出された 1.2.1 → 1.3.10〜1.3.12 の
+// 3 件が 4 ヶ月残り、稼働版が 1.4.2 になった後も画面に「更新あり」と出続けて
+// いました。**この状態で承認するとダウングレードします。**
+//
+// 削除ではなく 'cancelled' にするのは、監査履歴を残し、取り違えたときに
+// status を戻すだけで復元できるようにするためです。'cancelled' は
+// LatestAvailable の IN ('available','approved','applying') から外れるので、
+// 画面の「更新あり」からは消えます。
+func (s *SystemUpdatesStore) Discard(ctx context.Context, id string) (SystemUpdate, error) {
+	row := s.pool.QueryRow(ctx, `
+		UPDATE system_updates
+		SET status = 'cancelled'
+		WHERE id = $1 AND status = 'available'
+		RETURNING id, current_version, available_version, release_notes_url, release_notes_md,
+		          channel, detected_at, status, approved_by, approved_at, applied_at,
+		          failed_reason, rollback_from_version
+	`, id)
+	u, err := scanSystemUpdate(row)
+	if err != nil {
+		// Approve と同じ切り分け。「行が返らなかった」と「SQL が落ちた」を
+		// 混ぜると、破棄できない理由が常に「破棄できる状態にない」に化けます。
+		if errors.Is(err, pgx.ErrNoRows) {
+			return SystemUpdate{}, ErrUpdateNotAvailable
+		}
+		return SystemUpdate{}, fmt.Errorf("破棄の書き込みに失敗しました: %w", err)
+	}
+	return u, nil
+}
+
 // MarkApplying transitions 'approved' → 'applying' and records the version
 // to roll back to on failure. Used by the updater container's Applier when
 // it picks up an approved row.
@@ -308,12 +343,40 @@ func (s *SystemUpdatesStore) MarkSuccess(ctx context.Context, id string) (System
 	return u, nil
 }
 
-// MarkFailed transitions 'applying' → 'failed' with a reason. Long reasons
-// are truncated at 1000 chars to keep the row size bounded.
-func (s *SystemUpdatesStore) MarkFailed(ctx context.Context, id, reason string) (SystemUpdate, error) {
-	if len(reason) > 1000 {
-		reason = reason[:1000]
+// failedReasonLimit は failed_reason に保存する上限 (ルーン数)。
+// 列は text で無制限だが、行を無闇に太らせないための上限。
+const failedReasonLimit = 1000
+
+// truncateReason は理由を上限に収める。**末尾を残す。**
+//
+// ここを頭から 1000 バイトで切っていたため、`docker compose up` の失敗が
+// 画面上「何が起きたか分からない赤い文字の塊」になっていた。compose は
+// 進捗 (Container X Recreate / Started …) を延々と吐き、**本当のエラーは
+// 最後の数行にある**。頭だけ残すと、残るのは無害な進捗だけで、原因は
+// 捨てられる。実測 (検証EC2 の offline-verify-1、2026-08-21) では、
+// 保存された 1000 文字がすべて進捗行で、失敗理由は 1 文字も残っていなかった。
+//
+// もう 1 つ、`reason[:1000]` は**バイト単位の切り出し**だった。日本語を
+// 含む理由だと多バイト文字の途中で切れて不正な UTF-8 になり、PostgreSQL が
+// 22021 (invalid byte sequence for encoding "UTF8") で書き込みを拒む。
+// そうなると MarkFailed が失敗し、行は 'applying' のまま残って
+// 「適用中のまま終わらない更新」になる。ルーン境界で切る。
+func truncateReason(reason string) string {
+	r := []rune(reason)
+	if len(r) <= failedReasonLimit {
+		return reason
 	}
+	// 先頭は step の接頭辞 ("compose up: " など) が入るので少しだけ残す。
+	const head = 240
+	const marker = "\n…(中略)…\n"
+	tail := failedReasonLimit - head - len([]rune(marker))
+	return string(r[:head]) + marker + string(r[len(r)-tail:])
+}
+
+// MarkFailed transitions 'applying' → 'failed' with a reason. Long reasons
+// keep their tail (see truncateReason) — that is where the error is.
+func (s *SystemUpdatesStore) MarkFailed(ctx context.Context, id, reason string) (SystemUpdate, error) {
+	reason = truncateReason(reason)
 	row := s.pool.QueryRow(ctx, `
 		UPDATE system_updates
 		SET status = 'failed', failed_reason = $1
@@ -334,9 +397,7 @@ func (s *SystemUpdatesStore) MarkFailed(ctx context.Context, id, reason string) 
 // is healthy. Reason describes why the original apply failed (e.g. "health
 // check timeout after compose up").
 func (s *SystemUpdatesStore) MarkRolledBack(ctx context.Context, id, reason string) (SystemUpdate, error) {
-	if len(reason) > 1000 {
-		reason = reason[:1000]
-	}
+	reason = truncateReason(reason)
 	row := s.pool.QueryRow(ctx, `
 		UPDATE system_updates
 		SET status = 'rolled_back', failed_reason = $1

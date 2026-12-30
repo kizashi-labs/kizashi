@@ -40,6 +40,40 @@ import tempfile
 
 JOURNAL = '.mutate-journal.json'
 
+# **出力で落ちないこと。**
+#
+# 変異の説明文（label）はそのまま print します。コンソールの文字コードが
+# それを表せないと `print` が UnicodeEncodeError を投げ、**run() が途中で
+# 終わります**。実際に起きました (2026-09-05、Windows/CP932): 説明文に
+# em-dash が入っていて、14 件中 3 件を実行した時点で異常終了しました。
+#
+# 壊れ方が悪い:
+#
+#	仕様書は終了コード 1 で終わる  →  run_mutations.py は `NG` と表示
+#	→ **「変異が生き残った」と見分けが付かない**
+#
+# CI は Linux/UTF-8 なので出ません。**手元でだけ、静かに検査が途中で
+# 終わります。** ここでこの窓を閉じます —— 表せない文字はエスケープして
+# でも出す。表示が少し崩れるのは、検査が途中で止まるより遥かに軽い。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors='backslashreplace')
+    except (AttributeError, OSError, ValueError):
+        # 差し替え済みのストリーム（テストや pipe）では持たないことがある。
+        # **その場合も落とさない** —— 下の _say が受け止めます。
+        pass
+
+
+def _say(msg: str = '') -> None:
+    """print の代わり。**どんな文字でも、決して例外を投げません。**"""
+    try:
+        print(msg)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, 'encoding', None) or 'ascii'
+        print(msg.encode(enc, 'backslashreplace').decode(enc, 'replace'))
+    except Exception:  # noqa: BLE001 — 出力の失敗で検査を止めない
+        pass
+
 # ビルドが壊れただけの変異。検査が落ちたのではないので、kill には数えません。
 BUILD_MARKERS = (
     'syntax error', 'declared and not used', 'undefined:', '[build failed]',
@@ -49,14 +83,48 @@ BUILD_MARKERS = (
 )
 
 
+# 改行の綴り。リテラルをそのまま書くと、この file を扱う道具
+# （heredoc など）が潰すことがあるので名前を付けておきます。
+LF = chr(10)
+CRLF = chr(13) + chr(10)
+
+
 def _read(path: str) -> str:
-    with open(path, encoding='utf-8') as f:
+    """Read a file **without translating its line endings.**
+
+    以前はテキストモードの既定で読んでいました。読みで CRLF が LF に
+    潰れ、書きで LF が os.linesep に開くので、**Windows では LF の
+    ファイルを触るたびに CRLF へ書き換わっていました。**
+
+    実測 (2026-09-06): `suppression_flags` を1回走らせただけで
+    `suppression_loader.go` が 4705 → 4810 バイトになり、`git status` に
+    残りました。このリポジトリは `.gitattributes` が正規化するので
+    `git diff` は空のままで、**「戻した」という報告も嘘ではなく、
+    ただ改行だけが違う**という見えにくい形でした。
+
+    木を元どおりに戻すのがこの道具の存在理由なので、直します。
+    """
+    with open(path, encoding='utf-8', newline='') as f:
         return f.read()
 
 
 def _write(path: str, text: str) -> None:
-    with open(path, 'w', encoding='utf-8') as f:
+    """Write a file verbatim. `newline=''` で LF を開かせません。"""
+    with open(path, 'w', encoding='utf-8', newline='') as f:
         f.write(text)
+
+
+def _match_newlines(text: str, src: str) -> str:
+    """Give `text` the line endings that `src` uses.
+
+    仕様書の pattern は LF で書かれています。**バイト忠実に読むように
+    したので、CRLF のファイルには当たらなくなります** —— 当たらない変異は
+    「壊せなかった」ではなく「試していない」ですが、出力は同じ形をします。
+    照合の直前だけ揃えます。
+    """
+    if CRLF in src:
+        return text.replace(LF, CRLF)
+    return text
 
 
 def _drop_pyc(path: str) -> None:
@@ -182,11 +250,27 @@ class Harness:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, self.journal_path)
-            dirfd = os.open(d, os.O_RDONLY)
+            # ディレクトリの fsync は「replace が確かに残ったこと」を保証する
+            # ための仕上げ。**POSIX 限定**で、Windows の os.open は
+            # ディレクトリを開けず PermissionError になる。
+            #
+            # ここで落ちると、journal は書けているのに例外だけが上がり、
+            # ハーネスは1件も測らずに終わる。Windows ではこの1行のために
+            # **仕様書が1本も走らなかった**（SIGHUP を直した先で、次に
+            # ぶつかったのがここ）。
+            #
+            # 落とすほどのものではない。os.replace 自体は同一ディレクトリ内で
+            # アトミックなので、電源断でだけ意味を持つ最後の一押しにすぎない。
+            # 出来ない環境では省く。
             try:
-                os.fsync(dirfd)
-            finally:
-                os.close(dirfd)
+                dirfd = os.open(d, os.O_RDONLY)
+            except OSError:
+                dirfd = None
+            if dirfd is not None:
+                try:
+                    os.fsync(dirfd)
+                finally:
+                    os.close(dirfd)
         except BaseException:
             if os.path.exists(tmp):
                 os.unlink(tmp)
@@ -231,6 +315,7 @@ class Harness:
             self._absent.add(rel)
             return False
         src = _read(path)
+        old, new = _match_newlines(old, src), _match_newlines(new, src)
         if old not in src:
             return False
         # journal が先。壊すのは、戻し方がディスクに乗ってからです。
@@ -261,7 +346,18 @@ class Harness:
             signal.signal(signum, signal.SIG_DFL)
             os.kill(os.getpid(), signum)
 
-        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        # SIGHUP は Windows に無い。**属性ごと存在しない**ので、try の中に
+        # 入れても遅い——タプルを組み立てた時点で AttributeError になり、
+        # ValueError/OSError を捕まえる except は通らない。
+        #
+        # これで**どの仕様書も Windows では1件も走っていなかった**。落ちるのが
+        # 「変異を当てる前」なので、走らせた人には NG とだけ見え、どの変異が
+        # 生き残ったのかは出ない。**変異が検知されなかったのか、検査そのものが
+        # 動かなかったのかが、出力から区別できない状態**だった。
+        for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+            s = getattr(signal, name, None)
+            if s is None:
+                continue
             try:
                 signal.signal(s, on_signal)
             except (ValueError, OSError):
@@ -274,53 +370,165 @@ class Harness:
         out = (r.stdout + r.stderr).decode('utf-8', 'replace')
         return r.returncode == 0, out
 
+    def _census_skips(self) -> list[tuple[str, str]]:
+        """飛んだ検査の名前と理由。**判定の前に一度だけ数えます。**
+
+        `go test` は `-v` を付けないと skip を1行も出しません。緑としか
+        出ないので、**走らなかったことが呼び出し側から見えません。**
+        ここで一度だけ `-v` を付けて走らせ、名前を控えます。
+
+        Go 以外の cmd（vitest / python）には `-v` を足しません。足せない
+        ものは数えないだけで、**数えられなかったことを「0 本」とは
+        言いません**（戻り値が空なら、下の判定も何も主張しません）。
+        """
+        cmd = list(self.cmd)
+        if not (cmd and os.path.basename(cmd[0]).startswith('go')
+                and 'test' in cmd):
+            return []
+        if '-v' not in cmd:
+            cmd.append('-v')
+        try:
+            r = subprocess.run(cmd, cwd=self.cwd, capture_output=True)
+        except OSError:
+            return []
+        out = (r.stdout + r.stderr).decode('utf-8', 'replace')
+        skipped: list[tuple[str, str]] = []
+        lines = out.split('\n')
+        for i, line in enumerate(lines):
+            if not line.startswith('--- SKIP:'):
+                continue
+            name = line[len('--- SKIP:'):].strip().split(' ')[0]
+            why = ''
+            for nxt in lines[i + 1:i + 3]:
+                s = nxt.strip()
+                if s and not s.startswith('---') and not s.startswith('==='):
+                    why = s.split(': ', 1)[-1][:70]
+                    break
+            skipped.append((name, why))
+        return skipped
+
     def run(self, cases: list[tuple[str, str, str, str]]) -> int:
+        """変異を1件ずつ試す。**例外で抜けても 2 を返します。**
+
+        0  確かめた（生き残りゼロ）
+        1  確かめて、問題があった（生き残り / 復元後が赤い / pattern 不在）
+        2  **確かめられなかった**（途中で終わった）
+
+        2 を 1 と分けないと、「確かめられなかった」が「問題あり」と同じ行に
+        なります。それがこのキャンペーンが扱っている失敗そのものです。
+        """
+        try:
+            return self._run(cases)
+        except Exception as e:  # noqa: BLE001
+            # journal と signal ハンドラが木を戻します。ここでは
+            # **何が起きたかを、生き残りと混ざらない形で言うだけ**。
+            _say(f'CANNOT-VERIFY: ハーネスが途中で終わりました: {e!r}')
+            _say('  **「変異が生き残った」ではありません。**'
+                 ' 木は journal で戻ります（`mutate.py --recover`）')
+            return 2
+
+    def _run(self, cases: list[tuple[str, str, str, str]]) -> int:
         recovered = self.recover()
         if recovered:
-            print('前回の実行が戻し切れていませんでした。先に復元しました:')
+            _say('前回の実行が戻し切れていませんでした。先に復元しました:')
             for r in recovered:
-                print(f'    {r}')
-            print()
+                _say(f'    {r}')
+            _say()
         self._install_handlers()
 
         ok, out = self._run_tests()
         if not ok:
-            print('baseline is already red; aborting')
-            print(out[-3000:])
+            _say('baseline is already red; aborting')
+            _say(out[-3000:])
             return 1
-        print('baseline green\n')
+        _say('baseline green\n')
+
+        # **飛んだテストは、緑と同じ顔をしています。**
+        #
+        # 検査が `t.Skip` で飛ぶと `go test` は緑を返します。ハーネスは
+        # 緑を「変異が生き残った」と読むので、**走ってもいない検査について
+        # 「このゲートは捕まえられない」と報告します。**
+        #
+        # 実際に起きた (2026-09-05): `suppression_flags` の 5 件が全部
+        # SURVIVED と出た。中身は `TEST_DATABASE_URL` 未設定で 3 本が
+        # skip されていただけで、**CI（DB あり）ではゲートは働いている。**
+        # 「壊せない検査」と「走っていない検査」が、また同じ形で出ていた。
+        self._skipped = self._census_skips()
+        if self._skipped:
+            _say(f'飛んだ検査が {len(self._skipped)} 本あります:')
+            for name, why in self._skipped[:8]:
+                _say(f'    SKIP {name}  {why}')
+            _say('  **この状態の「SURVIVED」は判定ではありません。**'
+                 ' 走っていない検査は、何も捕まえられません\n')
 
         killed = survived = notakill = skipped = notshipped = 0
+        processed = 0
         for rel, old, new, label in cases:
+            processed += 1
             if not self._apply(rel, old, new):
                 if rel in self._absent:
                     # **この配置に無いだけです。仕様書は壊れていません。**
                     notshipped += 1
-                    print(f'  SKIP (この配置に同梱されていません)  {label}')
+                    _say(f'  SKIP (この配置に同梱されていません)  {label}')
                 else:
                     skipped += 1
-                    print(f'  SKIP (pattern absent)  {label}')
+                    _say(f'  SKIP (pattern absent)  {label}')
                 continue
             try:
                 green, out = self._run_tests()
                 build = any(m in out for m in self.build_markers)
                 if not green and build:
                     notakill += 1
-                    print(f'  NOT-A-KILL (build)     {label}')
+                    _say(f'  NOT-A-KILL (build)     {label}')
                 elif green:
                     survived += 1
-                    print(f'  SURVIVED               {label}')
+                    _say(f'  SURVIVED               {label}')
                 else:
                     killed += 1
-                    print(f'  killed                 {label}')
+                    _say(f'  killed                 {label}')
             finally:
                 self._restore()
 
-        print(f'\nkilled={killed} survived={survived} '
+        # **走らせた件数を出します。** 途中で終わったとき、数字だけを見て
+        # 「全部確かめた」と読めてしまうのがいちばん高くつきます。
+        _say(f'\nkilled={killed} survived={survived} '
               f'not-a-kill={notakill} skipped={skipped} '
-              f'not-shipped={notshipped}')
+              f'not-shipped={notshipped} '
+              f'（{processed}/{len(cases)} 件を実行）')
         ok, _ = self._run_tests()
-        print('restored green' if ok else 'RESTORE FAILED')
+        _say('restored green' if ok else 'RESTORE FAILED')
+
+        # **確かめられなかったのは、失敗とは別です。**
+        #
+        # 途中で終わると、以前は「1 本が失敗しました」としか出ず、
+        # **「変異が生き残った」と見分けが付きませんでした**。数が合わない
+        # ときは 2 を返します（0=確かめた / 1=問題あり / 2=確かめられなかった）。
+        if processed != len(cases):
+            _say(f'CANNOT-VERIFY: {len(cases)} 件のうち {processed} 件しか'
+                 '走っていません。**「生き残りゼロ」ではありません**')
+            return 2
+
+        # **飛んだ検査があるなら、生き残りは判定ではありません。**
+        #
+        # 走っていない検査は何も捕まえられないので、「SURVIVED」は
+        # 「このゲートは効かない」ではなく「確かめていない」を意味します。
+        #
+        # 実測 (2026-09-06): `suppression_flags` は DB 無しで 5 件すべて
+        # SURVIVED と出ますが、**migration 適用済みの DB を与えると 5/5
+        # killed になります。** ゲートには欠陥がありませんでした。
+        #
+        # **CI がこれを拾うことはありません。** `ci.yml` の Mutation Harness
+        # は `run_mutations.py --check` しか走らせない（当たるかだけ見る）
+        # ので、変異を実際に走らせるのは手元だけです —— つまり、ここで
+        # 「確かめた」と誤読すると、**それを正す機会はどこにもありません。**
+        if survived and getattr(self, '_skipped', None):
+            _say(f'CANNOT-VERIFY: {len(self._skipped)} 本の検査が飛んでいる'
+                 f'状態で {survived} 件が生き残りました。**ゲートが効かない'
+                 'のではなく、確かめていません**')
+            _say('  飛んだ検査の多く (47 本中 31 本の仕様書) は DB を要ります。'
+                 '`TEST_DATABASE_URL` を渡して測り直してください —— 手順は'
+                 ' scripts/mutations/README.md')
+            return 2
 
         # 生き残りは失敗です。以前はここで 0 を返していたので、変異が
         # 素通りしても呼び出し側は成功として扱えました。仕様書を CI に
@@ -341,7 +549,7 @@ class Harness:
             bad.append(f'{skipped} 件の変異が当たりませんでした'
                        '（対象が動いています。仕様書を直してください）')
         if bad:
-            print('NG: ' + ' / '.join(bad))
+            _say('NG: ' + ' / '.join(bad))
             return 1
         return 0
 
@@ -352,13 +560,13 @@ def main(argv: list[str]) -> int:
         h = Harness(root=root, cmd=['true'])
         restored = h.recover()
         if restored:
-            print('復元しました:')
+            _say('復元しました:')
             for r in restored:
-                print(f'    {r}')
+                _say(f'    {r}')
         else:
-            print('残っている変異はありません')
+            _say('残っている変異はありません')
         return 0
-    print(__doc__)
+    _say(__doc__)
     return 0
 
 

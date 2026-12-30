@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+
+	"github.com/edr-platform/server/internal/redact"
 )
 
 // StructuredLogger logs HTTP requests with structured fields.
@@ -14,10 +16,12 @@ func StructuredLogger() gin.HandlerFunc {
 		path := c.Request.URL.Path
 		query := c.Request.URL.RawQuery
 
+		clientCtx := c.Request.Context()
 		c.Next()
 
 		latency := time.Since(start)
-		status := c.Writer.Status()
+		written := c.Writer.Status()
+		status := recordedStatus(clientCtx, written)
 		requestID, _ := c.Get(RequestIDKey)
 
 		attrs := []slog.Attr{
@@ -28,8 +32,15 @@ func StructuredLogger() gin.HandlerFunc {
 			slog.String("ip", c.ClientIP()),
 			slog.String("request_id", requestID.(string)),
 		}
+		if status != written {
+			// ハンドラが書いた状態も残す。本物の失敗と重なったときに辿れるように。
+			attrs = append(attrs, slog.Int("handler_status", written))
+		}
 		if query != "" {
-			attrs = append(attrs, slog.String("query", query))
+			// ★**生のクエリを入れない。** WebSocket のトークンがここに入る
+			// （`/ws/alerts?token=<JWT>`）。実測 (2026-11-12): api のログに
+			// 有効な管理者 JWT が平文で残っていた。
+			attrs = append(attrs, slog.String("query", redact.Query(query)))
 		}
 		if len(c.Errors) > 0 {
 			attrs = append(attrs, slog.String("errors", c.Errors.String()))

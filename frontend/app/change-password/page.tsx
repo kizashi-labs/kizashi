@@ -4,7 +4,7 @@ import { useState, FormEvent } from 'react'
 import { useRouter } from 'next/navigation'
 import { Shield, Lock, Eye, EyeOff } from 'lucide-react'
 import { useAuth } from '@/lib/auth'
-import { apiFetch } from '@/lib/api'
+import { apiFetch, adoptReissuedToken } from '@/lib/api'
 
 export default function ChangePasswordPage() {
   const { user, token, isLoading: authLoading } = useAuth()
@@ -58,10 +58,15 @@ export default function ChangePasswordPage() {
       const payload: Record<string, string> = { password: newPassword }
       if (!isAdmin) payload.current_password = currentPassword
 
-      await apiFetch(`/api/v1/users/${userID}/password`, {
+      const res = await apiFetch(`/api/v1/users/${userID}/password`, {
         method: 'PUT',
         body: JSON.stringify(payload),
       })
+      // 変える前のトークンはもう通らない。返ってきた新しいトークンに替える。
+      if (!adoptReissuedToken(res)) {
+        router.push('/login')
+        return
+      }
 
       // Update stored user to clear must_change_password flag
       const stored = localStorage.getItem('edr_user')
@@ -177,7 +182,15 @@ export default function ChangePasswordPage() {
                     />
                   ))}
                 </div>
-                <p className="text-[10px] text-[#5a6a7a]">強度: {strengthLabel}</p>
+                {/* 強さの目安です。「強い」でも組織のポリシー（既定では小文字も必須）を
+                    満たすとは限らず、満たさなければサーバが理由つきで断ります。
+
+                    ★ `data-testid` は E2E の掴みどころ。**文言で掴ませない。**
+                    ここは以前「強度:」で、E2E が `/強度:/` を見ていた。#1682 が
+                    「強度の目安:」に変えたとき、**E2E は PR では走らない（夜間のみ）**
+                    ので PR は緑のままマージされ、夜間が 5 晩赤になった。文言は説明
+                    として変わってよいもので、変えるたびに試験が落ちる方がおかしい。 */}
+                <p data-testid="password-strength" className="text-[10px] text-[#5a6a7a]">強度の目安: {strengthLabel}（ポリシーを満たすかは保存時に判定します）</p>
               </div>
             )}
           </div>

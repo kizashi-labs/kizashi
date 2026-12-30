@@ -48,6 +48,8 @@ export interface Alert {
   id: string
   rule_id?: string
   rule_name?: string
+  // どの規則・検知器が鳴らしたか（rule:<id> / builtin:<題名> / detector:<名前>。台帳 P4-28）
+  rule_key?: string
   agent_id: string
   agent_hostname: string
   agent_os: Platform
@@ -73,7 +75,16 @@ export interface Alert {
   assigned_to?: string
   assigned_to_name?: string
   comment_count?: number
+  // 重複排除で畳まれた分を含めて何回鳴ったか（1 = 畳まれた行なし）。
+  // 異なる証拠 (event_ids) で数える。古いサーバは返さない。
+  occurrences?: number
   resolved_at?: string
+  // event_time はイベントが端末で実際に起きた時刻。
+  // created_at は「アラートの行を書いた時刻」で、検知が滞留するとずれる
+  // (実測 2026-09-11: 16.7% が 1〜4 時間ずれていた)。
+  // 未取得なら undefined。**undefined は「遅れが無い」ではない**ので、
+  // 経過時間の計算では created_at に落としたことを画面に明示する。
+  event_time?: string
   created_at: string
   updated_at: string
   // Included relations
@@ -96,6 +107,9 @@ export interface AlertStats {
   investigating: number
   resolved: number
   false_positive: number
+  // 自動クローズ（stale_alert_closer 等）で閉じた分。resolved とは別に数える。
+  // 以前は total にすら入っておらず、総数が実測で 20% 過少だった。
+  auto_resolved: number
   by_severity: Record<string, number>
   by_os: Record<Platform, number>
   today_count: number
@@ -417,9 +431,13 @@ export interface AlertTrendDay {
 }
 
 export interface DetectionRate {
+  // 母数は重複排除で統合した写しを除いた件数。resolved_7d / resolution_rate は
+  // 人が解決したものだけで、仕組みが閉じたものは auto_closed_* に分かれる。
   total_alerts_7d: number
   resolved_7d: number
+  auto_closed_7d: number
   resolution_rate: number
+  auto_closed_rate: number
   avg_resolution_hours: number
   open_critical: number
 }

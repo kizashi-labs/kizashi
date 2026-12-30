@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/edr-platform/agent/internal/agentauth"
 )
 
 // Status describes the disk-encryption state of an endpoint.
@@ -69,6 +71,7 @@ func (r *Reporter) report(ctx context.Context) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	agentauth.Apply(req)
 
 	resp, err := r.client.Do(req)
 	if err != nil {

@@ -104,9 +104,9 @@ CASES = [
     (T, '\t\tif ev.Name == "_" {', '\t\tif ev.Name == "zzz" {',
      'error を `_` に捨てている形を見なくなる'),
     (T, '\t\tif perr != nil {\n\t\t\treturn perr\n\t\t}\n'
-        '\t\trel := filepath.ToSlash(strings.TrimPrefix(path, root+string(filepath.Separator)))',
+        '\t\trel := strings.TrimPrefix(filepath.ToSlash(path), filepath.ToSlash(root)+\"/\")',
         '\t\tif perr != nil {\n\t\t\treturn nil\n\t\t}\n'
-        '\t\trel := filepath.ToSlash(strings.TrimPrefix(path, root+string(filepath.Separator)))',
+        '\t\trel := strings.TrimPrefix(filepath.ToSlash(path), filepath.ToSlash(root)+\"/\")',
      '**この検査自身が、壊れた file を黙って飛ばす**'),
 ]
 

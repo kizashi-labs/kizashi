@@ -13,23 +13,6 @@ import (
 // with a scheme/space) is silent dead coverage: it ships enabled yet can never
 // match real telemetry. These tests lock the shipped indicators to be matchable.
 
-// isHexHash reports whether s is a lowercase/uppercase hex string of an MD5/SHA1/
-// SHA256 length.
-func isHexHash(s string) bool {
-	switch len(s) {
-	case 32, 40, 64: // MD5, SHA1, SHA256
-	default:
-		return false
-	}
-	for _, r := range s {
-		isHex := (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')
-		if !isHex {
-			return false
-		}
-	}
-	return true
-}
-
 // TestBuiltinIOCs_WellFormed validates every shipped built-in IOC against its
 // declared type so a malformed indicator can never silently ship as
 // never-matching. Guards the same "silent dead coverage" class as the Sigma

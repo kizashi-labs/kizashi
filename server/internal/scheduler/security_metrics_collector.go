@@ -6,6 +6,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/edr-platform/server/internal/agentstatus"
+	"github.com/edr-platform/server/internal/alertstatus"
 )
 
 // SecurityMetricsCollector periodically snapshots security KPIs into
@@ -49,37 +52,44 @@ func (c *SecurityMetricsCollector) Run(ctx context.Context) {
 	}
 }
 
-// runOnce records one snapshot of each KPI. Each metric is collected
-// defensively: a query error (e.g. a missing table) skips that metric and logs
-// a warning rather than aborting the whole snapshot.
+// runOnce records one snapshot of each KPI **per tenant**. Each metric is
+// collected defensively: a query error (e.g. a missing table) skips that metric
+// and logs a warning rather than aborting the whole snapshot.
+//
+// **テナントごとに数えて、テナントの行として書きます**（migration 537）。以前は
+// 全テナントの合計を 1 行で書いていて、/admin/security-metrics はそれを絞らずに
+// 返していたので、どのテナントの画面にも他社を含む全体の数字が出ていました。
+// 0 件のテナントにも 0 を書きます —— 行が無いと「測っていない」と区別できません。
 func (c *SecurityMetricsCollector) runOnce(ctx context.Context) {
 	type metric struct {
-		name, unit, query string
+		name, unit string
+		// from は `FROM <表> WHERE <条件>` の形。テナントの条件はここで足します。
+		from string
 	}
 	metrics := []metric{
-		{"total_agents", "count", `SELECT COUNT(*) FROM agents`},
-		{"online_agents", "count", `SELECT COUNT(*) FROM agents WHERE last_seen > NOW() - INTERVAL '10 minutes'`},
-		{"open_alerts", "count", `SELECT COUNT(*) FROM alerts WHERE status NOT IN ('resolved','false_positive','closed')`},
-		{"alert_count", "count", `SELECT COUNT(*) FROM alerts WHERE created_at > NOW() - INTERVAL '24 hours'`},
-		{"critical_alerts", "count", `SELECT COUNT(*) FROM alerts WHERE severity >= 8 AND created_at > NOW() - INTERVAL '24 hours'`},
-		{"open_incidents", "count", `SELECT COUNT(*) FROM incidents WHERE status NOT IN ('resolved','closed')`},
+		{"total_agents", "count", `FROM agents x WHERE ` + agentstatus.NotGoneSQL},
+		{"online_agents", "count", `FROM agents x WHERE last_seen > NOW() - INTERVAL '10 minutes' AND ` + agentstatus.NotGoneSQL},
+		{"open_alerts", "count", `FROM alerts x WHERE status NOT IN (` + alertstatus.ClosedSQL + `)`},
+		{"alert_count", "count", `FROM alerts x WHERE created_at > NOW() - INTERVAL '24 hours'`},
+		{"critical_alerts", "count", `FROM alerts x WHERE severity >= 8 AND created_at > NOW() - INTERVAL '24 hours'`},
+		{"open_incidents", "count", `FROM incidents x WHERE status NOT IN (` + alertstatus.IncidentClosedSQL + `)`},
 	}
 
-	recorded := 0
+	recorded, failed := 0, 0
 	for _, m := range metrics {
-		var v float64
-		if err := c.pool.QueryRow(ctx, m.query).Scan(&v); err != nil {
+		// 1 文でテナントごとの値を書きます。数える文と書く文を分けると、
+		// その間にテナントが増減したときに行がずれます。
+		tag, err := c.pool.Exec(ctx, `
+			INSERT INTO security_metrics_history (metric_name, metric_value, metric_unit, tenant_id)
+			SELECT $1, (SELECT COUNT(*) `+m.from+` AND x.tenant_id = t.id), $2, t.id
+			  FROM tenants t`, m.name, m.unit)
+		if err != nil {
 			fail(ctx, err, "SecurityMetricsCollector: 集計に失敗しました", "metric", m.name)
+			failed++
 			continue
 		}
-		if _, err := c.pool.Exec(ctx, `
-			INSERT INTO security_metrics_history (metric_name, metric_value, metric_unit)
-			VALUES ($1, $2, $3)
-		`, m.name, v, m.unit); err != nil {
-			fail(ctx, err, "SecurityMetricsCollector: 記録に失敗しました", "metric", m.name)
-			continue
-		}
-		recorded++
+		recorded += int(tag.RowsAffected())
 	}
-	slog.Info("SecurityMetricsCollector: スナップショット記録完了", "recorded", recorded, "total", len(metrics))
+	slog.Info("SecurityMetricsCollector: スナップショット記録完了",
+		"rows", recorded, "metrics", len(metrics), "failed", failed)
 }

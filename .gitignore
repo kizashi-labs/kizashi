@@ -24,7 +24,36 @@ certs/*.csr
 *.pfx
 # ライセンス署名用ECDSAキー（絶対にリポジトリにコミットしないこと）
 # 生成方法: go run ./server/cmd/licensegen keygen --out-priv priv.pem --out-pub pub.pem
+# **暗号化した版も無視する。** releasegen は `--priv priv.enc.pem` を取るので、
+# 実際に手元に置かれるのはこちらです（パスフレーズ付きでも、鍵をリポジトリに
+# 置いてよい理由にはなりません）。
 priv.pem
+priv.enc.pem
+
+# ルールバンドル署名用ECDSAキー（台帳 P4-21 / docs/design/ルール配布設計.md）
+# 生成方法:
+#   openssl ecparam -name prime256v1 -genkey -noout -out rules-priv.pem
+#   openssl ec -in rules-priv.pem -pubout -out rules-pub.pem
+# **秘密鍵はサーバにもリポジトリにも置かない。** 公開鍵だけを
+# server/internal/rulebundle/signing_key.go の RulesPublicKeyPEM に貼る。
+# 公開鍵も、貼った後は作業ディレクトリに残す必要がないので無視する。
+#
+# **暗号化した版も無視する。** `edr-cli rules publish --priv` が読むのは
+# `openssl pkcs8 -topk8 -scrypt` で作った rules-priv.enc.pem なので、
+# **手元に実際に置かれるのはこちら**です。平文だけ無視していると、
+# 運用で使う方の鍵が無防備なまま残ります（2026-10-20 実測）。
+rules-priv.pem
+rules-priv.enc.pem
+rules-pub.pem
+
+# 署名鍵の暗号化版すべて。上で名指ししたもの以外にも、別名で作られた鍵が
+# コミットされないようにする。
+*-priv.enc.pem
+
+# レーンの作業中の印（deploy/ci-runner/README.md「レーンが止まっていないか」）。
+# **この機械の状態を表すものなので、コミットしない。** 誰かの作業中の印が
+# git に入ると、他のクローンでも「作業中」に見える。
+deploy/ci-runner/.lane-in-progress
 
 # Node.js
 node_modules/
@@ -132,11 +161,73 @@ agent/agent-windows-amd64.exe
 agent/watchdog-linux-amd64
 agent/watchdog-linux-arm64
 agent/watchdog-windows-amd64.exe
+# ci.yml の agent-build ジョブが焼く名前（edr- 前置き）。ここが抜けていたため、
+# 「エージェントをビルドした直後の作業ツリーが汚れている」状態で watchdog が
+# ビルドされ、配布物の build info に vcs.modified=true が刻まれていた
+# （scripts/check_shipped_binaries.py が警告する形）。
+agent/edr-agent-*
+agent/edr-watchdog-*
 # `go build ./cmd/<name>` from within a module drops the bare binary in the
-# module root; these are the tools run ad-hoc during FP soaks and scoring.
+# module root.
+#
+# **以前はここに FP ソーク用の数本しか無かった。** 足りず、2026-09 に 144MB の
+# `server/api` が2回コミットされかけている（`go build ./cmd/api/...` は
+# CLAUDE.md にも載っている普通の操作で、CI はクリーンな checkout なので
+# 気づかない）。**cmd/ の顔ぶれと揃えること。**
+# scripts/ci-local.sh 側は -o /tmp/... に直してあるが、手で叩く経路が残る。
 /agent/fleet-sim
 /agent/attack-scorer
+/agent/etw-cost
+/server/api
+/server/bundlegen
+/server/cli
+/server/curate-analyze
+/server/detection
 /server/fpsoak-report
+/server/ingestion
+/server/licensegen
+/server/openapi-sync
+/server/releasegen
+/server/rulepack-export
+/server/seed
+/server/updater
+/server/validate-rules
+
+# `cd server/cmd/<name> && go build ./...` drops the binary in THAT directory,
+# not the module root, so the paths above do not cover it.
+#
+# **実測 2026-09-24**: 上のリストに `/server/fpsoak-report` はあるのに
+# `server/cmd/fpsoak-report/fpsoak-report` が untracked で現れた。cmd の中で
+# 作業していれば `go build ./...` はその場に吐く。144MB を 2 回コミットしかけた
+# のと同じ事故が、**別の経路で 3 回目**になりかけた。
+#
+# 出どころを 1 か所に絞れないので両方を列挙する。cmd/ を足したらここにも足すこと。
+/agent/cmd/agent/agent
+/agent/cmd/attack-scorer/attack-scorer
+/agent/cmd/etw-verify/etw-verify
+/agent/cmd/fleet-sim/fleet-sim
+/agent/cmd/prevention-poc/prevention-poc
+/agent/cmd/ruleverify/ruleverify
+/agent/cmd/scorecard-trend/scorecard-trend
+/agent/cmd/watchdog/watchdog
+/agent/cmd/wincred-poc/wincred-poc
+/agent/cmd/wininject-poc/wininject-poc
+/agent/cmd/winprev-poc/winprev-poc
+/agent/cmd/wintamper-poc/wintamper-poc
+/server/cmd/api/api
+/server/cmd/bundlegen/bundlegen
+/server/cmd/cli/cli
+/server/cmd/curate-analyze/curate-analyze
+/server/cmd/detection/detection
+/server/cmd/fpsoak-report/fpsoak-report
+/server/cmd/ingestion/ingestion
+/server/cmd/licensegen/licensegen
+/server/cmd/openapi-sync/openapi-sync
+/server/cmd/releasegen/releasegen
+/server/cmd/rulepack-export/rulepack-export
+/server/cmd/seed/seed
+/server/cmd/updater/updater
+/server/cmd/validate-rules/validate-rules
 
 # Generated eBPF CO-RE header (regenerate via: bpftool btf dump file /sys/kernel/btf/vmlinux format c)
 agent/ebpf/vmlinux.h
@@ -149,3 +240,13 @@ server/coverage.html
 # 実行中だけ存在します。残っていれば、前回が戻し切れていない印です。
 .mutate-journal.json
 .mutate-*.tmp
+
+# **downloads/ は公開される配布ディレクトリです。**
+# coverage.html / coverage.out が追跡されたまま公開パスへ配られていました
+# （追跡済みファイルには downloads/ の指定が効きません）。配布物以外は置かない。
+downloads/coverage.*
+downloads/*.out
+downloads/*.log
+
+# GeoIP の mmdb（scripts/geoip-fetch.sh が取る。DB-IP Lite は CC BY 4.0、リポジトリには入れない）
+data/geoip/

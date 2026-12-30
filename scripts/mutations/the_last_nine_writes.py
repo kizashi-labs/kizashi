@@ -82,6 +82,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from mutate import Harness  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _anchors import raise_ceiling  # noqa: E402
+
 AC = 'server/internal/api/handlers/asset_criticality_handler.go'
 IH = 'server/internal/api/handlers/ingest_handler.go'
 DW = 'server/internal/api/handlers/discarded_write_test.go'
@@ -204,10 +207,15 @@ HANDLER_CASES = [
 ]
 
 STORE_CASES = [
-    (IN, '\tif _, err := s.pool.Exec(ctx,\n'
-         '\t\t"UPDATE correlation_groups SET incident_id = NULL WHERE incident_id = $1", id); err != nil {\n'
+    (IN, '\tif _, err := tx.Exec(ctx, `\n'
+         '\t\tUPDATE correlation_groups SET incident_id = NULL\n'
+         '\t\t WHERE incident_id = (SELECT id FROM incidents WHERE id = $1::uuid AND tenant_id = $2::uuid)`,\n'
+         '\t\tid, tenantID); err != nil {\n'
          '\t\treturn fmt.Errorf("相関グループの紐付けを外せませんでした: %w", err)\n\t}',
-         '\t_, _ = s.pool.Exec(ctx, "UPDATE correlation_groups SET incident_id = NULL WHERE incident_id = $1", id)',
+         '\t_, _ = tx.Exec(ctx, `\n'
+         '\t\tUPDATE correlation_groups SET incident_id = NULL\n'
+         '\t\t WHERE incident_id = (SELECT id FROM incidents WHERE id = $1::uuid AND tenant_id = $2::uuid)`,\n'
+         '\t\tid, tenantID)',
      '相関グループの紐付け外しが黙って捨てられる（元の姿。**利用者には'
      '23503 の生のメッセージが届きます**）'),
 ]
@@ -253,8 +261,8 @@ SIEM_LDAP_CASES = [
 ]
 
 BF_CASES = [
-    (BF, '\tbackgroundFailedCount = 83', '\tbackgroundFailedCount = 500',
-     '`metrics.BackgroundFailed` の件数を留めなくなる'),
+    raise_ceiling(BF, 'backgroundFailedCount', 500)
+    + (     '`metrics.BackgroundFailed` の件数を留めなくなる',),
     (BF, '\t"api/handlers/ingest_handler.go:upsertAgent": catPerReq,\n', '',
      '新しい報告先の分類を消す'),
 ]

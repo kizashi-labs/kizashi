@@ -116,7 +116,12 @@ log "api をビルド中…"
 ( cd "$ROOT/server" && go build -o "$RUN_DIR/edr-api" ./cmd/api ) || { warn "api ビルド失敗"; exit 1; }
 
 export DATABASE_URL="$DBURL" NATS_URL="nats://127.0.0.1:$NATS_PORT"
-export HTTP_PORT="$API_PORT" GRPC_PORT=9090 RUN_MIGRATIONS=false
+# API_PORT を渡す。実測 (2026-10-12): ここは HTTP_PORT を渡していたが
+# cmd/api は getEnv("API_PORT", "8080") で待ち受けるので読まれず、
+# API_PORT=9000 のように既定以外を指定すると api は 8080 で待つ一方、
+# この下の healthz は 9000 を叩き続けて起動失敗に見えていた。
+# GRPC_PORT は api が gRPC サーバを持たないので渡す意味がない。
+export API_PORT RUN_MIGRATIONS=false
 export CERT_DIR="$RUN_DIR/certs" AGENT_BIN_DIR="$RUN_DIR/downloads"
 export SERVER_URL="http://localhost:$API_PORT" EDR_BASE_URL="http://localhost:$API_PORT"
 export GIN_MODE=release LOG_LEVEL=info

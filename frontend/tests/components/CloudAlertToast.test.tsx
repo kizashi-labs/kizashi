@@ -2,6 +2,16 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, act, fireEvent } from '@testing-library/react'
 import { CloudAlertToastContainer } from '@/components/notifications/CloudAlertToast'
 
+// チケットを取ってから開く流れ（非同期）は tests/lib/stream-ticket.test.ts が見る。
+// ここではその場でチケット付きの URL で開き、部品の振る舞いだけを見る（台帳 P1-28）。
+vi.mock('@/lib/api', () => ({
+  openTicketedEventSource: (path: string, setup: (es: EventSource) => void) => {
+    const es = new EventSource(`${path}?ticket=test-ticket`)
+    setup(es)
+    return () => es.close()
+  },
+}))
+
 // next/link をモック
 vi.mock('next/link', () => ({
   default: ({ children, href, onClick }: { children: React.ReactNode; href: string; onClick?: () => void }) => (
@@ -69,7 +79,7 @@ describe('CloudAlertToastContainer', () => {
     render(<CloudAlertToastContainer />)
     const es = getMockES()
     expect(es).not.toBeNull()
-    expect(es!.url).toBe('/ws/cloud')
+    expect(es!.url).toBe('/ws/cloud?ticket=test-ticket')
   })
 
   it('type: "cloud_event" メッセージでトーストが表示されること', () => {

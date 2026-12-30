@@ -17,6 +17,16 @@ type MockWSInstance = {
 
 let mockWSInstance: MockWSInstance | null = null
 
+// チケットの取得はその場で済ませる（同期の thenable）。チケットを取ってから開く
+// 非同期の流れそのものは tests/lib/stream-ticket.test.ts が見る（台帳 P1-28）。
+vi.mock('@/lib/api', () => ({
+  fetchStreamTicket: () => ({
+    then: (cb: (t: string | null) => void) => {
+      cb('test-ticket')
+    },
+  }),
+}))
+
 class MockWebSocket {
   url: string
   onopen: (() => void) | null = null
@@ -62,7 +72,11 @@ class MockWebSocket {
 beforeEach(() => {
   mockWSInstance = null
   vi.useFakeTimers()
-  localStorage.setItem('token', 'test-jwt-token')
+  // **鍵は `edr_token` です。** ここは `token` を置いていました ——
+  // 製品側 (`lib/api.ts`) が書くのは `edr_token` なので、**この検査は
+  // 「実装が読む鍵」に合わせてあり、不具合をそのまま留めていました。**
+  // 鍵名が違えば製品は一度も接続しませんが、検査は緑のままです。
+  localStorage.setItem('edr_token', 'test-jwt-token')
   ;(global as unknown as { WebSocket: typeof MockWebSocket }).WebSocket = MockWebSocket
 })
 
@@ -75,15 +89,29 @@ afterEach(() => {
 // ─── テスト ────────────────────────────────────────────────────────────────────
 
 describe('useWebSocket', () => {
-  it('localStorage に token がない場合は接続しないこと', () => {
+  it('localStorage に edr_token がない場合は接続しないこと', () => {
     localStorage.clear()
     renderHook(() => useWebSocket())
     expect(mockWSInstance).toBeNull()
   })
 
-  it('token がある場合に WebSocket が生成されること', () => {
+  it('edr_token がある場合に WebSocket が生成されること', () => {
     renderHook(() => useWebSocket())
     expect(mockWSInstance).not.toBeNull()
+  })
+
+  // **接続先はサーバ側で JWT ミドルウェアの内側です。** ブラウザの
+  // WebSocket はヘッダを付けられないので、使い捨てのチケットをクエリで渡す。
+  // ログインのトークン（JWT）は URL に載せない —— URL は逆プロキシのログに
+  // 残る（台帳 P1-28。サーバはもう ?token= を受けない）。
+  it('接続先 URL にチケットが載り、JWT は載らず、/api/v1 が二重にならないこと', () => {
+    renderHook(() => useWebSocket())
+    const url = (mockWSInstance as unknown as MockWebSocket).url
+    expect(url).toContain('/api/v1/ws')
+    expect(url).not.toContain('/api/v1/api/v1')
+    expect(url).toContain('ticket=test-ticket')
+    expect(url).not.toContain('token=')
+    expect(url).not.toContain('test-jwt-token')
   })
 
   it('接続完了後に connected=true になること', () => {
@@ -109,14 +137,14 @@ describe('useWebSocket', () => {
     expect(onConnect).toHaveBeenCalledOnce()
   })
 
-  it('接続後に auth token が送信されること', () => {
+  it('接続後に JWT を送らないこと（認証はチケットで済んでいる）', () => {
     renderHook(() => useWebSocket())
 
     act(() => {
       ;(mockWSInstance as unknown as MockWebSocket).simulateOpen()
     })
 
-    expect(mockWSInstance!.send).toHaveBeenCalledWith(
+    expect(mockWSInstance!.send).not.toHaveBeenCalledWith(
       JSON.stringify({ token: 'test-jwt-token' })
     )
   })

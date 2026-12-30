@@ -200,7 +200,7 @@ func TestFunctionsThatCanReturnAnErrorDoNotDiscardRowsErr(t *testing.T) {
 		if d.IsDir() {
 			return nil
 		}
-		rel := filepath.ToSlash(strings.TrimPrefix(path, rowsErrReturnableRoot+string(filepath.Separator)))
+		rel := strings.TrimPrefix(filepath.ToSlash(path), filepath.ToSlash(rowsErrReturnableRoot)+"/")
 		if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
 			return nil
 		}
@@ -515,7 +515,7 @@ func TestFunctionsThatCannotReturnAnErrorStillReportRowsErr(t *testing.T) {
 		if d.IsDir() {
 			return nil
 		}
-		rel := filepath.ToSlash(strings.TrimPrefix(path, rowsErrReturnableRoot+string(filepath.Separator)))
+		rel := strings.TrimPrefix(filepath.ToSlash(path), filepath.ToSlash(rowsErrReturnableRoot)+"/")
 		if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
 			return nil
 		}

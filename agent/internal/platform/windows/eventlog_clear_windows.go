@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -95,7 +96,7 @@ func (c *WindowsEventLogClearCollector) run(ctx context.Context) {
 					newest = ev.when
 				}
 				batch := collector.BuildEventLogClearEvent(c.agentID,
-					collector.EventLogClearPayload(w.channel, ev.user, ev.backupPath))
+					collector.EventLogClearPayload(clearedChannel(w.channel, ev), ev.user, ev.backupPath))
 				if batch == nil {
 					continue
 				}
@@ -112,6 +113,22 @@ type clearEvent struct {
 	when       time.Time
 	user       string
 	backupPath string
+	// channel is the log that was cleared, read from <UserData>. Only System
+	// 104 carries it: 104 is always written to the System log whichever log
+	// was cleared (Application, a custom log, System itself). 1102 has none —
+	// it only ever reports the Security log, where it is written.
+	channel string
+}
+
+// clearedChannel names the log that was actually cleared. Without it, every
+// 104 reported "System" — a wipe of Application or of an attacker's own
+// staging log read as a System wipe on the alert (P4-29, 2026-12-08). Falls
+// back to the channel the event was read from.
+func clearedChannel(watched string, ev clearEvent) string {
+	if ev.channel != "" {
+		return ev.channel
+	}
+	return watched
 }
 
 func (c *WindowsEventLogClearCollector) queryClears(w *clearWatch) ([]clearEvent, error) {
@@ -170,6 +187,11 @@ var (
 	reClearUser    = regexp.MustCompile(`<SubjectUserName>([^<]*)</SubjectUserName>`)
 	reClearBackup  = regexp.MustCompile(`<BackupPath>([^<]*)</BackupPath>`)
 	reClearSysTime = regexp.MustCompile(`SystemTime=['"]([^'"]+)['"]`)
+	// <Channel> appears twice in a 104: once under <System> (always "System",
+	// the log the event was written to) and once under <UserData> (the log
+	// that was cleared). Only the latter is wanted, so it is searched after
+	// <UserData> rather than anywhere in the document.
+	reClearChannel = regexp.MustCompile(`<Channel>([^<]*)</Channel>`)
 )
 
 func parseEventLogClear(xmlStr string) clearEvent {
@@ -179,6 +201,11 @@ func parseEventLogClear(xmlStr string) clearEvent {
 	}
 	if m := reClearBackup.FindStringSubmatch(xmlStr); m != nil {
 		ev.backupPath = m[1]
+	}
+	if i := strings.Index(xmlStr, "<UserData>"); i >= 0 {
+		if m := reClearChannel.FindStringSubmatch(xmlStr[i:]); m != nil {
+			ev.channel = m[1]
+		}
 	}
 	if m := reClearSysTime.FindStringSubmatch(xmlStr); m != nil {
 		if t, err := time.Parse("2006-01-02T15:04:05.000000000Z", m[1]); err == nil {

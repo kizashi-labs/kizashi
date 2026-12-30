@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { login } from './helpers'
+import { login, visibleWithin } from './helpers'
 
 test.describe('Login flow', () => {
   test('should login and redirect to dashboard', async ({ page }) => {
@@ -28,12 +28,12 @@ test.describe('Login flow', () => {
       .first()
     const logoutButton = page.getByRole('button', { name: /logout|ログアウト/i }).first()
 
-    const hasUserMenu = await userMenuButton.isVisible().catch(() => false)
+    const hasUserMenu = await visibleWithin(userMenuButton, 5000)
     if (hasUserMenu) {
       await userMenuButton.click()
     }
 
-    const hasLogout = await logoutButton.isVisible({ timeout: 3000 }).catch(() => false)
+    const hasLogout = await visibleWithin(logoutButton, 3000)
     if (hasLogout) {
       await logoutButton.click()
     } else {

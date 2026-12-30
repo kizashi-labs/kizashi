@@ -5,10 +5,14 @@ import (
 	"context"
 	"fmt"
 	"github.com/edr-platform/server/internal/mailhdr"
+	"github.com/edr-platform/server/internal/safego"
 	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/edr-platform/server/internal/alertstatus"
+	"github.com/edr-platform/server/internal/businesstz"
 )
 
 // DigestScheduler sends a daily security summary email to configured recipients.
@@ -29,19 +33,18 @@ func NewDigestScheduler(pool *pgxpool.Pool, recipients []string) *DigestSchedule
 	}
 }
 
-// Run starts the digest loop. It fires the daily digest at 08:00 local time.
+// Run starts the digest loop. It fires the daily digest at 08:00 in the business
+// time zone (EDR_BUSINESS_TZ, default Asia/Tokyo).
 // Designed to be called as a goroutine.
 func (d *DigestScheduler) Run(ctx context.Context) {
 	if d.smtp.host == "" || len(d.recipients) == 0 {
 		slog.Info("ダイジェストスケジューラー無効 (SMTP未設定またはDIGEST_RECIPIENTS未設定)")
 		return
 	}
+	register("digest_scheduler", 24*time.Hour)
+	loc := businesstz.Location()
 	for {
-		now := time.Now()
-		next := time.Date(now.Year(), now.Month(), now.Day(), 8, 0, 0, 0, now.Location())
-		if !next.After(now) {
-			next = next.Add(24 * time.Hour)
-		}
+		next := businesstz.NextDaily(time.Now(), 8, loc)
 		select {
 		case <-ctx.Done():
 			return
@@ -52,7 +55,8 @@ func (d *DigestScheduler) Run(ctx context.Context) {
 }
 
 func (d *DigestScheduler) sendDailyDigest(ctx context.Context) {
-	yesterday := time.Now().Add(-24 * time.Hour)
+	now := time.Now().In(businesstz.Location())
+	yesterday := now.Add(-24 * time.Hour)
 
 	// **数えられなかった 0 を、そのまま日次ダイジェストに書いていました。**
 	// 「クリティカル 0件」は読んだ人にとって最も安心できる行で、
@@ -66,7 +70,17 @@ func (d *DigestScheduler) sendDailyDigest(ctx context.Context) {
 	}{
 		{"新規アラート", `SELECT COUNT(*) FROM alerts WHERE created_at >= $1`, []any{yesterday}, &newAlerts},
 		{"クリティカル", `SELECT COUNT(*) FROM alerts WHERE severity >= 9 AND created_at >= $1`, []any{yesterday}, &criticalAlerts},
-		{"未解決インシデント", `SELECT COUNT(*) FROM incidents WHERE status='open'`, nil, &openIncidents},
+		// **ここだけ `status='open'` を数えていました。**
+		//
+		// 他の 14 か所は `investigating` と `contained` も未解決として
+		// 数えるので、日次ダイジェストだけが少ない値を報告していました
+		// —— 実測 (2026-09-04、検証EC2) で 193 対 196。`investigating` の
+		// 3 件が毎日落ちていたことになります。
+		//
+		// **同じ問いに 2 通りの答えがある状態**だったので、多数側（＝
+		// 「終わっていないもの全部」）に寄せました。この行の数字は
+		// 3 件増える方向に動きます。
+		{"未解決インシデント", `SELECT COUNT(*) FROM incidents WHERE status NOT IN (` + alertstatus.IncidentClosedSQL + `)`, nil, &openIncidents},
 		{"オンラインエージェント", `SELECT COUNT(*) FROM agents WHERE status='online'`, nil, &onlineAgents},
 	} {
 		if err := d.pool.QueryRow(ctx, c.sql, c.args...).Scan(c.into); err != nil {
@@ -75,11 +89,11 @@ func (d *DigestScheduler) sendDailyDigest(ctx context.Context) {
 		}
 	}
 
-	subject := fmt.Sprintf("[EDR] 日次セキュリティダイジェスト - %s", time.Now().Format("2006-01-02"))
+	subject := fmt.Sprintf("[EDR] 日次セキュリティダイジェスト - %s", now.Format("2006-01-02"))
 
 	var body bytes.Buffer
 	fmt.Fprintf(&body, "EDR Platform 日次セキュリティレポート\n")
-	fmt.Fprintf(&body, "報告日時: %s\n", time.Now().Format("2006-01-02 15:04"))
+	fmt.Fprintf(&body, "報告日時: %s\n", now.Format("2006-01-02 15:04"))
 	fmt.Fprintf(&body, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n")
 	fmt.Fprintf(&body, "【過去24時間のサマリー】\n")
 	fmt.Fprintf(&body, "  新規アラート:         %d件\n", newAlerts)
@@ -105,7 +119,7 @@ func (d *DigestScheduler) sendEmail(ctx context.Context, to, subject, textBody s
 	addr := fmt.Sprintf("%s:%d", d.smtp.host, d.smtp.port)
 
 	var msg bytes.Buffer
-	msg.WriteString(fmt.Sprintf("From: EDR Platform <%s>\r\n", mailhdr.Sanitize(d.smtp.from)))
+	msg.WriteString("From: " + mailhdr.From("EDR Platform", d.smtp.from) + "\r\n")
 	msg.WriteString(fmt.Sprintf("To: %s\r\n", mailhdr.Sanitize(to)))
 	msg.WriteString(fmt.Sprintf("Subject: %s\r\n", mailhdr.Sanitize(subject)))
 	msg.WriteString("MIME-Version: 1.0\r\n")
@@ -114,10 +128,10 @@ func (d *DigestScheduler) sendEmail(ctx context.Context, to, subject, textBody s
 	msg.WriteString(textBody)
 
 	done := make(chan error, 1)
-	go func() {
+	safego.Go("scheduler.DigestScheduler.sendEmail", func() {
 		done <- sendSTARTTLS(addr, d.smtp.host, d.smtp.username, d.smtp.password,
 			d.smtp.from, to, msg.Bytes())
-	}()
+	})
 
 	select {
 	case <-ctx.Done():

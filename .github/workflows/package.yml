@@ -50,7 +50,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: agent/go.mod
           cache-dependency-path: agent/go.sum
@@ -88,15 +88,47 @@ jobs:
         timeout-minutes: 10
         run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.43.0
 
+      # GPG signing. Repositories (apt/yum) verify the signature, so an unsigned
+      # package cannot be served from a repo the customer trusts — it can only
+      # be installed by hand with a warning. Absence of a key is therefore a
+      # warning, not a failure: the packages are still valid for direct install
+      # and for testing.
+      #
+      # 署名は nfpm 自身が行う（agent.yaml の deb.signature / rpm.signature）。
+      # 以前は dpkg-sig で後から署名していたが、dpkg-sig は Ubuntu 24.04 の
+      # アーカイブに既に無い（noble / noble-updates / noble-security とも。
+      # jammy が最後。26.04 の resolute にも無い）。つまり ubuntu-latest では
+      # 鍵を設定した瞬間にこの手順が apt の段階で落ちる状態だった。鍵が未設定の
+      # 間は手順ごと飛ばされるので、誰も気づけなかった（台帳 P2-8）。
+      - name: Check for a signing key
+        id: gpg
+        env:
+          KEY: ${{ secrets.PACKAGE_GPG_PRIVATE_KEY }}
+        run: |
+          if [ -n "$KEY" ]; then
+            keyfile="$RUNNER_TEMP/package-signing-key.asc"
+            ( umask 077; printf '%s\n' "$KEY" > "$keyfile" )
+            echo "NFPM_SIGNING_KEY_FILE=$keyfile" >> "$GITHUB_ENV"
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::PACKAGE_GPG_PRIVATE_KEY is not configured — publishing UNSIGNED deb/rpm. They cannot be served from a signed apt/yum repository."
+          fi
+
       # Binaries are staged into packaging/nfpm/bin rather than referenced where
       # they were built: nfpm expands ${VAR} in scalar fields like `version` and
       # `arch`, but `contents[].src` is globbed before expansion, so a ${BINDIR}
       # there fails with "no matching files".
+      #
+      # NFPM_SIGNING_KEY_FILE が空なら nfpm は署名しない（2026-09-28 に v2.43.0
+      # で確認）。パスフレーズが違えば deb/rpm とも exit 1 で止まり、署名の無い
+      # パッケージを黙って出すことはない（同日確認）。
       - name: Build deb and rpm
         working-directory: packaging/nfpm
         env:
           VERSION: ${{ steps.ver.outputs.version }}
           ARCH: ${{ matrix.arch }}
+          NFPM_PASSPHRASE: ${{ secrets.PACKAGE_GPG_PASSPHRASE }}
         run: |
           mkdir -p bin out
           cp ../../agent/dist/${{ matrix.goarch }}/edr-agent    bin/
@@ -106,56 +138,46 @@ jobs:
           nfpm package --config agent.yaml --packager rpm --target out/
           ls -la out/
 
-      # GPG signing. Repositories (apt/yum) verify the signature, so an unsigned
-      # package cannot be served from a repo the customer trusts — it can only
-      # be installed by hand with a warning. Absence of a key is therefore a
-      # warning, not a failure: the packages are still valid for direct install
-      # and for testing.
-      - name: Check for a signing key
-        id: gpg
-        env:
-          KEY: ${{ secrets.PACKAGE_GPG_PRIVATE_KEY }}
-        run: |
-          if [ -n "$KEY" ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::PACKAGE_GPG_PRIVATE_KEY is not configured — publishing UNSIGNED deb/rpm. They cannot be served from a signed apt/yum repository."
-          fi
-
-      - name: Sign packages
+      # Prove the signature landed and verifies, rather than trusting the exit
+      # code. deb: nfpm writes a debsigs "origin" signature (_gpgorigin) over
+      # debian-binary + control.tar + data.tar. rpm: `rpm -K` checks the header
+      # signature against the imported public key.
+      - name: Verify signatures
         timeout-minutes: 10
         if: steps.gpg.outputs.available == 'true'
         working-directory: packaging/nfpm/out
         env:
-          GPG_KEY: ${{ secrets.PACKAGE_GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.PACKAGE_GPG_PASSPHRASE }}
         run: |
-          sudo apt-get update && sudo apt-get install -y dpkg-sig rpm
-          printf '%s' "$GPG_KEY" | gpg --batch --import
-          keyid="$(gpg --list-secret-keys --with-colons | awk -F: '/^sec:/ {print $5; exit}')"
-          echo "signing with $keyid"
+          sudo apt-get update && sudo apt-get install -y rpm
+          export GNUPGHOME="$(mktemp -d)"
+          gpg --batch --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" --import "$NFPM_SIGNING_KEY_FILE"
+          gpg --armor --export > "$RUNNER_TEMP/package-signing-key.pub"
 
           for f in *.deb; do
-            dpkg-sig --sign builder -k "$keyid" -g "--batch --pinentry-mode loopback --passphrase '$GPG_PASSPHRASE'" "$f"
+            ar t "$f" | grep -qx _gpgorigin || { echo "unsigned: $f" >&2; exit 1; }
+            ar p "$f" _gpgorigin > "$RUNNER_TEMP/sig"
+            ar p "$f" debian-binary $(ar t "$f" | grep -E '^(control|data)\.tar') \
+              | gpg --batch --verify "$RUNNER_TEMP/sig" - || { echo "bad signature: $f" >&2; exit 1; }
           done
 
-          cat > "$HOME/.rpmmacros" <<EOF
-          %_signature gpg
-          %_gpg_name $keyid
-          %__gpg_sign_cmd %{__gpg} gpg --batch --pinentry-mode loopback --passphrase $GPG_PASSPHRASE --no-armor --no-secmem-warning -u "%{_gpg_name}" -sbo %{__signature_filename} %{__plaintext_filename}
-          EOF
-          for f in *.rpm; do rpm --addsign "$f"; done
+          rpmdb="$(mktemp -d)"
+          rpm --dbpath "$rpmdb" --initdb
+          rpm --dbpath "$rpmdb" --import "$RUNNER_TEMP/package-signing-key.pub"
+          for f in *.rpm; do
+            rpm -qpi "$f" | grep -q 'Signature.*Key ID' || { echo "unsigned: $f" >&2; exit 1; }
+            rpm --dbpath "$rpmdb" -K "$f" | grep -q 'signatures OK' || { echo "bad signature: $f" >&2; exit 1; }
+          done
 
-          # Prove the signature landed: `rpm --addsign` exits 0 on a package it
-          # silently failed to sign under some gpg versions.
-          for f in *.rpm; do rpm -qpi "$f" | grep -q 'Signature.*Key ID' || { echo "unsigned: $f" >&2; exit 1; }; done
+      - name: Remove the signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/package-signing-key.asc"
 
       - name: Checksums
         working-directory: packaging/nfpm/out
         run: for f in *.deb *.rpm; do sha256sum "$f" > "$f.sha256"; done
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: linux-packages-${{ matrix.arch }}
           path: packaging/nfpm/out/
@@ -168,7 +190,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: agent/go.mod
           cache-dependency-path: agent/go.sum
@@ -275,7 +297,7 @@ jobs:
         working-directory: packaging/windows
         run: for f in *.msi; do sha256sum "$f" > "$f.sha256"; done
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-msi
           path: |
@@ -286,7 +308,8 @@ jobs:
   macos-pkg:
     timeout-minutes: 30
     name: pkg — ${{ matrix.arch }}
-    runs-on: macos-14
+    # macos-14 は 2026-11-02 に廃止（agent-macos-esf.yml の注記）。
+    runs-on: macos-15
     strategy:
       matrix:
         include:
@@ -295,7 +318,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: agent/go.mod
           cache-dependency-path: agent/go.sum
@@ -413,7 +436,7 @@ jobs:
         working-directory: packaging/macos
         run: for f in *.pkg; do shasum -a 256 "$f" > "$f.sha256"; done
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: macos-pkg-${{ matrix.arch }}
           path: |
@@ -428,7 +451,7 @@ jobs:
     needs: [linux-packages, windows-msi, macos-pkg]
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: packages/
           merge-multiple: true
@@ -436,7 +459,7 @@ jobs:
       - name: List
         run: ls -la packages/
 
-      - uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           files: packages/*
           fail_on_unmatched_files: true

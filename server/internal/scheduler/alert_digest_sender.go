@@ -24,7 +24,30 @@ func NewAlertDigestSender(pool *pgxpool.Pool, nc *nats.Conn) *AlertDigestSender 
 	return &AlertDigestSender{pool: pool, nc: nc}
 }
 
-// Run starts two tickers: daily at 08:00 JST (23:00 UTC) and weekly on Monday 08:00 JST (Sunday 23:00 UTC).
+// Run ticks every minute and sends the daily digest at 23:00 UTC (08:00 JST),
+// plus the weekly one on Sunday 23:00 UTC (Monday 08:00 JST).
+//
+// ★**trackRun は毎分呼びます。送信したときだけではありません。**
+//
+// 以前は `if h == 23 { trackRun(...) }` と書いてあり、**23 時台の 60 分間に
+// 60 回**数えて、残り 23 時間は 1 回も数えませんでした。これが 2 つの害を
+// 出していました。
+//
+//  1. **ダイジェストが 1 日 60 通**送られていた。実測 (2026-09-15, 検証EC2の
+//     alert_digest_runs): daily が毎日きっかり 60 行、weekly も日曜に 60 行。
+//     09-06 から 09-14 まで 1 日も欠けずに 60。設計は「1 日 1 通」です。
+//
+//  2. **EDRSchedulerStalled が毎日誤爆する。** あのルールは
+//     「起動してからの時間 ÷ 回った回数」を平均周期とみなします。60 回が
+//     1 時間に固まっていると平均 19.6 分と出て、閾値は約 59 分。バーストの
+//     間隔は 23 時間なので、**0 時台から翌 23 時まで鳴り続けます**。
+//     反映した当日にそのまま pending になりました。
+//
+// heartbeat.go が書いているとおり `edr_scheduler_runs_total` は
+// **「ワーカーが回ったか」**であって「仕事をしたか」ではありません
+// （"trackRun increments whether the tick renewed forty certificates or
+// returned on its first query error"）。毎分の tick を毎分数えれば、
+// 周期は一様になり自己較正が成り立ちます。
 func (s *AlertDigestSender) Run(ctx context.Context) {
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
@@ -34,20 +57,53 @@ func (s *AlertDigestSender) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			now := time.Now().UTC()
-			h := now.Hour()
-			wd := now.Weekday()
-
-			// Daily digest: fires at 23:00 UTC (= 08:00 JST)
-			if h == 23 {
-				trackRun(ctx, "alert_digest_sender", s.sendDailyDigest)
-			}
-			// Weekly digest: fires on Sunday 23:00 UTC (= Monday 08:00 JST)
-			if wd == time.Sunday && h == 23 {
-				trackRun(ctx, "alert_digest_sender", s.sendWeeklyDigest)
-			}
+			trackRun(ctx, "alert_digest_sender", s.tick)
 		}
 	}
+}
+
+// tick は 1 分ごとの 1 周回です。送信の可否はこの中で決めます。
+func (s *AlertDigestSender) tick(ctx context.Context) {
+	now := time.Now().UTC()
+	if now.Hour() != 23 {
+		return
+	}
+
+	// Daily digest: fires at 23:00 UTC (= 08:00 JST)
+	if !s.alreadySent(ctx, "daily", now) {
+		s.sendDailyDigest(ctx)
+	}
+	// Weekly digest: fires on Sunday 23:00 UTC (= Monday 08:00 JST)
+	if now.Weekday() == time.Sunday && !s.alreadySent(ctx, "weekly", now) {
+		s.sendWeeklyDigest(ctx)
+	}
+}
+
+// alreadySent は、その日ぶんが既に送られているかを alert_digest_runs で見ます。
+//
+// **プロセス内の変数では足りません。** 23 時台に再起動すると、覚えていた
+// 「送信済み」が消えてもう一度送ります。送信の記録は DB にあるので、
+// そこを見るのが唯一ずれない判定です。
+//
+// `status <> 'failed'` で失敗行は数えません。取得に失敗した回は
+// 「送った」ことにせず、次の分で組み直せるようにするためです。
+//
+// **読めなかったときは送りません。** 送る側に倒すと、DB が不調な間じゅう
+// 毎分送ることになり、いま直している不具合をそのまま再現します。代わりに
+// fail で記録するので、edr_scheduler_failures_total が伸びて
+// last_success が止まり、外から見えます。
+func (s *AlertDigestSender) alreadySent(ctx context.Context, digestType string, now time.Time) bool {
+	startOfDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+
+	var n int
+	if err := s.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM alert_digest_runs
+		WHERE type = $1 AND sent_at >= $2 AND status <> 'failed'`,
+		digestType, startOfDay).Scan(&n); err != nil {
+		fail(ctx, err, "ダイジェストの送信済み判定に失敗しました。この回は送りません")
+		return true
+	}
+	return n > 0
 }
 
 // alertsTableExists checks if the alerts table exists.

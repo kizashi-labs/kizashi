@@ -3,12 +3,13 @@ package middleware
 import (
 	"context"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/gin-gonic/gin"
+
+	"github.com/edr-platform/server/internal/srcscan"
 )
 
 // この middleware は長いあいだ**未配線のまま「直された」**経歴がある
@@ -118,11 +119,10 @@ func TestAuditMiddleware_RedactsCredentialBodies(t *testing.T) {
 // この middleware は一度、未配線のまま数ヶ月「存在」していた —— その間、
 // 生きていた別実装（router 内の簡易版）は書き込み失敗を握り潰していた。
 func TestAuditLoggerIsWiredIntoRouter(t *testing.T) {
-	b, err := os.ReadFile("../api/router.go")
+	src, err := srcscan.ReadCode("../api/router.go")
 	if err != nil {
 		t.Fatalf("router.go を読めません: %v", err)
 	}
-	src := string(b)
 	if !strings.Contains(src, "NewAuditLogger(") {
 		t.Fatal("router が NewAuditLogger を呼んでいない。監査 middleware がまた未配線に戻っている")
 	}

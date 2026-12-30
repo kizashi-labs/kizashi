@@ -27,10 +27,9 @@ import (
 // 悪いです:**
 //
 //	IsActive   行が無い → 「削除された利用者」→ **全員が締め出されます**
-//	FindByKey  行は在る（api_keys に RLS は無い）→ **テナントだけが静かに
-//	           落ちて**、すでに fail-closed な 3 表が 0 行になります
+//	FindByKey  持ち主が見えない → 有効と確かめられず鍵ごと断る（以前は
+//	           テナントだけが静かに落ちて、fail-closed な 3 表が 0 行になった）
 //
-// 後者が厄介です。API キーの要求は 200 を返し続け、中身だけが空になります。
 //
 // ## この検査が留めているもの
 //
@@ -109,12 +108,16 @@ func TestFailClosedTheClaimKeepsTheAPIKeysTenant(t *testing.T) {
 	}
 }
 
-// 素の接続では、鍵は見つかるのに**テナントだけが落ちること。**
+// 素の接続では、**鍵そのものが引けないこと**（テナントだけが静かに落ちない）。
 //
-// `api_keys` に RLS はありません。落ちるのは `LEFT JOIN users` の側だけ
-// なので、**呼び出し側から見ると成功します。** これが 4 表の中でいちばん
-// 静かな壊れ方です —— 要求は 200 を返し、一覧だけが空になります。
-func TestFailClosedABareContextSilentlyDropsTheAPIKeysTenant(t *testing.T) {
+// `api_keys` に RLS はありませんが、`FindByKey` は持ち主が有効であること
+// （`users.is_active`）を条件にしています。素の接続では `LEFT JOIN users` の
+// 側が RLS で落ち、持ち主が見えない鍵は「有効と確かめられない」として断られます。
+//
+// 以前はここが「鍵は引けて、テナントだけが空になる」でした —— 要求は 200 を
+// 返し、一覧だけが空になる、4 表の中でいちばん静かな壊れ方です。いまは
+// 401 になるので、名乗りを外した事故は静かではありません。
+func TestFailClosedABareContextCannotUseAnAPIKey(t *testing.T) {
 	requireExclusiveDatabase(t)
 	seedPool := rlsPool(t)
 	row := seedTenantRows(t, seedPool)
@@ -123,16 +126,9 @@ func TestFailClosedABareContextSilentlyDropsTheAPIKeysTenant(t *testing.T) {
 
 	keys := NewAPIKeyStore(failClosedPool(t))
 	got, err := keys.FindByKey(context.Background(), raw)
-	if err != nil {
-		// 鍵そのものが引けなくなったのなら、それは静かではありません。
-		// この検査の前提（api_keys に RLS が無い）が変わったということなので、
-		// 上の説明ごと見直してください。
-		t.Fatalf("鍵まで引けなくなりました。api_keys に RLS が付いた可能性が"+
-			"あります。この検査の前提を見直してください: %v", err)
-	}
-	if got.TenantID != "" {
-		t.Fatalf("テナントも名乗りも持たない接続が、鍵のテナント %q を引けました。"+
-			"**users の抜け道が戻っています。**", got.TenantID)
+	if err == nil {
+		t.Fatalf("テナントも名乗りも持たない接続が API キーを引けました（テナント %q）。"+
+			"**持ち主の有効性を確かめずに鍵を通しています。**", got.TenantID)
 	}
 }
 

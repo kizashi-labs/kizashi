@@ -2,13 +2,14 @@ package handlers
 
 import (
 	"bytes"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"github.com/edr-platform/server/internal/smtpx"
 	"log/slog"
-	"net"
 	"net/http"
-	"net/smtp"
+	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/edr-platform/server/internal/notification"
@@ -16,6 +17,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// settingAutoResponsePinnedOff は GET /settings が計算して返す読み取り専用の鍵。
+// 配備（AUTO_RESPONSE_ENABLED=false）が自動応答を切っているとき true になる。
+// settings 表には無いので PUT では無視される。
+const settingAutoResponsePinnedOff = "auto_response_pinned_off_by_deployment"
 
 // ChannelChangePublisher signals the detection engine to reload notification channels.
 type ChannelChangePublisher interface {
@@ -27,6 +33,9 @@ type SettingsHandler struct {
 	Pool       *pgxpool.Pool
 	Dispatcher *notification.Dispatcher
 	Publisher  ChannelChangePublisher // optional; signals detection engine on channel changes
+	// Enrollment manages agent enrollment tokens (store.AgentStore). nil
+	// disables the enrollment token endpoints.
+	Enrollment EnrollmentTokenStore
 }
 
 // NewSettingsHandler creates a new SettingsHandler.
@@ -68,6 +77,19 @@ func (h *SettingsHandler) Get(c *gin.Context) {
 		return
 	}
 
+	// ★★配備が自動応答を切っているかを、読み取り専用の鍵で添える。
+	//
+	// `auto_response_enabled` のスイッチは**切る方向にだけ効く**
+	// （isolation.Config.UnattendedSwitch）。AUTO_RESPONSE_ENABLED=false で
+	// 配備されている箱では、画面で「入」にしても自動隔離は起きない —— そして
+	// **そう表示しないと、いま直したはずの嘘がそのまま残る**（スイッチが
+	// 何も変えないように見える）。画面はこの鍵を見て、理由を添えて
+	// スイッチを触れないようにする。
+	//
+	// この鍵は settings 表には無い。計算して返すだけなので PUT では無視される。
+	settings[settingAutoResponsePinnedOff] = strconv.FormatBool(
+		strings.EqualFold(strings.TrimSpace(os.Getenv("AUTO_RESPONSE_ENABLED")), "false"))
+
 	c.JSON(http.StatusOK, settings)
 }
 
@@ -82,9 +104,25 @@ func (h *SettingsHandler) Update(c *gin.Context) {
 
 	ctx := c.Request.Context()
 	for key, value := range req {
+		if managedSettingKeys[key] {
+			continue
+		}
+		// ★★`updated_at` を進めるのはここだけではなく、**値が変わったときだけ**で
+		// ある。この画面は保存のたびに全鍵を PUT するので、無条件に NOW() を
+		// 入れると 13 行すべてが毎回「たったいま」になり、「最後にいつ変わったか」は
+		// 別の形で辿れなくなる。
+		//
+		// 以前はどちらも入れていなかった（P5-46）。実測 2026-12-01: 画面で
+		// 「自動対応」を切ると `auto_response_enabled=false` は届くのに
+		// `updated_at` は 2026-03-24 のまま 251 日動かず、**値を一緒に読まない
+		// 確認は「何も起きていない」と報告する**。見た目は記録、中身は無い列
+		// だった。条件つきの形は behavioral_baseline_store.go の前例と同じ。
 		_, err := h.Pool.Exec(ctx,
-			`INSERT INTO settings (key, value) VALUES ($1, $2)
-			 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+			`INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, NOW())
+			 ON CONFLICT (key) DO UPDATE SET
+				value      = EXCLUDED.value,
+				updated_at = CASE WHEN settings.value IS DISTINCT FROM EXCLUDED.value
+				                  THEN NOW() ELSE settings.updated_at END`,
 			key, value,
 		)
 		if err != nil {
@@ -104,11 +142,21 @@ func (h *SettingsHandler) RegenerateToken(c *gin.Context) {
 	newToken := uuid.New().String()
 	ctx := c.Request.Context()
 
-	_, err := h.Pool.Exec(ctx,
-		`INSERT INTO settings (key, value) VALUES ('enrollment_token', $1)
-		 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
-		newToken,
-	)
+	// 誰がいつ作り直したかを監査ログに残す（以前は settings.updated_at だけ）。
+	var err error
+	if h.Enrollment != nil {
+		err = h.Enrollment.RotateLegacyEnrollmentToken(ctx, auditActor(c), newToken)
+	} else {
+		// ★ここは**無条件に**進める。作り直したトークンは必ず前と違うので
+		// 条件つきにする意味が無く、上の注記にある「全鍵 PUT」の問題も起きない
+		// （1 鍵だけ・明示的な操作）。Enrollment が居る経路
+		// （RotateLegacyEnrollmentToken）も NOW() を入れている。
+		_, err = h.Pool.Exec(ctx,
+			`INSERT INTO settings (key, value, updated_at) VALUES ('enrollment_token', $1, NOW())
+			 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+			newToken,
+		)
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "登録トークンの更新に失敗しました"})
 		return
@@ -133,11 +181,17 @@ type notifChannelRow struct {
 // ListChannels returns all notification channels.
 // GET /api/v1/notifications/channels
 func (h *SettingsHandler) ListChannels(c *gin.Context) {
+	tenantID, ok := TenantOrAbort(c)
+	if !ok {
+		return
+	}
 	ctx := c.Request.Context()
 
+	// 呼び出し元のテナントのチャンネルだけ（migration 497 まではテナント列が無く、
+	// 全テナントの webhook URL・SMTP 設定がここに並んだ）。
 	rows, err := h.Pool.Query(ctx,
 		`SELECT id, name, type, config, enabled, min_severity
-		 FROM notification_channels ORDER BY name`)
+		 FROM notification_channels WHERE tenant_id = $1::uuid ORDER BY name`, tenantID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "通知チャンネルの取得に失敗しました"})
 		return
@@ -153,6 +207,9 @@ func (h *SettingsHandler) ListChannels(c *gin.Context) {
 		}
 		ch.Config = make(map[string]string)
 		_ = json.Unmarshal(configJSON, &ch.Config)
+		// **秘密は応答に載せません。** 権限を絞ってもなお、画面・ブラウザ
+		// 履歴・プロキシのログに平文が残ります。
+		ch.Config = RedactChannelConfig(ch.Config)
 		channels = append(channels, &ch)
 	}
 	if err := rows.Err(); err != nil {
@@ -177,6 +234,10 @@ func (h *SettingsHandler) ListChannels(c *gin.Context) {
 // CreateChannel creates a new notification channel.
 // POST /api/v1/notifications/channels
 func (h *SettingsHandler) CreateChannel(c *gin.Context) {
+	tenantID, ok := TenantOrAbort(c)
+	if !ok {
+		return
+	}
 	var req notifChannelRow
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "無効なリクエストです"})
@@ -197,15 +258,16 @@ func (h *SettingsHandler) CreateChannel(c *gin.Context) {
 	ctx := c.Request.Context()
 
 	_, err := h.Pool.Exec(ctx,
-		`INSERT INTO notification_channels (id, name, type, config, enabled, min_severity)
-		 VALUES ($1, $2, $3, $4, $5, $6)`,
-		req.ID, req.Name, req.Type, configJSON, req.Enabled, req.MinSeverity,
+		`INSERT INTO notification_channels (id, name, type, config, enabled, min_severity, tenant_id)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7::uuid)`,
+		req.ID, req.Name, req.Type, configJSON, req.Enabled, req.MinSeverity, tenantID,
 	)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "チャンネルの作成に失敗しました"})
 		return
 	}
 
+	req.Config = RedactChannelConfig(req.Config)
 	h.publishChannelsUpdated()
 	c.JSON(http.StatusCreated, req)
 }
@@ -213,6 +275,10 @@ func (h *SettingsHandler) CreateChannel(c *gin.Context) {
 // UpdateChannel updates an existing notification channel.
 // PUT /api/v1/notifications/channels/:id
 func (h *SettingsHandler) UpdateChannel(c *gin.Context) {
+	tenantID, ok := TenantOrAbort(c)
+	if !ok {
+		return
+	}
 	id := c.Param("id")
 	var req notifChannelRow
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -223,14 +289,28 @@ func (h *SettingsHandler) UpdateChannel(c *gin.Context) {
 	if req.Config == nil {
 		req.Config = make(map[string]string)
 	}
-	configJSON, _ := json.Marshal(req.Config)
 	ctx := c.Request.Context()
+
+	// **config は丸ごと置き換わります。** 画面はパスワード欄を事前入力
+	// しないので、名前だけ直して保存すると秘密が静かに消えます —— 次の
+	// 通知が 535 で落ちるまで誰も気づきません。伏せ字で返している以上、
+	// 伏せ字が戻ってきたら元の値へ復元する側も要ります。
+	var existingJSON []byte
+	if err := h.Pool.QueryRow(ctx,
+		`SELECT config FROM notification_channels WHERE id = $1 AND tenant_id = $2::uuid`, id, tenantID).Scan(&existingJSON); err == nil {
+		existing := map[string]string{}
+		if json.Unmarshal(existingJSON, &existing) == nil {
+			req.Config = PreserveSecrets(req.Config, existing)
+		}
+	}
+
+	configJSON, _ := json.Marshal(req.Config)
 
 	result, err := h.Pool.Exec(ctx,
 		`UPDATE notification_channels
 		 SET name = $2, type = $3, config = $4, enabled = $5, min_severity = $6
-		 WHERE id = $1`,
-		id, req.Name, req.Type, configJSON, req.Enabled, req.MinSeverity,
+		 WHERE id = $1 AND tenant_id = $7::uuid`,
+		id, req.Name, req.Type, configJSON, req.Enabled, req.MinSeverity, tenantID,
 	)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "チャンネルの更新に失敗しました"})
@@ -242,6 +322,7 @@ func (h *SettingsHandler) UpdateChannel(c *gin.Context) {
 	}
 
 	req.ID = id
+	req.Config = RedactChannelConfig(req.Config)
 	h.publishChannelsUpdated()
 	c.JSON(http.StatusOK, req)
 }
@@ -249,10 +330,14 @@ func (h *SettingsHandler) UpdateChannel(c *gin.Context) {
 // DeleteChannel deletes a notification channel.
 // DELETE /api/v1/notifications/channels/:id
 func (h *SettingsHandler) DeleteChannel(c *gin.Context) {
+	tenantID, ok := TenantOrAbort(c)
+	if !ok {
+		return
+	}
 	id := c.Param("id")
 	ctx := c.Request.Context()
 
-	result, err := h.Pool.Exec(ctx, "DELETE FROM notification_channels WHERE id = $1", id)
+	result, err := h.Pool.Exec(ctx, "DELETE FROM notification_channels WHERE id = $1 AND tenant_id = $2::uuid", id, tenantID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "チャンネルの削除に失敗しました"})
 		return
@@ -271,6 +356,10 @@ func (h *SettingsHandler) DeleteChannel(c *gin.Context) {
 // so that recent config changes (e.g. port updates) take effect immediately.
 // POST /api/v1/notifications/channels/:id/test
 func (h *SettingsHandler) TestChannel(c *gin.Context) {
+	tenantID, ok := TenantOrAbort(c)
+	if !ok {
+		return
+	}
 	id := c.Param("id")
 	ctx := c.Request.Context()
 
@@ -278,7 +367,7 @@ func (h *SettingsHandler) TestChannel(c *gin.Context) {
 	var name, chType string
 	var configJSON []byte
 	err := h.Pool.QueryRow(ctx,
-		`SELECT name, type, config FROM notification_channels WHERE id = $1`, id,
+		`SELECT name, type, config FROM notification_channels WHERE id = $1 AND tenant_id = $2::uuid`, id, tenantID,
 	).Scan(&name, &chType, &configJSON)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "チャンネルが見つかりません"})
@@ -434,91 +523,18 @@ func testEmailDirect(cfg map[string]string) error {
 		password = cfg["password"]
 	}
 
-	addr := host + ":" + port
-
-	tlsCfg := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		ServerName: host,
-		// G402: SMTP接続テスト。多様なSMTPサーバの証明書事情に対応するための意図的な設定。
-		// 将来的に設定でゲート化する（P1-2b backlog）。
-		InsecureSkipVerify: true, //nolint:gosec
-	}
-
-	var c *smtp.Client
-
-	if port == "465" {
-		// Port 465: implicit TLS (SMTPS) — connect with TLS from the start
-		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", addr, tlsCfg)
-		if err != nil {
-			return fmt.Errorf("SMTPS接続に失敗しました: %w", err)
-		}
-		c, err = smtp.NewClient(conn, host)
-		if err != nil {
-			conn.Close()
-			return fmt.Errorf("SMTPクライアント作成に失敗しました: %w", err)
-		}
-	} else {
-		// Port 587/25: try STARTTLS first, reconnect without if it fails.
-		// A failed TLS handshake corrupts the TCP stream, so we must
-		// open a brand-new connection when falling back to plain text.
-		conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
-		if err != nil {
-			return fmt.Errorf("SMTP接続に失敗しました: %w", err)
-		}
-		c, err = smtp.NewClient(conn, host)
-		if err != nil {
-			conn.Close()
-			return fmt.Errorf("SMTPクライアント作成に失敗しました: %w", err)
-		}
-
-		if err := c.StartTLS(tlsCfg); err != nil {
-			slog.Warn("STARTTLS failed, reconnecting without TLS",
-				"host", host, "error", err)
-			c.Close()
-
-			// Reconnect fresh — no STARTTLS attempt this time
-			conn2, err := net.DialTimeout("tcp", addr, 10*time.Second)
-			if err != nil {
-				return fmt.Errorf("SMTP再接続に失敗しました: %w", err)
-			}
-			c, err = smtp.NewClient(conn2, host)
-			if err != nil {
-				conn2.Close()
-				return fmt.Errorf("SMTPクライアント再作成に失敗しました: %w", err)
-			}
-		}
-	}
-	defer c.Close()
-
-	// Authenticate if credentials are provided.
-	// We use a custom Auth that doesn't refuse on non-TLS connections,
-	// because some shared-hosting SMTP servers (e.g. sakura internet)
-	// only support DHE cipher suites that Go's crypto/tls cannot negotiate.
-	if username != "" && password != "" {
-		auth := &plainAuthNoTLS{username: username, password: password}
-		if err := c.Auth(auth); err != nil {
-			return fmt.Errorf("SMTP認証に失敗しました: %w", err)
-		}
-	}
-
-	// Send the message
-	if err := c.Mail(from); err != nil {
-		return fmt.Errorf("MAIL FROMに失敗しました: %w", err)
-	}
-	if err := c.Rcpt(to); err != nil {
-		return fmt.Errorf("RCPT TOに失敗しました: %w", err)
-	}
-	w, err := c.Data()
-	if err != nil {
-		return fmt.Errorf("DATAに失敗しました: %w", err)
-	}
-	if _, err := w.Write(msg); err != nil {
-		return fmt.Errorf("メール本文の書き込みに失敗しました: %w", err)
-	}
-	if err := w.Close(); err != nil {
-		return fmt.Errorf("メール送信の完了に失敗しました: %w", err)
-	}
-	return c.Quit()
+	// SMTP 送信は internal/smtpx に寄せた。**この経路の緩和 2 つはそのまま
+	// 渡す** —— 証明書検証を飛ばす設定 (G402 / P1-2b backlog) と、STARTTLS に
+	// 失敗したら平文で張り直す挙動。移行で黙って変えると、いま繋がっている
+	// SMTP サーバが繋がらなくなる（あるいは資格情報の流れ方が変わる）。
+	return smtpx.Send(
+		smtpx.Config{
+			Host: host, Port: port, User: username, Pass: password,
+			InsecureSkipVerify:     true,
+			AllowPlaintextFallback: true,
+		},
+		from, []string{to}, msg,
+	)
 }
 
 // testWebhookDirect POSTs a JSON test payload to the given webhook URL.
@@ -540,24 +556,6 @@ func testWebhookDirect(webhookURL string, payload interface{}) error {
 		return fmt.Errorf("Webhookが非2xxレスポンスを返しました: %d", resp.StatusCode)
 	}
 	return nil
-}
-
-// plainAuthNoTLS implements smtp.Auth with PLAIN mechanism but without
-// the TLS requirement that Go's stdlib smtp.PlainAuth enforces.
-// This is needed for SMTP servers that only support DHE cipher suites
-// (which Go's crypto/tls does not implement), making STARTTLS impossible.
-type plainAuthNoTLS struct {
-	username string
-	password string
-}
-
-func (a *plainAuthNoTLS) Start(server *smtp.ServerInfo) (string, []byte, error) {
-	resp := []byte("\x00" + a.username + "\x00" + a.password)
-	return "PLAIN", resp, nil
-}
-
-func (a *plainAuthNoTLS) Next(fromServer []byte, more bool) ([]byte, error) {
-	return nil, nil
 }
 
 // Note: buildSlackTestPayload, buildTeamsTestPayload, buildGenericTestPayload

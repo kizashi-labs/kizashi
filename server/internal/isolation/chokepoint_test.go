@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/edr-platform/server/internal/srcscan"
 )
 
 // 隔離経路の集約が守られているかを機械的に確かめる。
@@ -76,7 +78,7 @@ func serverGoFiles(t *testing.T) map[string]string {
 		if relErr != nil {
 			return relErr
 		}
-		out[rel] = string(b)
+		out[rel] = srcscan.Code(b) // 注記を落とす（台帳 P4-22）
 		return nil
 	})
 	if err != nil {
@@ -174,7 +176,7 @@ func TestStatusVocabularyMatchesStore(t *testing.T) {
 		t.Fatalf("read store/response_actions.go: %v", err)
 	}
 	for _, want := range []string{statusPending, statusDispatched, statusFailure, statusSuppressed} {
-		if !strings.Contains(string(src), `"`+want+`"`) {
+		if !strings.Contains(srcscan.Code(src), `"`+want+`"`) {
 			t.Errorf("status %q が store/response_actions.go に無い。"+
 				"語彙がずれると CHECK 制約違反で記録だけが静かに落ちる", want)
 		}
@@ -186,12 +188,12 @@ func TestStatusVocabularyMatchesStore(t *testing.T) {
 // 定数だけ足して CHECK を忘れると、抑止の記録が全て 23514 で落ちる。
 // そして記録の失敗はログに出るだけなので、隔離は動いているように見える。
 func TestSuppressedStatusIsAllowedByMigration(t *testing.T) {
-	b, err := os.ReadFile(filepath.Join("..", "..", "migrations",
+	code, err := srcscan.ReadCode(filepath.Join("..", "..", "migrations",
 		"431_response_actions_suppressed_status.sql"))
 	if err != nil {
 		t.Fatalf("read migration 431: %v", err)
 	}
-	if !strings.Contains(string(b), "'suppressed'") {
+	if !strings.Contains(code, "'suppressed'") {
 		t.Error("migration 431 が 'suppressed' を CHECK 制約に入れていない")
 	}
 }

@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# staged な変更に秘密が混じっていたら commit を止める。
+#
+# **これは任意です。** 有効にするのは 1 回だけ:
+#
+#     git config core.hooksPath .githooks
+#
+# 外すときは `git config --unset core.hooksPath`。
+#
+# ── なぜ手元にも置くのか ───────────────────────────────────────────────
+#
+# CI の gitleaks は**既に push した後**にしか動かない。赤くなった時点で
+# 秘密は remote に在り、履歴からの除去（force push・鍵の失効・再発行）が
+# 必要になる。手元で止めれば、その作業がまるごと不要になる。
+#
+# GitHub の push protection が同じ層を埋めるが、private リポジトリでは
+# 有料アドオン（Secret Protection）で、個人アカウントでは使えない。
+# これは課金に依存しない代わりの層。
+#
+# ── CI と同じ設定を使う ───────────────────────────────────────────────
+#
+# `.gitleaks.toml` を渡すので、**判定は CI と一致する**。規則を写していない
+# ので、allowlist を直せば手元と CI が同時に変わる。
+# （この repo は「判定を 2 か所に置かない」を作法にしている。）
+#
+# CI が固定している版は **8.30.1**。手元が違う版だと判定がずれうるので、
+# 止めたときは版も出す。
+#
+# ── 走査していないことを「秘密なし」と読ませない ───────────────────────
+#
+# gitleaks が無いときは**通さずに落とす**。緑に見せると、hook を入れた人は
+# 「見てもらえている」と思い込む。それはこの repo が CI 側で 3 回踏んだ形
+# （取得の切断・タイムアウト・設定ファイルごと消失）と同じで、
+# **区別の付かない緑は、やがて何も意味しない。**
+#
+# どうしても今すぐ通したいときは、意図を明示して通す:
+#
+#     SKIP_GITLEAKS=1 git commit ...     # この commit だけ走査しない
+#     git commit --no-verify ...         # hook 全体を飛ばす
+
+set -uo pipefail
+
+if [ "${SKIP_GITLEAKS:-0}" != "0" ]; then
+  echo "pre-commit: SKIP_GITLEAKS=1 のため秘密走査を**していません**" >&2
+  exit 0
+fi
+
+root=$(git rev-parse --show-toplevel 2>/dev/null) || {
+  echo "pre-commit: git のトップレベルが取れません。走査できないので止めます" >&2
+  exit 1
+}
+cd "$root" || exit 1
+
+# staged が空なら見るものが無い（--amend や空 commit）。
+if git diff --cached --quiet 2>/dev/null; then
+  exit 0
+fi
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+  cat >&2 <<'MSG'
+pre-commit: gitleaks がありません。**走査していないので、「秘密なし」とは言えません。**
+
+  入れる（CI と同じ版）:
+    https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1
+    macOS/Linux: brew install gitleaks
+    Windows:     winget install gitleaks
+
+  入れずに今だけ通す（走査されません）:
+    SKIP_GITLEAKS=1 git commit ...
+MSG
+  exit 1
+fi
+
+if [ ! -f .gitleaks.toml ]; then
+  echo "pre-commit: .gitleaks.toml がありません。CI と同じ判定にならないので止めます" >&2
+  exit 1
+fi
+
+# `git --staged` が pre-commit 向けの正式な形（`detect` / `protect` は旧名で、
+# 8.30.1 では --help にも出ない）。--redact で値を端末に出さない。
+if ! gitleaks git --staged \
+  --config .gitleaks.toml \
+  --redact \
+  --no-banner \
+  --exit-code 1; then
+  cat >&2 <<MSG
+
+pre-commit: staged な変更に秘密が見つかりました。commit を止めました。
+（gitleaks $(gitleaks version 2>/dev/null || echo '版不明') / CI の固定は 8.30.1）
+
+  本物なら: 値を消して、**その鍵はもう失効させる**こと。staged から外す
+            だけでは、作業ツリーに残った値が次の commit で入る。
+
+  例示・プレースホルダなら: .gitleaks.toml に**値の形**で除外を足す
+            （regexes）。paths に足すと、そのファイルは以後まったく
+            走査されなくなる —— 2026-11-02 に docs と sdk がそうなって
+            いたのを直したばかりなので、同じ形を増やさないこと。
+
+  意図して通すなら: git commit --no-verify
+MSG
+  exit 1
+fi

@@ -1,5 +1,11 @@
-import '@testing-library/jest-dom'
+import '@testing-library/jest-dom/vitest'
+import { configure } from '@testing-library/react'
 import { vi } from 'vitest'
+
+// findBy・waitFor の待ち時間。既定の 1 秒は、CI やほかの検査と CPU を分け合うと描画だけで
+// 過ぎ、コードが正しくても落ちる（2026-12-23、#2606 の main の検査で DashboardFetchFailed が 1 件）。
+// 表示が出ればすぐ進むので、通る試験は遅くならない。
+configure({ asyncUtilTimeout: 10_000 })
 
 // グローバルな EventSource モック
 class MockEventSource {

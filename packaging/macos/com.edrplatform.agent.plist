@@ -36,8 +36,16 @@
     <key>KeepAlive</key>
     <true/>
 
+    <!-- The watchdog's stdout is discarded. Every line the watchdog logs goes
+         both to stdout and to watchdog.log, which it opens and rotates
+         itself, so a file here would be an unrotated copy that grows forever
+         (launchd holds the fd, so newsyslog cannot rotate it either). It must
+         not be agent.log or watchdog.log: those are rotated by the processes
+         that write them, and launchd would keep writing to the renamed or
+         deleted file. Panics and other output from before the file logger is
+         up go to stderr, kept below. -->
     <key>StandardOutPath</key>
-    <string>/var/log/edr/agent.log</string>
+    <string>/dev/null</string>
     <key>StandardErrorPath</key>
     <string>/var/log/edr/agent-error.log</string>
 

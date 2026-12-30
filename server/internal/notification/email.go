@@ -5,16 +5,15 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"github.com/edr-platform/server/internal/mailhdr"
+	"github.com/edr-platform/server/internal/safego"
+	"github.com/edr-platform/server/internal/smtpx"
+	"github.com/edr-platform/server/internal/urlredact"
 	"html/template"
-	"log/slog"
-	"net"
 	"net/http"
-	"net/smtp"
 	"strconv"
 	"strings"
 	"time"
@@ -68,7 +67,7 @@ func (s *EmailSender) Send(ctx context.Context, n *AlertNotification) error {
 	}
 
 	var msg bytes.Buffer
-	msg.WriteString(fmt.Sprintf("From: %s <%s>\r\n", mailhdr.Sanitize(s.cfg.senderName()), mailhdr.Sanitize(s.cfg.From)))
+	msg.WriteString("From: " + mailhdr.From(s.cfg.senderName(), s.cfg.From) + "\r\n")
 	msg.WriteString(fmt.Sprintf("To: %s\r\n", strings.Join(mailhdr.SanitizeAll(s.cfg.Recipients), ", ")))
 	msg.WriteString(fmt.Sprintf("Subject: %s\r\n", mailhdr.Sanitize(subject)))
 	msg.WriteString("MIME-Version: 1.0\r\n")
@@ -77,13 +76,13 @@ func (s *EmailSender) Send(ctx context.Context, n *AlertNotification) error {
 	msg.WriteString(body)
 
 	done := make(chan error, 1)
-	go func() {
+	safego.Go("notification.EmailSender.Send", func() {
 		done <- smtpSendWithFallback(
 			s.cfg.SMTPHost, s.cfg.SMTPPort,
 			s.cfg.Username, s.cfg.Password,
 			s.cfg.From, s.cfg.Recipients, msg.Bytes(),
 		)
-	}()
+	})
 
 	select {
 	case <-ctx.Done():
@@ -109,85 +108,28 @@ func SendHTMLMail(host, port, username, password, fromHeader, from string, to []
 	return smtpSendWithFallback(host, port, username, password, from, to, msg.Bytes())
 }
 
-// smtpSendWithFallback connects to the SMTP server with DHE-safe TLS handling.
-// Port 465: implicit TLS (SMTPS). Port 587/25: tries STARTTLS, falls back to plain.
+// smtpSendWithFallback は internal/smtpx への委譲。
+//
+// **この経路の緩和 2 つはそのまま渡す。**
+//
+//	InsecureSkipVerify      多様な SMTP サーバの証明書事情に対応するための
+//	                        意図的な設定（G402 / P1-2b backlog）
+//	AllowPlaintextFallback  Go の crypto/tls は DHE を実装しておらず、DHE しか
+//	                        出さないサーバ（国内の共有ホスティングに実在）へは
+//	                        これが唯一の経路
+//
+// **2026-09-05〜07 の実配信の実証は、すべてこの経路で取ったもの**
+// （テスト送信・実アラート・SOC デイリーブリーフィング）。移行で緩和を
+// 落とすと、いま繋がっているサーバが繋がらなくなる。
 func smtpSendWithFallback(host, port, username, password, from string, recipients []string, msg []byte) error {
-	addr := host + ":" + port
-
-	tlsCfg := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		ServerName: host,
-		// G402: 多様なSMTPサーバの証明書/TLS事情（DHE等）に対応するための意図的な設定。
-		// 配送性を優先。将来的に設定でゲート化する（P1-2b backlog）。
-		InsecureSkipVerify: true, //nolint:gosec
-	}
-
-	var c *smtp.Client
-
-	if port == "465" {
-		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", addr, tlsCfg)
-		if err != nil {
-			return fmt.Errorf("SMTPS接続に失敗: %w", err)
-		}
-		c, err = smtp.NewClient(conn, host)
-		if err != nil {
-			_ = conn.Close()
-			return fmt.Errorf("SMTPクライアント作成失敗: %w", err)
-		}
-	} else {
-		conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
-		if err != nil {
-			return fmt.Errorf("SMTP接続に失敗: %w", err)
-		}
-		c, err = smtp.NewClient(conn, host)
-		if err != nil {
-			_ = conn.Close()
-			return fmt.Errorf("SMTPクライアント作成失敗: %w", err)
-		}
-		if err := c.StartTLS(tlsCfg); err != nil {
-			slog.Warn("STARTTLS failed, reconnecting without TLS",
-				"host", host, "error", err)
-			_ = c.Close()
-
-			conn2, err := net.DialTimeout("tcp", addr, 10*time.Second)
-			if err != nil {
-				return fmt.Errorf("SMTP再接続に失敗: %w", err)
-			}
-			c, err = smtp.NewClient(conn2, host)
-			if err != nil {
-				_ = conn2.Close()
-				return fmt.Errorf("SMTPクライアント再作成失敗: %w", err)
-			}
-		}
-	}
-	defer func() { _ = c.Close() }()
-
-	if username != "" && password != "" {
-		auth := &plainAuthNoTLS{username: username, password: password}
-		if err := c.Auth(auth); err != nil {
-			return fmt.Errorf("SMTP認証失敗: %w", err)
-		}
-	}
-
-	if err := c.Mail(from); err != nil {
-		return fmt.Errorf("MAIL FROM失敗: %w", err)
-	}
-	for _, r := range recipients {
-		if err := c.Rcpt(r); err != nil {
-			return fmt.Errorf("RCPT TO失敗 (%s): %w", r, err)
-		}
-	}
-	w, err := c.Data()
-	if err != nil {
-		return fmt.Errorf("DATA失敗: %w", err)
-	}
-	if _, err := w.Write(msg); err != nil {
-		return fmt.Errorf("メール書き込み失敗: %w", err)
-	}
-	if err := w.Close(); err != nil {
-		return fmt.Errorf("メール送信完了失敗: %w", err)
-	}
-	return c.Quit()
+	return smtpx.Send(
+		smtpx.Config{
+			Host: host, Port: port, User: username, Pass: password,
+			InsecureSkipVerify:     true,
+			AllowPlaintextFallback: true,
+		},
+		from, recipients, msg,
+	)
 }
 
 func (s *EmailSender) buildEmail(n *AlertNotification) (subject, body string, err error) {
@@ -335,7 +277,7 @@ func (s *WebhookSender) Send(ctx context.Context, n *AlertNotification) error {
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("webhook request: %w", err)
+		return fmt.Errorf("webhook request: %w", urlredact.Err(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -343,20 +285,4 @@ func (s *WebhookSender) Send(ctx context.Context, n *AlertNotification) error {
 		return fmt.Errorf("webhook returned status %d", resp.StatusCode)
 	}
 	return nil
-}
-
-// plainAuthNoTLS implements smtp.Auth with PLAIN mechanism but without
-// the TLS requirement that Go's stdlib smtp.PlainAuth enforces.
-type plainAuthNoTLS struct {
-	username string
-	password string
-}
-
-func (a *plainAuthNoTLS) Start(server *smtp.ServerInfo) (string, []byte, error) {
-	resp := []byte("\x00" + a.username + "\x00" + a.password)
-	return "PLAIN", resp, nil
-}
-
-func (a *plainAuthNoTLS) Next(fromServer []byte, more bool) ([]byte, error) {
-	return nil, nil
 }

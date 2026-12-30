@@ -20,6 +20,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/edr-platform/server/internal/srcscan"
 )
 
 var (
@@ -103,7 +105,8 @@ func migrationSigmaBlocks(t *testing.T) map[string]sigmaBlock {
 		if err != nil {
 			t.Fatalf("read %s: %v", name, err)
 		}
-		for _, body := range dollarQuotedBodies(string(b)) {
+		// SQL の `--` 行（注記にした古い INSERT など）を落としてから本文を取る（台帳 P4-22）。
+		for _, body := range dollarQuotedBodies(srcscan.CodeOf(name, b)) {
 			if !strings.Contains(body, "detection:") || !strings.Contains(body, "condition:") {
 				continue
 			}

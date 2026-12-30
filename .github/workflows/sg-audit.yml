@@ -1,0 +1,90 @@
+name: SG Audit
+
+# セキュリティグループの「インターネットに開いている口」を週 1 回数える。
+#
+# 2026-09-28 の棚卸しで、SG 39 件のうち 16 件が管理ポートを 0.0.0.0/0 に開いて
+# いた。うち 1 件は**稼働中ホストの SSH** で、直近 7 日に 1186 件のブルート
+# フォースを実際に受けていた。未使用の 11 件を削除して 6 件にした。
+#
+# **棚卸しは一度やってもすぐ古びる。** 未アタッチの SG は今は無害だが、
+# インスタンスに付いた瞬間に開く。だからラチェットにして定期実行する。
+
+on:
+  schedule:
+    - cron: '0 21 * * 0'   # 毎週月曜 06:00 JST
+  workflow_dispatch:
+  # 台帳やスクリプトを触った PR では、その場で回す。
+  pull_request:
+    paths:
+      - 'scripts/sg_audit.py'
+      - 'scripts/sg_audit_test.py'
+      - '.github/workflows/sg-audit.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  # ★sha を入れる。入れないと**待機中の run が新しい push で消える**
+  # （cancel-in-progress: false は待機中を守らない）。
+  group: sg-audit-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  # 判定そのものの検査。AWS を呼ばないので、権限が無くても必ず回る。
+  logic:
+    name: classify の検査
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: python3 scripts/sg_audit_test.py
+
+  audit:
+    name: 実 AWS を数える
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [logic]
+    # ★**PR では回しません。** ロールの信頼ポリシーは
+    # refs/heads/main と refs/tags/* だけを許しています。PR の `sub` は
+    # `repo:...:pull_request` なので一致せず、
+    # **sts:AssumeRoleWithWebIdentity が必ず拒否されます**（実測）。
+    # 回しても PR を永久に赤くするだけになります。
+    #
+    # ★信頼ポリシーを広げるのは採りません —— **どの PR ブランチからでも
+    # デプロイロールを assume できる**ことになり、権限の後退です。
+    #
+    # PR でも classify の検査（logic）は回るので、判定の壊れは拾えます。
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      id-token: write   # GitHub OIDC → AWS
+    env:
+      AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+    steps:
+      # ★**設定が無いときに skip しない。**
+      #
+      # デプロイの job は未設定なら skip してよい（配るものが無いだけ）。
+      # **こちらは検査なので、回っていないことが緑に見えてはいけない。**
+      # 「系列が無いことは健全の証拠にならない」——- 落として見えるようにする。
+      - name: 設定を確かめる
+        run: |
+          if [[ -z "${AWS_DEPLOY_ROLE_ARN}" ]]; then
+            echo "::error::リポジトリ変数 AWS_DEPLOY_ROLE_ARN が未設定です。" \
+                 "この検査は skip しません（回っていないことが緑に見えるため）。" \
+                 "設定は docs/ops/セキュリティグループの棚卸し.md。"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: edr-sg-audit-${{ github.run_id }}
+          aws-region: ap-northeast-1
+
+      # 読み取りだけ。ec2:DescribeSecurityGroups / DescribeInstances /
+      # DescribeNetworkInterfaces が要る。**ロールに無ければ exit 2 で落ちる**
+      # （空の結果で「違反 0 件」を返さない）。
+      - name: 開いている口を数える
+        run: python3 scripts/sg_audit.py

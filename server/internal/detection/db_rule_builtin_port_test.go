@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/edr-platform/server/internal/srcscan"
 )
 
 // Migration 377 disables seven `rules` rows because sigma_builtins.go now carries
@@ -430,7 +432,7 @@ func TestPortMigrationsDisableExactlyThePortedRules(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", mig, err)
 		}
-		sql := string(b)
+		sql := srcscan.Code(b)
 
 		// Every rule this file vouches for under `mig` must actually be disabled there.
 		for _, r := range portedDBRules {

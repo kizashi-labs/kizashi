@@ -53,6 +53,16 @@ func TestAPIKeyCarriesItsOwnersTenant(t *testing.T) {
 		t.Errorf("tenant = %q, want %q。空だと、この鍵はあらゆるテナントに"+
 			"届きます", found.TenantID, tenant)
 	}
+	// 持ち主のいまの役割も連れてくる（認証が書き込みを絞るのに使う）。
+	if found.OwnerRole != "analyst" {
+		t.Errorf("OwnerRole = %q, want analyst", found.OwnerRole)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE users SET role = 'viewer' WHERE id = $1`, userID); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := s.FindByKey(ctx, raw); err != nil || again.OwnerRole != "viewer" {
+		t.Errorf("閲覧者に下げた後の OwnerRole = %v, %v（鍵を作った時点の役割を覚えていてはいけない）", again, err)
+	}
 }
 
 // 持ち主のテナントが分からない鍵は、テナントも空のままであること。

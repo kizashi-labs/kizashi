@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import { inEdition } from '../lib/edition'
 
 // ─── Dashboard ────────────────────────────────────────────────────────────────
 // Authentication is provided by the shared storageState (see global-setup.ts).
@@ -36,7 +37,10 @@ test.describe('Dashboard', () => {
 
     // KPI card labels
     await expect(page.getByText('未対応アラート').first()).toBeVisible({ timeout: 10000 })
-    await expect(page.getByText('オープンインシデント').first()).toBeVisible({ timeout: 10000 })
+    // 公開版にはインシデントの機能が無く、カードも出さない（lib/edition.ts）。
+    if (inEdition('incidents')) {
+      await expect(page.getByText('オープンインシデント').first()).toBeVisible({ timeout: 10000 })
+    }
 
     // Stat card linking to the endpoints page must be present and show a value
     const endpointsCard = page.locator('a[href="/endpoints"]').first()
@@ -78,8 +82,15 @@ test.describe('Dashboard', () => {
     // Header subtitle is always rendered
     await expect(page.getByText('セキュリティ概況').first()).toBeVisible({ timeout: 10000 })
 
-    // The "AI Insight" widget renders a live indicator regardless of data
-    const liveIndicator = page.getByText(/AI Security Insight|Live/i).first()
-    await expect(liveIndicator).toBeVisible({ timeout: 10000 })
+    // The alert-summary widget (id ai_insight). Until #2317 it hard-coded
+    // "AI Security Insight" / "Live" with no data behind it, and this test
+    // looked for that text. It now reads /api/v1/alerts/stats, so check that it
+    // reached the counted state: "直近 24 時間のアラート N 件". Seeing only the
+    // title would also pass while it is stuck on 読み込み中 or shows
+    // 取得できませんでした (a failed read, not 0 件). The nightly job runs the
+    // real cmd/api, so the stats call is expected to succeed.
+    await expect(page.getByText('アラート概況').first()).toBeVisible({ timeout: 10000 })
+    await expect(page.getByText(/直近 24 時間のアラート/).first()).toBeVisible({ timeout: 15000 })
+    await expect(page.getByText(/アラートの件数を取得できませんでした/)).toHaveCount(0)
   })
 })

@@ -3,9 +3,12 @@
 package wsbus
 
 import (
+	"context"
 	"encoding/json"
 	"sync"
 	"time"
+
+	"github.com/edr-platform/server/internal/store"
 )
 
 // Message is the structure pushed to all WebSocket clients.
@@ -21,12 +24,24 @@ type Client interface {
 	Send(data []byte)
 	// Role returns the authenticated role of the client (e.g. "admin", "analyst").
 	Role() string
+	// TenantID returns the tenant the client authenticated as. A client only
+	// receives messages of its own tenant (store.SameTenant).
+	TenantID() string
 }
 
 // Hub manages registered clients and broadcasts messages.
+//
+// ## 配信は受け手のテナントに絞る（技術見直し 2026-12-18 の B9）
+//
+// 以前の Broadcast は**全クライアントへ**送っていた —— /api/v1/ws に繋いだ
+// 利用者は、どのテナントのものでも全テナントの new_alert を受けた。いまは
+// 送る中身のテナントを tenantOf（cmd/api で store.EventTenantOf を配線）で
+// 引き、同じテナントのクライアントにだけ送る。**引けなければ既定テナントに
+// だけ届く**（resolver が無いときも同じ。全テナントへは開かない）。
 type Hub struct {
-	mu      sync.RWMutex
-	clients map[Client]struct{}
+	mu       sync.RWMutex
+	clients  map[Client]struct{}
+	tenantOf func(ctx context.Context, payload []byte) string
 }
 
 var global = &Hub{
@@ -52,6 +67,15 @@ func (h *Hub) Unregister(c Client) {
 	h.mu.Unlock()
 }
 
+// SetTenantResolver sets how the hub learns the tenant of a payload
+// (the JSON of the data argument of Broadcast). cmd/api wires
+// store.EventTenantOf, which reads tenant_id, then agent_id, alert_id, ….
+func (h *Hub) SetTenantResolver(f func(ctx context.Context, payload []byte) string) {
+	h.mu.Lock()
+	h.tenantOf = f
+	h.mu.Unlock()
+}
+
 // ConnectedCount returns the number of active clients.
 func (h *Hub) ConnectedCount() int {
 	h.mu.RLock()
@@ -59,40 +83,46 @@ func (h *Hub) ConnectedCount() int {
 	return len(h.clients)
 }
 
-// Broadcast sends msgType+data to every connected client.
+// Broadcast sends msgType+data to every connected client of the data's tenant.
 func (h *Hub) Broadcast(msgType string, data any) {
-	raw := h.marshal(msgType, data)
-	if raw == nil {
-		return
-	}
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	for c := range h.clients {
-		c.Send(raw)
-	}
+	h.BroadcastToRole("", msgType, data)
 }
 
-// BroadcastToRole sends msgType+data only to clients whose role matches.
-// An empty role string targets all clients.
+// BroadcastToRole sends msgType+data only to clients of the data's tenant
+// whose role matches. An empty role string targets all roles.
 func (h *Hub) BroadcastToRole(role, msgType string, data any) {
-	raw := h.marshal(msgType, data)
+	payload, err := json.Marshal(data)
+	if err != nil {
+		return
+	}
+	raw := h.frame(msgType, payload)
 	if raw == nil {
 		return
+	}
+	// 誰も繋いでいなければテナントを引かない（配信ごとに DB を引かない）。
+	h.mu.RLock()
+	n, tenantOf := len(h.clients), h.tenantOf
+	h.mu.RUnlock()
+	if n == 0 {
+		return
+	}
+	tenant := ""
+	if tenantOf != nil {
+		tenant = tenantOf(context.Background(), payload)
 	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for c := range h.clients {
+		if !store.SameTenant(c.TenantID(), tenant) {
+			continue
+		}
 		if role == "" || c.Role() == role {
 			c.Send(raw)
 		}
 	}
 }
 
-func (h *Hub) marshal(msgType string, data any) []byte {
-	payload, err := json.Marshal(data)
-	if err != nil {
-		return nil
-	}
+func (h *Hub) frame(msgType string, payload []byte) []byte {
 	msg := Message{
 		Type:      msgType,
 		Timestamp: time.Now().UTC().Format(time.RFC3339),

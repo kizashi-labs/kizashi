@@ -116,7 +116,7 @@ Prefers global.postgresql.existingSecret, falls back to the chart-managed secret
 {{- define "kizashi.dbSecretKey" -}}
 {{- if .Values.global.postgresql.existingSecret }}
 {{- .Values.global.postgresql.existingSecretKey | default "postgresql-password" }}
-{{- else }}
+{{- else -}}
 postgresql-password
 {{- end }}
 {{- end }}
@@ -136,22 +136,28 @@ Prefers global.jwt.existingSecret, falls back to the chart-managed secret.
 {{- define "kizashi.jwtSecretKey" -}}
 {{- if .Values.global.jwt.existingSecret }}
 {{- .Values.global.jwt.existingSecretKey | default "jwt-secret" }}
-{{- else }}
+{{- else -}}
 jwt-secret
 {{- end }}
 {{- end }}
 
 {{/*
-Build the DATABASE_URL for the API server.
-Format: postgres://<user>:<password>@<host>:<port>/<database>?sslmode=require
-The password is injected via a secret env var, so we reference the env var name here.
+Build the owner DATABASE_URL (api と migrate の Job だけが使う).
+Format: postgres://<user>@<host>:<port>/<database>?sslmode=require
+パスワードは DSN に埋めず、PGPASSWORD で渡す（pgconn が環境から読む）。
 */}}
 {{- define "kizashi.databaseURL" -}}
-{{- printf "postgres://%s@%s:%d/%s?sslmode=require"
-    .Values.global.postgresql.user
-    .Values.global.postgresql.host
-    (.Values.global.postgresql.port | int)
-    .Values.global.postgresql.database }}
+{{- include "kizashi.roleDatabaseURL" (dict "root" . "role" .Values.global.postgresql.user) }}
+{{- end }}
+
+{{/*
+Build a DSN for a given role, without a password.
+ingestion（edr_ingest）と detection（edr_detect）は、パスワードを Secret のファイルから読む。
+Usage: include "kizashi.roleDatabaseURL" (dict "root" . "role" "edr_ingest")
+*/}}
+{{- define "kizashi.roleDatabaseURL" -}}
+{{- $pg := .root.Values.global.postgresql }}
+{{- printf "postgres://%s@%s:%d/%s?sslmode=%s" .role $pg.host ($pg.port | int) $pg.database ($pg.sslmode | default "require") }}
 {{- end }}
 
 {{/*

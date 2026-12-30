@@ -266,3 +266,28 @@ func TestPasswordPolicy_FieldAssignment(t *testing.T) {
 		t.Error("全ての require フラグが true であるべき")
 	}
 }
+
+// 文字数は文字で数える。バイトで数えると「ああああAa1!」（8 文字・16 バイト）が
+// 「12 文字以上」を通っていた。
+func TestPasswordLengthCountsCharactersNotBytes(t *testing.T) {
+	p := DefaultPasswordPolicy()
+	if v := pps.Violations("ああああAa1!", p); len(v) == 0 {
+		t.Error("8 文字のパスワードが 12 文字以上を通っています（バイトで数えています）")
+	}
+	if v := pps.Violations("ああああああAbc12!", p); len(v) != 0 {
+		t.Errorf("12 文字のパスワードが断られました: %v", v)
+	}
+}
+
+// bcrypt は 72 バイトを超えると保存できない。ポリシーで先に断る（以前は通して 500）。
+func TestPasswordOverBcryptLimitIsRefusedByThePolicy(t *testing.T) {
+	p := DefaultPasswordPolicy()
+	long := "Aa1!" + strings.Repeat("x", 69) // 73 バイト・73 文字（128 文字以内）
+	if v := pps.Violations(long, p); len(v) == 0 {
+		t.Error("73 バイトのパスワードを通しています（保存の段で 500 になる）")
+	}
+	ok := "Aa1!" + strings.Repeat("x", 68) // 72 バイト
+	if v := pps.Violations(ok, p); len(v) != 0 {
+		t.Errorf("72 バイトのパスワードが断られました: %v", v)
+	}
+}

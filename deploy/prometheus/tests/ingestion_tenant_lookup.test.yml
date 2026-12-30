@@ -1,0 +1,107 @@
+# EDRIngestionTenantLookupFailing / EDRIngestionAgentTenantUnknown の単体検査（B16）。
+#
+# **鳴る側と鳴らない側の両方**を固定します。片側だけだと、expr を
+# `vector(0)` に潰しても緑のままになります。
+rule_files:
+  - ../rules/edr-infra-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ── 引けていれば鳴らない（系列はあるが増えない）────────────
+  - interval: 1m
+    name: "引き損ねが増えなければ鳴らない"
+    input_series:
+      - series: 'edr_ingestion_tenant_lookup_failures_total{job="edr-ingestion",instance="ingestion:8082",reason="db_unavailable"}'
+        values: '4+0x60'
+      - series: 'edr_ingestion_tenant_lookup_failures_total{job="edr-ingestion",instance="ingestion:8082",reason="no_agent_row"}'
+        values: '2+0x120'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: EDRIngestionTenantLookupFailing
+        exp_alerts: []
+      - eval_time: 110m
+        alertname: EDRIngestionAgentTenantUnknown
+        exp_alerts: []
+
+  # ── 瞬断（数回だけ）は for: 10m に届かず鳴らない ──────────────
+  - interval: 1m
+    name: "一時的な引き損ねは鳴らない"
+    input_series:
+      - series: 'edr_ingestion_tenant_lookup_failures_total{job="edr-ingestion",instance="ingestion:8082",reason="db_unavailable"}'
+        values: '0x10 3+0x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: EDRIngestionTenantLookupFailing
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: EDRIngestionTenantLookupFailing
+        exp_alerts: []
+
+  # ── 引けないまま続けば鳴る ─────────────────────────────────
+  - interval: 1m
+    name: "引けないまま続くと鳴る"
+    input_series:
+      - series: 'edr_ingestion_tenant_lookup_failures_total{job="edr-ingestion",instance="ingestion:8082",reason="db_error"}'
+        values: '0+20x60'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: EDRIngestionTenantLookupFailing
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: EDRIngestionTenantLookupFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: "edr-ingestion"
+              instance: "ingestion:8082"
+              reason: "db_error"
+            exp_annotations:
+              summary: "取り込み口が端末のテナントを引けず、イベントを断っています（db_error）"
+              description: >-
+                直近 5 分で 100 回、端末のテナントを agents 表から引けませんでした。
+                その通は既定テナントへ書かずに断っているので、端末のイベントが events に入っていません
+                （送り直す agent は退避に溜めて待ちます）。ingestion のログで
+                「端末のテナントを引けませんでした」の error を見てください
+                （db_unavailable は DB の停止・接続、db_error は権限などの設定）。
+
+  # ── 既定テナントへ落ちた端末は 1 回で鳴り、1 時間で戻る ──────
+  - interval: 1m
+    name: "テナントの決まらない端末は鳴り、窓を過ぎれば戻る"
+    input_series:
+      - series: 'edr_ingestion_tenant_lookup_failures_total{job="edr-ingestion",instance="ingestion:8082",reason="no_agent_row"}'
+        values: '0x10 1+0x120'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: EDRIngestionAgentTenantUnknown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: "edr-ingestion"
+              reason: "no_agent_row"
+            exp_annotations:
+              summary: "テナントの決まらない端末のイベントが既定テナントへ入っています（no_agent_row）"
+              description: >-
+                直近 1 時間で no_agent_row が増えました。その端末のイベントは既定テナントに
+                書かれています。どの端末かは ingestion のログ「端末の agents 行がありません」
+                「端末の agents 行にテナントがありません」の agent を見てください。
+                no_agent_row は削除済みの端末が繋ぎ続けている可能性があります。
+      - eval_time: 90m
+        alertname: EDRIngestionAgentTenantUnknown
+        exp_alerts: []
+      # 既定テナントへ落ちた理由は、断った方の警報には出ない。
+      - eval_time: 30m
+        alertname: EDRIngestionTenantLookupFailing
+        exp_alerts: []
+
+  # ── 系列が無いときは鳴らない ───────────────────────────────
+  - interval: 1m
+    name: "系列が無いときは鳴らない"
+    input_series: []
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: EDRIngestionTenantLookupFailing
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: EDRIngestionAgentTenantUnknown
+        exp_alerts: []

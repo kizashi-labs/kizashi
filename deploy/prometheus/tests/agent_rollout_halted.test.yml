@@ -1,0 +1,59 @@
+# EDRAgentRolloutHalted の単体検査。
+#
+# **実データでは検証できません。** 健全な配備では halted の系列が存在しない
+# ので、実機に当てて「鳴らない」ことを確かめても、「正しく黙っている」と
+# 「材料が無くて黙っている」が同じ形をします。
+#
+# 材料を合成して、鳴る側・鳴らない側・止めた直後の 3 つを固定します。
+rule_files:
+  - ../rules/edr-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ── canary のまま（止まっていない）─────────────────────────────────────
+  - interval: 1m
+    name: "canary の系列では鳴らない"
+    input_series:
+      - series: 'edr_agent_rollout_stage_since_timestamp_seconds{job="edr-api",instance="api:8080",version="1.4.25",stage="canary"}'
+        values: '1760000000+0x120'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: EDRAgentRolloutHalted
+        exp_alerts: []
+
+  # ── 止めた直後（本人が見ている）────────────────────────────────────────
+  - interval: 1m
+    name: "止めて 20 分では鳴らない（for: 30m）"
+    input_series:
+      - series: 'edr_agent_rollout_stage_since_timestamp_seconds{job="edr-api",instance="api:8080",version="1.4.25",stage="halted"}'
+        values: '1760000000+0x20'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: EDRAgentRolloutHalted
+        exp_alerts: []
+
+  # ── 止まったまま 30 分超（誰かに伝わるべき）─────────────────────────────
+  - interval: 1m
+    name: "30 分を超えて halted なら鳴る"
+    input_series:
+      - series: 'edr_agent_rollout_stage_since_timestamp_seconds{job="edr-api",instance="api:8080",version="1.4.25",stage="halted"}'
+        values: '1760000000+0x120'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: EDRAgentRolloutHalted
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: platform
+              version: "1.4.25"
+            exp_annotations:
+              summary: "エージェント 1.4.25 の配信が止まっています"
+              description: |-
+                この版は誰にも配られていません。自動判定で止まった場合、理由は
+                agent_rollouts.halted_reason に入っています。
+                確かめ方:
+                  * 画面: /admin/agent-update の「いま配っている版」に停止理由が出ます
+                  * カナリアの健全性: alerts の source='agent_health' を端末ごとに数える
+                広げ直すなら「カナリアから再開」→ 様子を見て「全台へ広げる」。
+              runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edragentrollouthalted"

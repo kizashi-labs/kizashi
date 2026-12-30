@@ -20,6 +20,7 @@ package windows
 
 import (
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -28,12 +29,27 @@ import (
 	"github.com/google/uuid"
 )
 
+// errAuthEventFiltered marks an event parseAuthEvent drops **on purpose**:
+// a service-account logon, a 4769 that is not Kerberoasting, an id outside the
+// five we handle. It is not a failure, and it must not be counted as one.
+//
+// 2026-10-08, 検証端末 ENDPOINT-01。購読の定期報告が「1 件も配送されていません／
+// パース失敗 4」を出し続けていた。この「パース失敗」には**意図的な除外も
+// 入っていた**ため、読んだ側は「イベントは取れているのに実装が落としている」
+// と読む。実際には SYSTEM のログオンを設計どおり捨てただけで、しかも同じ
+// 警告文が「監査ポリシを確認してください」と案内していた——**真因と案内が
+// 逆を向いていた。** 数え分けなければ、この警告は読むたびに人を誤らせる。
+var errAuthEventFiltered = errors.New("収集対象外")
+
 // winEventXML is a minimal representation of a Windows Event Log XML record.
 type winEventXML struct {
 	XMLName xml.Name `xml:"Event"`
 	System  struct {
-		EventID     uint32 `xml:"EventID"`
-		TimeCreated struct {
+		EventID uint32 `xml:"EventID"`
+		// EventRecordID は Security チャネル内の記録番号。重複排除にだけ使い、
+		// サーバへ送る AuthEvent には載せない (auth_dedup.go)。
+		EventRecordID uint64 `xml:"EventRecordID"`
+		TimeCreated   struct {
 			SystemTime string `xml:"SystemTime,attr"`
 		} `xml:"TimeCreated"`
 	} `xml:"System"`
@@ -46,14 +62,35 @@ type winEventXML struct {
 }
 
 // parseAuthEvent parses a Windows event XML string into an AuthEvent.
+//
+// 記録番号も要る呼び出し側は parseAuthEventRecord を使う。ここは drain と
+// auth_parse_test.go の 11 箇所が呼んでいるので、形を変えない。
 func parseAuthEvent(xmlStr string) (collector.AuthEvent, error) {
+	evt, _, err := parseAuthEventRecord(xmlStr)
+	return evt, err
+}
+
+// parseAuthEventRecord は AuthEvent と、その Security ログ上の記録番号
+// (System/EventRecordID) を返す。読めなければ 0。
+//
+// **記録番号は、同じイベントを二度掴んだことを見分けられる唯一の値である。**
+// AuthEvent.ID は下で毎回 uuid.New() を振るので、再送された同一イベントも
+// 別の ID を持つ——サーバ側の重複排除がポーリング経路の 38,488 行
+// (相異なるのは 7 件) を止められなかったのはこのためである。仕組みと実測は
+// auth_dedup.go に書いた。
+//
+// **解析をもう一度走らせるのではなく、ここで一緒に返す。** 別関数で
+// unmarshal し直すと「壊れていたら 0 を返す」という分岐が増え、失敗を値で
+// 片付けている箇所として数えられる (internal/agentcontract の上限)。既に
+// ある下の err 返しで足りる。
+func parseAuthEventRecord(xmlStr string) (collector.AuthEvent, uint64, error) {
 	// Strip the default namespace so Go's xml package matches element names simply.
 	xmlStr = strings.Replace(xmlStr,
 		` xmlns='http://schemas.microsoft.com/win/2004/08/events/event'`, "", 1)
 
 	var raw winEventXML
 	if err := xml.Unmarshal([]byte(xmlStr), &raw); err != nil {
-		return collector.AuthEvent{}, fmt.Errorf("xml parse: %w", err)
+		return collector.AuthEvent{}, 0, fmt.Errorf("xml parse: %w", err)
 	}
 
 	ts, err := time.Parse("2006-01-02T15:04:05.000000000Z", raw.System.TimeCreated.SystemTime)
@@ -119,7 +156,8 @@ func parseAuthEvent(xmlStr string) (collector.AuthEvent, error) {
 		// this deliberately does not send.
 		if !collector.KerberoastableTicket(
 			data["TargetUserName"], data["ServiceName"], data["TicketEncryptionType"]) {
-			return collector.AuthEvent{}, fmt.Errorf("4769 not kerberoastable")
+			return collector.AuthEvent{}, 0, fmt.Errorf(
+				"%w: 4769 は Kerberoasting の条件に合致しません", errAuthEventFiltered)
 		}
 		evt.Action = "kerberos_service_ticket"
 		evt.Success = data["Status"] == "" || data["Status"] == "0x0"
@@ -166,16 +204,21 @@ func parseAuthEvent(xmlStr string) (collector.AuthEvent, error) {
 	// AuthAttackScorer that 4765/4766 now has is exactly the second half this
 	// comment asked for.)
 	default:
-		return collector.AuthEvent{}, fmt.Errorf("unhandled event ID %d", raw.System.EventID)
+		return collector.AuthEvent{}, 0, fmt.Errorf(
+			"%w: 扱わない EventID %d", errAuthEventFiltered, raw.System.EventID)
 	}
 
 	// Skip system/noise accounts that generate high-frequency, low-value events.
+	// This is the branch that fires on an unattended host: ssm-agent and every
+	// other service logs on as SYSTEM, so a box nobody is sitting at produces
+	// 4624/4634/4672 for service accounts and nothing else. Expected, not broken.
 	switch evt.Username {
 	case "", "-", "SYSTEM", "LOCAL SERVICE", "NETWORK SERVICE", "DWM-1", "DWM-2", "UMFD-0", "UMFD-1":
-		return collector.AuthEvent{}, fmt.Errorf("system account %q skipped", evt.Username)
+		return collector.AuthEvent{}, 0, fmt.Errorf(
+			"%w: システムアカウント %q", errAuthEventFiltered, evt.Username)
 	}
 
-	return evt, nil
+	return evt, raw.System.EventRecordID, nil
 }
 
 // logonTypeToMethod maps Windows logon type codes to human-readable method names.

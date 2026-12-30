@@ -3,12 +3,20 @@ kind: Kustomization
 
 namespace: edr-platform
 
+# ★イメージを上げるときは、先に migrate の Job を消すこと（migrate-job.yaml の注記）。
+# 端末証明書の CA は Secret edr-ca（ca.crt / ca.key）を別に作る（server-api.yaml の注記）。
+#
+# イメージは docker.yml が push する名前。本番ではタグを sha-<7> に固定する:
+#   images:
+#     - name: ghcr.io/kizashi-labs/kizashi-server-api
+#       newTag: sha-xxxxxxx
 resources:
   - namespace.yaml
   - configmap.yaml
   - secret.yaml
   - postgres.yaml
   - nats.yaml
+  - migrate-job.yaml
   - server-api.yaml
   - server-ingest.yaml
   - server-detect.yaml

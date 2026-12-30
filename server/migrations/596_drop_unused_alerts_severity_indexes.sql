@@ -1,0 +1,48 @@
+-- Migration 596: alerts の索引をさらに 2 本落とす（76 MB）。594 の続き
+--
+-- 594 と同じく、alerts は更新 99.6 万回のうち HOT が 2% で、ほぼすべての更新が
+-- 索引を全部書き換える（検証 EC2、2026-12-11）。使われない索引は、その分だけ
+-- 書き込みを重くする。
+--
+-- ── 落とす索引と、その列で絞る文の行き先 ───────────────────────────
+--
+--   idx_alerts_severity_created  (severity DESC, created_at DESC)  55 MB
+--     走査 3 回・最後は 2026-12-03（統計の起点は 2026-09-01、約 100 日）。
+--     この並び（重大度の降順 → 新しい順）を作る alerts の文はコードに無い。
+--     似た並びの soc_queue／soc_metrics は `severity DESC, created_at ASC`
+--     （2 番目の鍵が逆向き）なので、この索引でも先頭の severity しか使えない。
+--     実測でも、その 2 つは idx_alerts_severity_status の逆走査を選んでいる。
+--     severity で絞る文は idx_alerts_severity_status (severity, status) へ行く。
+--
+--   alerts_status_severity_idx   (status, severity DESC)           21 MB
+--     migration には無い（手で作られたか、古いスキーマの名残）。新規の導入には
+--     そもそも存在しないので IF EXISTS で落とす。
+--     同じ列の部分索引 idx_alerts_status_severity（069、`WHERE status <> 'resolved'`、
+--     8 MB）がある。status が resolved 以外なら全部そちらで足りる:
+--       open・auto_resolved・false_positive・investigating はどれも部分索引の範囲
+--     外れるのは `status = 'resolved' AND severity >= N` だけで、これは
+--     今もこの索引を使っていない（55 万行に当たるので、planner は
+--     idx_alerts_stats_cover の並列 Index Only Scan を選ぶ。207 ms）。
+--     走査 5,917 回・最後は 2026-12-11 08:47。一覧の件数の文（7,132 回）は
+--     部分索引の方を使っている（idx_alerts_status_severity は走査 30.6 万回）。
+--
+-- ★**落とした後の計画は、読むだけでは確かめていない**（hypopg が無い。594 と同じ）。
+-- `status = 'open' AND severity >= 7` の件数を今 EXPLAIN すると、部分索引ではなく
+-- この索引を選ぶ（33 ms、338 バッファ）。列も向きも同じで部分索引の方が小さいので、
+-- 落とせばそちらへ移る見込み。反映後に EXPLAIN ANALYZE で確かめる。
+--
+-- ── ロック ───────────────────────────────────────────────────────
+--
+-- 594 と同じ。実行器は 1 ファイル＝1 トランザクションなので CONCURRENTLY は
+-- 使えない。素の DROP INDEX は alerts に ACCESS EXCLUSIVE を取る。処理は一瞬だが、
+-- alerts を読む長い文があると終わるのを待ち、その間は後ろの読み書きも止まる。
+-- 取り込みは NATS に積まれるので欠けない。長い集計が走っていない時に api を
+-- 入れ替えること。
+--
+-- ── 戻すとき ─────────────────────────────────────────────────────
+--
+--   CREATE INDEX idx_alerts_severity_created ON alerts (severity DESC, created_at DESC);
+--   CREATE INDEX alerts_status_severity_idx  ON alerts (status, severity DESC);
+
+DROP INDEX IF EXISTS idx_alerts_severity_created;
+DROP INDEX IF EXISTS alerts_status_severity_idx;

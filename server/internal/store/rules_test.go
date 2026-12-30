@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -398,11 +399,75 @@ func TestApplyPolicyPayload_ZeroValue(t *testing.T) {
 	if p.ScanIntervalMin != 0 {
 		t.Errorf("ScanIntervalMin のデフォルト = %d, want 0", p.ScanIntervalMin)
 	}
-	if p.CPULimitPct != 0 {
-		t.Errorf("CPULimitPct のデフォルト = %d, want 0", p.CPULimitPct)
-	}
 	if p.EnabledModules != nil {
 		t.Errorf("EnabledModules のデフォルトは nil であるべき: got %v", p.EnabledModules)
+	}
+}
+
+// TestApplyPolicyPayloadCarriesNoCPUCeiling —— ★送らないことを検査で固定する。
+//
+// 構造体から消しただけでは、次に読む人が「画面で設定できるのに端末へ届かない」
+// のを穴と見て足し直せる。足し直すのは筋が通っているので、**止めるのではなく
+// 理由に当たるようにする**。端末側に CPU の上限を守る仕組みが無いことは
+// 順 28（宣言の 5% は静かなときでも超えている）と順 29（消費側を遅らせると
+// 取りこぼす。3 窓中 2 窓で計 116,698 件）で実測済み。
+//
+// ★**メモリ上限（mem_limit_mb）はここから外した**（順 33、2026-11-22）。
+// 違いは**仕組みの有無ひとつ**である —— メモリは超過で GC を強制し、端末の記録に
+// 効いているのが出る（1.4.50 で 2 日に 140 回の遷移。超過はどれも実際の常駐量
+// 151〜246MB で、回復はどれも 10 秒の 1 刻み以内）。CPU には対応する機構が
+// 無いので、送っても端末は「受信のみ」と記録するしかない。
+// **「宣言を消す」か「繋ぐ」かは、機構があるかで決めている。**
+func TestApplyPolicyPayloadCarriesNoCPUCeiling(t *testing.T) {
+	data, err := json.Marshal(ApplyPolicyPayload{
+		AgentID:         "a1",
+		PolicyID:        "p1",
+		ScanIntervalMin: 60,
+		EnabledModules:  []string{"network"},
+		MemLimitMB:      256,
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	// 鍵の名前で見る（フィールド名ではなく、実際に線に乗る形）
+	for _, banned := range []string{"cpu_limit_pct", "cpu_limit"} {
+		if strings.Contains(string(data), banned) {
+			t.Errorf("apply_policy に %q が乗っています: %s / "+
+				"端末には守る仕組みがありません（順 28・29 で実測）。"+
+				"足し直す前に docs/results/live-20261008-windows-file-actor-shelf-overflow.md "+
+				"の 24・27・29 節と負債台帳 P5-38 を読んでください。", banned, data)
+		}
+	}
+	// 走査が効いていることの確認: 残っている鍵は見えていること
+	if !strings.Contains(string(data), "scan_interval_min") {
+		t.Fatal("scan_interval_min が見えません。この検査は中身を見ていません")
+	}
+}
+
+// TestApplyPolicyPayloadCarriesTheMemoryCeiling —— ★こちらは**乗ること**を固定する。
+//
+// 順 31 で CPU を外したときの関所が `mem_limit_mb` も禁止語に入れていたので、
+// 繋ぐ側の変更はその関所に当たって落ちた（それが狙いどおりの動きである）。
+// 外すなら、**代わりに「乗っている」を検査で押さえる** —— そうしないと、
+// 次に誰かが「端末に届かない項目は消す」の筋で外しても何も鳴らない。
+//
+// 端末側は、自分の常駐量以下の値を**断って前の上限を保つ**
+// （resource.SetMemLimitMB）。下限は端末ごとに違うので、サーバは判定できない。
+func TestApplyPolicyPayloadCarriesTheMemoryCeiling(t *testing.T) {
+	data, err := json.Marshal(ApplyPolicyPayload{
+		AgentID:         "a1",
+		PolicyID:        "p1",
+		ScanIntervalMin: 60,
+		EnabledModules:  []string{"network"},
+		MemLimitMB:      256,
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(data), `"mem_limit_mb":256`) {
+		t.Errorf("apply_policy に mem_limit_mb が乗っていません: %s / "+
+			"画面で設定できて端末に届かない項目になります。順 33 の実測は "+
+			"docs/results/live-20261008-windows-file-actor-shelf-overflow.md の 31 節。", data)
 	}
 }
 
@@ -412,7 +477,6 @@ func TestApplyPolicyPayload_FieldAssignment(t *testing.T) {
 		AgentID:         "agent-001",
 		PolicyID:        "policy-xyz",
 		ScanIntervalMin: 60,
-		CPULimitPct:     30,
 		EnabledModules:  []string{"av", "ids", "firewall"},
 	}
 
@@ -421,9 +485,6 @@ func TestApplyPolicyPayload_FieldAssignment(t *testing.T) {
 	}
 	if p.ScanIntervalMin != 60 {
 		t.Errorf("ScanIntervalMin = %d, want 60", p.ScanIntervalMin)
-	}
-	if p.CPULimitPct != 30 {
-		t.Errorf("CPULimitPct = %d, want 30", p.CPULimitPct)
 	}
 	if len(p.EnabledModules) != 3 {
 		t.Errorf("EnabledModules の件数 = %d, want 3", len(p.EnabledModules))
@@ -487,5 +548,20 @@ func TestRuleWherePlaceholdersFollowTheArguments(t *testing.T) {
 	}
 	if args[0] != "sigma" || args[1] != true || args[2] != "%lateral%" {
 		t.Errorf("引数の並びが番号と噛み合っていません: %v", args)
+	}
+}
+
+// 重大度と OS の絞り込みが、指定したときだけ効き、番号と引数がずれないこと。
+// 画面は 1 ページ分しか持たないので、ここが効かないと「見つかりません」か全件になる。
+func TestRuleWhereFiltersBySeverityAndPlatform(t *testing.T) {
+	where, args := ruleListWhere(RuleFilter{
+		Type: "sigma", SeverityMin: 7, SeverityMax: 8, Platform: "linux", Search: "cron"})
+	want := "WHERE type = $1 AND severity >= $2 AND severity <= $3 AND $4 = ANY(platform)" +
+		" AND (name ILIKE $5 OR description ILIKE $5)"
+	if where != want {
+		t.Errorf("where = %q\nwant    %q", where, want)
+	}
+	if len(args) != 5 || args[1] != 7 || args[2] != 8 || args[3] != "linux" {
+		t.Errorf("args = %v", args)
 	}
 }

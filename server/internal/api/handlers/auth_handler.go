@@ -2,6 +2,8 @@ package handlers
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/edr-platform/server/internal/auth"
 	"github.com/edr-platform/server/internal/metrics"
+	"github.com/edr-platform/server/internal/safego"
 	"github.com/edr-platform/server/internal/store"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
@@ -153,6 +156,11 @@ func (h *AuthHandler) Login(c *gin.Context) {
 			c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
 			return
 		}
+		if errors.Is(err, store.ErrAdminLocked) {
+			// パスワードは正しかった。ロックされていることだけを伝える。
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error(), "admin_locked": true})
+			return
+		}
 		if err == nil {
 			globalLimiter.recordSuccess(ip)
 
@@ -168,9 +176,10 @@ func (h *AuthHandler) Login(c *gin.Context) {
 				mfaType := "totp"
 				if h.Users != nil {
 					if t, err2 := h.Users.GetMFAType(c.Request.Context(), user.ID); err2 == nil {
-						mfaType = t
+						mfaType = activeMFAType(true, t)
 					}
 				}
+				metrics.AuthAttempts.WithLabelValues("mfa_required").Inc()
 				c.JSON(http.StatusOK, gin.H{
 					"mfa_required":   true,
 					"mfa_type":       mfaType,
@@ -214,6 +223,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 						"user_id", user.ID)
 				}
 			}
+			metrics.AuthAttempts.WithLabelValues("success").Inc()
 			c.JSON(http.StatusOK, gin.H{
 				"token":                token,
 				"expires_in":           86400,
@@ -308,10 +318,13 @@ func (h *AuthHandler) Login(c *gin.Context) {
 // 対応は scheduler 側の契約テストが握っている。user_id には**入力された識別子**
 // （メールアドレス）をそのまま入れる —— どのアカウントが叩かれているかが検知の単位。
 func (h *AuthHandler) auditLoginFailed(email, ip string) {
+	// edr_auth_attempts_total{result="failure"}。ここは失敗の合流点で、
+	// Login の 2 か所から呼ばれる。片方だけに置くと半分しか数えない。
+	metrics.AuthAttempts.WithLabelValues("failure").Inc()
 	if h.Audit == nil {
 		return
 	}
-	go func() {
+	safego.Go("handlers.AuthHandler.auditLoginFailed", func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := h.Audit.Insert(ctx, &store.AuditLog{
@@ -323,7 +336,7 @@ func (h *AuthHandler) auditLoginFailed(email, ip string) {
 			metrics.BackgroundFailed("audit_login_failed", err,
 				"ログイン失敗の監査行を書けませんでした。総当たり検知の材料が欠けます")
 		}
-	}()
+	})
 }
 
 // Refresh issues a new token given a valid existing token.
@@ -341,32 +354,144 @@ func (h *AuthHandler) Refresh(c *gin.Context) {
 		return
 	}
 
-	newToken, _, err := h.generateToken(claims.UserID, claims.Role, claims.TenantID)
+	// **認証のミドルウェアと同じ判定を通す**（台帳 P1-26）。この口は
+	// ミドルウェアの外にあり、以前は署名と期限しか見ていなかった。そのため
+	// ログアウトで失効させたトークンも、無効化した利用者のトークンも、
+	// パスワードを変える前のトークンも、ここで新しいトークンに替えられた
+	// （新しいトークンは発行時刻が新しいので、以後の判定もすり抜ける）。
+	// MFA の途中のトークンは refresh させない（台帳 P1-27）。以前は pre_auth の
+	// まま 24 時間のトークンに替えられた。
+	if claims.Role == "pre_auth" {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "MFA の確認が済んでいません"})
+		return
+	}
+	if h.Blocklist != nil && h.Blocklist.IsRevoked(claims.ID) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "トークンは無効化されています。再ログインしてください"})
+		return
+	}
+	if h.UserCache != nil && claims.UserID != "admin" {
+		var issuedAt time.Time
+		if claims.IssuedAt != nil {
+			issuedAt = claims.IssuedAt.Time
+		}
+		if ok, reason := h.UserCache.AcceptsToken(store.WithSystemAccess(c.Request.Context()), claims.UserID, issuedAt); !ok {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": reason})
+			return
+		}
+	}
+
+	// 新しいトークンには**いまの DB の役割**を入れる（台帳 P1-27）。以前は古い
+	// トークンの役割をそのまま写していたので、権限を下げられた人も refresh を
+	// 続ければ前の役割のまま居続けられた。
+	role := claims.Role
+	if h.UserCache != nil && claims.UserID != "admin" {
+		if r, ok := h.UserCache.Role(store.WithSystemAccess(c.Request.Context()), claims.UserID); ok {
+			role = r
+		}
+	}
+	// **古いトークンを失効させてから新しいトークンを出す**（台帳 P1-29）。以前は
+	// 古いトークンも期限（24 時間）まで使えたままで、1 本漏れたトークンから
+	// refresh で何本でも新しいトークンを取れ、元のトークンも並行して使えた。
+	// 失効の一覧に入れ（このプロセスではすぐ効く）、revoked_tokens にも残す
+	// （ログアウトと同じ）。jti の無いトークンは失効させようがないので替えない。
+	if claims.ID == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "このトークンは更新できません。再ログインしてください"})
+		return
+	}
+	// **1 回だけ引き換える。** 同じトークンで同時に（または別の replica で）refresh
+	// されても、新しいトークンを受け取るのは最初の 1 件だけ（Consume）。
+	var warning string
+	if h.Blocklist != nil {
+		expiry := time.Now().Add(24 * time.Hour)
+		if claims.ExpiresAt != nil {
+			expiry = claims.ExpiresAt.Time
+		}
+		won, err := h.Blocklist.Consume(c.Request.Context(), claims.ID, expiry)
+		switch {
+		case errors.Is(err, auth.ErrRevocationNotStored):
+			// 保存先が無い（開発・試験）。このプロセスの中では 1 回きりになっている。
+			metrics.BackgroundFailed("auth_refresh_revoke", err,
+				"refresh で古いトークンの失効を保存できませんでした。再起動後は再び有効になります",
+				"user", claims.UserID)
+			warning = "古いトークンの失効を保存できなかったため、再起動後や他のサーバでは古いトークンが再び有効になる可能性があります"
+		case err != nil:
+			// 表に書けない。他の replica が同じトークンを替えられるかもしれないので、
+			// 新しいトークンは出さない（古いトークンはこのプロセスでは失効済み）。
+			metrics.BackgroundFailed("auth_refresh_revoke", err,
+				"refresh で古いトークンの失効を保存できなかったので、更新を断りました",
+				"user", claims.UserID)
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "トークンを更新できませんでした。再ログインしてください"})
+			return
+		case !won:
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "このトークンは既に更新に使われています。再ログインしてください"})
+			return
+		}
+	}
+
+	newToken, _, err := h.generateToken(claims.UserID, role, claims.TenantID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "トークンの更新に失敗しました"})
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"token":      newToken,
 		"expires_in": 86400,
-	})
+	}
+	if warning != "" {
+		resp["warning"] = warning
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // Logout revokes the caller's JWT server-side so it can never be reused.
 // POST /api/v1/auth/logout
+// Logout revokes the caller's token.
+//
+// **失効が保存できなかったことを返す。** 以前は Revoke の戻り値が無く、
+// 必ず 200「ログアウトしました」を返していた。失効はメモリにしか無いので、
+// **API を再起動するとそのトークンが再び有効になる**（有効期間は 24 時間）。
+// 共有端末でログアウトした、漏洩を疑って失効させた、という場面で効かない。
+//
+// いまは revoked_tokens 表へも書く（migration 523）。書けなかったときは
+// **「この端末では失効しているが、再起動で取り消される」と伝える。**
 func (h *AuthHandler) Logout(c *gin.Context) {
-	if h.Blocklist != nil {
-		tokenStr := extractBearerTokenFromContext(c)
-		if tokenStr != "" {
-			if claims, err := h.validateToken(tokenStr); err == nil && claims.ID != "" {
-				expiry := time.Now().Add(24 * time.Hour) // default fallback
-				if claims.ExpiresAt != nil {
-					expiry = claims.ExpiresAt.Time
-				}
-				h.Blocklist.Revoke(claims.ID, expiry)
-			}
-		}
+	if h.Blocklist == nil {
+		// 失効の仕組みが結線されていないなら、ログアウトは成立していない。
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error": "ログアウトを記録できません（失効の仕組みが構成されていません）。" +
+				"トークンは有効なままです",
+		})
+		return
+	}
+	tokenStr := extractBearerTokenFromContext(c)
+	if tokenStr == "" {
+		c.JSON(http.StatusOK, gin.H{"message": "ログアウトしました"})
+		return
+	}
+	claims, err := h.validateToken(tokenStr)
+	if err != nil || claims.ID == "" {
+		// 読めないトークンは失効させようがない。すでに無効なので成功扱い。
+		c.JSON(http.StatusOK, gin.H{"message": "ログアウトしました"})
+		return
+	}
+	expiry := time.Now().Add(24 * time.Hour) // default fallback
+	if claims.ExpiresAt != nil {
+		expiry = claims.ExpiresAt.Time
+	}
+	if err := h.Blocklist.Revoke(c.Request.Context(), claims.ID, expiry); err != nil {
+		slog.Warn("ログアウトの失効を保存できませんでした", "error", err, "user", claims.UserID)
+		// ★**エラー文そのものは返さない。** 以前は `err.Error()` を連結して
+		// いたので、pgx / PostgreSQL のエラー文（SQLSTATE・表名・制約名）が
+		// 利用者に届いていた。env の管理者では 22P02 の文面が毎回そのまま
+		// 出ていた。詳細はサーバのログにある。他のハンドラは dbErrMsg() で
+		// 同じことをしている。
+		c.JSON(http.StatusOK, gin.H{
+			"message": "ログアウトしました",
+			"warning": "失効を保存できなかったため、このトークンはこのサーバでしか無効になっておらず、" +
+				"再起動後や他のサーバでは再び有効になる可能性があります。管理者に連絡してください",
+		})
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "ログアウトしました"})
 }
@@ -443,15 +568,20 @@ func (h *AuthHandler) VerifyMFA(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "トークンの生成に失敗しました"})
 		return
 	}
+	// ★must_change_password も返します。以前は MFA を通ると返さず、画面は常に
+	// ダッシュボードへ進んだので、MFA の利用者には**管理者が求めた変更も、
+	// 期限切れの変更も求められませんでした**（パスワードの段では返していた）。
 	c.JSON(http.StatusOK, gin.H{
-		"token":      token,
-		"expires_in": 86400,
+		"token":                token,
+		"expires_in":           86400,
+		"must_change_password": user.MustChangePassword,
 		"user": gin.H{
-			"id":          user.ID,
-			"email":       user.Email,
-			"full_name":   user.FullName,
-			"role":        user.Role,
-			"mfa_enabled": user.MFAEnabled,
+			"id":                   user.ID,
+			"email":                user.Email,
+			"full_name":            user.FullName,
+			"role":                 user.Role,
+			"mfa_enabled":          user.MFAEnabled,
+			"must_change_password": user.MustChangePassword,
 		},
 	})
 }
@@ -535,6 +665,13 @@ func (h *AuthHandler) ConfirmMFA(c *gin.Context) {
 		return
 	}
 
+	// 有効な方式を TOTP にする。以前は mfa_type を書かず、メール OTP を
+	// 有効→無効にした人（mfa_type='none'）や、メール OTP から乗り換えた人
+	// （'email' のまま）は、TOTP を有効にしても種類が古いまま残った。
+	if err := h.Users.SetMFAType(c.Request.Context(), userIDStr, "totp"); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "MFAの有効化に失敗しました"})
+		return
+	}
 	if err := h.Users.EnableMFA(c.Request.Context(), userIDStr); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "MFAの有効化に失敗しました"})
 		return
@@ -653,6 +790,13 @@ func (h *AuthHandler) RegenerateBackupCodes(c *gin.Context) {
 // generateToken creates a signed HS256 JWT valid for 24 hours.
 // Each token has a unique JTI (JWT ID) so individual tokens can be revoked.
 // Returns (tokenString, jti, error).
+// IssueToken はログインのトークンを出す（generateToken の公開版。jti は捨てる）。
+// パスワードを変えた本人に、変えた後のトークンを返すのに使う。
+func (h *AuthHandler) IssueToken(userID, role, tenantID string) (string, error) {
+	tok, _, err := h.generateToken(userID, role, tenantID)
+	return tok, err
+}
+
 func (h *AuthHandler) generateToken(userID, role, tenantID string) (string, string, error) {
 	jti := uuid.New().String()
 	claims := AuthClaims{

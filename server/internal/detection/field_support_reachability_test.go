@@ -10,7 +10,7 @@ import "testing"
 // This mirrors the map literals in handler.go. Keep the two in sync: when a new
 // field is added to an event in ingestion, add it here too.
 var emittedEventFields = map[string][]string{
-	"process":   {"process_name", "pid", "ppid", "command_line", "image_path", "username", "action", "integrity_level"},
+	"process":   {"process_name", "pid", "ppid", "command_line", "image_path", "username", "action", "integrity_level", "current_directory"},
 	"network":   {"src_ip", "src_port", "dst_ip", "dst_port", "protocol", "direction", "bytes_sent", "bytes_recv", "state"},
 	"dns":       {"query", "query_type", "answers"},
 	"registry":  {"key_path", "value_name", "value_data", "operation", "process_name"},

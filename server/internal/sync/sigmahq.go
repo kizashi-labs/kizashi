@@ -23,6 +23,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/edr-platform/server/internal/safego"
 	"github.com/edr-platform/server/internal/store"
 )
 
@@ -188,11 +189,12 @@ func (s *SigmaHQSyncer) Sync(ctx context.Context, autoEnable bool, paths []strin
 		}
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(p string) {
+		p := path
+		safego.Go("sync.SigmaHQSyncer.processFile", func() {
 			defer wg.Done()
 			defer func() { <-sem }()
 			s.processFile(ctx, p, autoEnable)
-		}(path)
+		})
 	}
 	wg.Wait()
 

@@ -39,6 +39,13 @@ type Rule struct {
 	RefLinks    []string `json:"ref_links,omitempty"`
 	Tags        []string `json:"tags,omitempty"`
 
+	// RenamedFrom lists the names this rule was shipped under before, in the same
+	// pack. pack_key is built from the name, so renaming a rule without this would
+	// leave the old row in the table — still enabled, still firing under the old
+	// name — because loading never removes rows. With it, the old row is renamed
+	// in place and keeps its id (and so every alert that points at it).
+	RenamedFrom []string `json:"renamed_from,omitempty"`
+
 	// Enabled is a pointer so a pack can distinguish "leave the column at its
 	// default" from "explicitly disabled". A plain bool would silently disable
 	// every rule in a pack that omitted the field.
@@ -145,6 +152,14 @@ func (p *Pack) Validate() error {
 			}
 			seen[name] = i
 		}
+		for _, prev := range r.RenamedFrom {
+			switch prev = strings.TrimSpace(prev); {
+			case prev == "":
+				problems = append(problems, where+": renamed_from has an empty name")
+			case prev == strings.TrimSpace(r.Name):
+				problems = append(problems, where+": renamed_from names the rule itself")
+			}
+		}
 		if !validTypes[r.Type] {
 			problems = append(problems, fmt.Sprintf("%s: type %q is not one of sigma/yara/behavioral", where, r.Type))
 		}
@@ -164,6 +179,25 @@ func (p *Pack) Validate() error {
 		}
 		if r.Source != "" && !validSources[r.Source] {
 			problems = append(problems, fmt.Sprintf("%s: source %q is not an accepted value", where, r.Source))
+		}
+	}
+
+	// A previous name must not be another rule's current name (the rename would
+	// take that rule's row), nor claimed by two rules (both would want the row).
+	prevOwner := map[string]string{}
+	for _, r := range p.Rules {
+		for _, prev := range r.RenamedFrom {
+			prev = strings.TrimSpace(prev)
+			if prev == "" || prev == strings.TrimSpace(r.Name) {
+				continue
+			}
+			if _, isCurrent := seen[prev]; isCurrent {
+				problems = append(problems, fmt.Sprintf("rule %q: renamed_from %q is the current name of another rule in this pack", r.Name, prev))
+			}
+			if other, dup := prevOwner[prev]; dup && other != r.Name {
+				problems = append(problems, fmt.Sprintf("rule %q: renamed_from %q is also claimed by rule %q", r.Name, prev, other))
+			}
+			prevOwner[prev] = r.Name
 		}
 	}
 

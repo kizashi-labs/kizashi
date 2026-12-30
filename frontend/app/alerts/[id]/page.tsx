@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { useParams, useRouter } from 'next/navigation'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiFetch, apiFetchList } from '@/lib/api'
+import { inEdition } from '@/lib/edition'
 import { useCanWrite } from '@/lib/auth'
 import {
   AlertTriangle,
@@ -28,6 +29,9 @@ import {
 
 import { PageDataUnavailable } from '@/components/PageDataUnavailable'
 import { PageSaveFailed } from '@/components/PageSaveFailed'
+import { CandidatesFailed, NOT_FETCHED, NOT_FETCHED_TITLE } from '@/components/FetchFailedNotice'
+import { OccurrenceBadge } from '@/components/alerts/AlertCard'
+import { CustomFieldsPanel } from '@/components/CustomFieldsPanel'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -36,10 +40,15 @@ interface AlertDetail {
   title: string
   description: string
   severity: number       // 1-10
-  status: 'open' | 'investigating' | 'resolved' | 'false_positive'
+  // auto_resolved は仕組みが閉じたもの（端末の復帰で閉じたオフラインのアラート、
+  // 放置で閉じたもの）。利用者は付けられない。
+  status: 'open' | 'investigating' | 'resolved' | 'false_positive' | 'auto_resolved'
   hostname?: string
   agent_hostname?: string
   rule_name?: string
+  // どの規則・検知器が鳴らしたか（rule:<id> / builtin:<題名> / detector:<名前>）。
+  // rule_name は rules 表の行にしか無いので、builtin と Go の検知器はこれでだけ辿れる（台帳 P4-28）。
+  rule_key?: string
   rule_type?: string
   mitre_tactics?: string[]
   mitre_techniques?: string[]
@@ -48,12 +57,14 @@ interface AlertDetail {
   assigned_to_name?: string
   created_at: string
   updated_at: string
-  ioc_matches?: { type: string; value: string; threat_level: string }[]
+  ioc_matches?: { type: string; value: string; threat_level: string; feed_hosts?: string[] }[]
   related_alert_ids?: string[]
   raw_event?: Record<string, unknown>
   // 生イベントを出せなかったときに、サーバが理由を入れてきます。
   // raw_event が空であることと、出せなかったことは別です。
   raw_event_unavailable?: string
+  // 重複排除で畳まれた分を含めて何回鳴ったか（#1256）。
+  occurrences?: number
 }
 
 interface AlertComment {
@@ -81,30 +92,6 @@ interface TimelineEvent {
   eventCount: number  // raw telemetry events (activity background, scaled)
 }
 
-// ─── Mock data ────────────────────────────────────────────────────────────────
-
-
-const MOCK_ALERT: AlertDetail = {
-  id: 'mock-001',
-  title: 'Suspicious PowerShell Execution Detected',
-  description:
-    'A PowerShell process was launched with encoded command arguments commonly used in malicious payloads. The process attempted to download and execute a remote script.',
-  severity: 8,
-  status: 'investigating',
-  hostname: 'DESKTOP-XYZ123',
-  rule_name: 'PS_Encoded_Command_Exec',
-  rule_type: 'sigma',
-  mitre_tactics: ['Execution', 'Defense Evasion'],
-  mitre_techniques: ['T1059.001', 'T1027'],
-  created_at: new Date(Date.now() - 3600000).toISOString(),
-  updated_at: new Date(Date.now() - 1800000).toISOString(),
-  ioc_matches: [
-    { type: 'domain', value: 'evil-c2.example.com', threat_level: 'high' },
-    { type: 'hash', value: 'a1b2c3d4e5f6...', threat_level: 'critical' },
-    { type: 'ip', value: '192.0.2.55', threat_level: 'medium' },
-  ],
-  related_alert_ids: ['alert-002', 'alert-003', 'alert-007', 'alert-014', 'alert-019'],
-}
 
 // ─── Severity helpers ─────────────────────────────────────────────────────────
 
@@ -114,6 +101,18 @@ function getSeverityColor(severity: number): { bar: string; badge: string; text:
   if (severity >= 5) return { bar: 'bg-yellow-500', badge: 'bg-yellow-900/50 border-yellow-600/60 text-yellow-300', text: '中' }
   if (severity >= 3) return { bar: 'bg-blue-500', badge: 'bg-blue-900/50 border-blue-600/60 text-blue-300', text: '低' }
   return { bar: 'bg-gray-500', badge: 'bg-gray-700/50 border-gray-600/60 text-gray-300', text: '情報' }
+}
+
+// iocMatchesFromRawEvent は、IOC アラートの raw_event に検知側が置いた _ioc_match
+// （server/internal/detection/engine.go の iocMatchRawEvent）を画面の形に直す。
+// API の応答には ioc_matches が無く、この欄は以前ずっと「IOCマッチなし」だった。
+function iocMatchesFromRawEvent(raw?: Record<string, unknown>): NonNullable<AlertDetail['ioc_matches']> {
+  const m = raw?._ioc_match as Record<string, unknown> | undefined
+  if (!m || typeof m.value !== 'string') return []
+  const sev = typeof m.severity === 'number' ? m.severity : 0
+  const level = sev >= 8 ? 'critical' : sev >= 6 ? 'high' : sev >= 4 ? 'medium' : sev > 0 ? 'low' : 'unknown'
+  const hosts = Array.isArray(m.feed_hosts) ? m.feed_hosts.filter((h): h is string => typeof h === 'string') : []
+  return [{ type: String(m.type ?? ''), value: m.value, threat_level: level, feed_hosts: hosts }]
 }
 
 function getThreatLevelColor(level: string): string {
@@ -133,8 +132,10 @@ const STATUS_LABEL: Record<string, string> = {
   investigating: '調査中',
   resolved: '解決済み',
   false_positive: '誤検知',
+  auto_resolved: '自動解決',
 }
 
+// 利用者が選べる状態。auto_resolved はここに入れない（表示だけ下で出す）。
 const STATUS_OPTIONS: { value: AlertDetail['status']; label: string; cls: string }[] = [
   { value: 'open',           label: '未対応',   cls: 'text-red-300 bg-red-900/40 border-red-700/60' },
   { value: 'investigating',  label: '調査中',   cls: 'text-yellow-300 bg-yellow-900/40 border-yellow-700/60' },
@@ -278,7 +279,7 @@ export default function AlertDetailPage() {
           ...raw,
           mitre_tactics:     Array.isArray(raw.mitre_tactics)    ? raw.mitre_tactics    : [],
           mitre_techniques:  Array.from(techSet),
-          ioc_matches:       Array.isArray(raw.ioc_matches)      ? raw.ioc_matches      : [],
+          ioc_matches:       Array.isArray(raw.ioc_matches)      ? raw.ioc_matches      : iocMatchesFromRawEvent(raw.raw_event),
           related_alert_ids: Array.isArray(raw.related_alert_ids) ? raw.related_alert_ids : [],
         }
       } catch (err) {
@@ -293,7 +294,7 @@ export default function AlertDetailPage() {
     queryKey: ['alert-timeline', id],
     queryFn: async () => {
       const empty = Array.from({ length: 24 }, (_, h) => ({ hour: h, alertCount: 0, eventCount: 0 }))
-      try {
+      {
         const raw = await apiFetch<{
           hourly_alerts?: number[]
           hourly_events?: number[]
@@ -312,36 +313,30 @@ export default function AlertDetailPage() {
           })
         }
         return empty
-      } catch {
-        return empty
       }
     },
-    enabled: !!id,
+    enabled: !!id && inEdition('alert_timeline'),
   })
 
   // ── Comments query ──
-  const { data: comments = [] } = useQuery<AlertComment[]>({
+  const { data: comments = [], isError: commentsError, isSuccess: commentsOk } = useQuery<AlertComment[]>({
     queryKey: ['alert-comments', id],
     queryFn: () => apiFetchList<AlertComment>(`/api/v1/alerts/${id}/comments`),
     enabled: !!id,
   })
 
   // ── Status history query ──
-  const { data: statusHistory = [] } = useQuery<StatusHistoryEntry[]>({
+  const { data: statusHistory = [], isError: historyError, isSuccess: historyOk } = useQuery<StatusHistoryEntry[]>({
     queryKey: ['alert-history', id],
     queryFn: async () => {
-      try {
-        const res = await apiFetch<{ data: StatusHistoryEntry[] }>(`/api/v1/alerts/${id}/history`)
-        return res.data ?? []
-      } catch {
-        return []
-      }
+      const res = await apiFetch<{ data: StatusHistoryEntry[] }>(`/api/v1/alerts/${id}/history`)
+      return res.data ?? []
     },
     enabled: !!id,
   })
 
   // ── Users list (for assign dropdown) ──
-  const { data: userList = [] } = useQuery<{ id: string; full_name: string; email: string }[]>({
+  const { data: userList = [], error: usersError, isSuccess: usersOk, isRefetchError: usersStale } = useQuery<{ id: string; full_name: string; email: string }[]>({
     queryKey: ['users-list'],
     queryFn: () => apiFetchList('/api/v1/users'),
     staleTime: 60_000,
@@ -467,7 +462,6 @@ export default function AlertDetailPage() {
   const iocMatches      = Array.isArray(alert.ioc_matches)      ? alert.ioc_matches      : []
   const relatedIds      = Array.isArray(alert.related_alert_ids) ? alert.related_alert_ids : []
   const severityColors = getSeverityColor(alert.severity)
-  const currentStatus = STATUS_OPTIONS.find(s => s.value === alert.status) ?? STATUS_OPTIONS[0]
   const displayHostname: string = (alert.agent_hostname || alert.hostname || '—') as string
   const displayRuleName: string = (alert.rule_name || '—') as string
 
@@ -519,6 +513,7 @@ export default function AlertDetailPage() {
               {severityColors.text} {alert.severity}/10
             </span>
             <h1 className="flex-1 text-xl font-bold text-white leading-snug">{alert.title}</h1>
+            <OccurrenceBadge occurrences={alert.occurrences} />
           </div>
 
           {alert.description && (
@@ -549,6 +544,16 @@ export default function AlertDetailPage() {
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs bg-[#070d19] border border-[#1e2d42] text-[#c9d6e8]">
                 <Shield className="w-3 h-3 text-purple-400" />
                 {displayRuleName}
+              </span>
+            )}
+
+            {/* Rule key: 規則ごとの勘定（誤検知の調整）に使う鍵。一覧の rule_key で絞れる */}
+            {alert.rule_key && (
+              <span
+                title="この鍵でアラート一覧を絞れます（/api/v1/alerts?rule_key=…）"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-sm text-[10px] font-mono bg-[#070d19] border border-[#1e2d42] text-[#8ba3c4]"
+              >
+                {alert.rule_key}
               </span>
             )}
 
@@ -589,13 +594,19 @@ export default function AlertDetailPage() {
                   {alert.status === opt.value && ' ✓'}
                 </button>
               ))}
+              {alert.status === 'auto_resolved' && (
+                // 仕組みが閉じたことを示すだけ。押せない（上のどれかを押せば人の判断に変わる）。
+                <span className="px-3 py-1 text-xs font-medium rounded-full border text-teal-300 bg-teal-900/40 border-teal-700/60 ring-1 ring-white/20">
+                  自動解決 ✓
+                </span>
+              )}
             </div>
             {statusMutation.isError && (
               <span className="text-xs text-red-400 ml-2">
                 {(statusMutation.error as Error)?.message}
               </span>
             )}
-            {canWrite && (
+            {canWrite && inEdition('incidents') && (
               <button
                 onClick={() => {
                   setIncidentTitle(`[${alert.title}] インシデント`)
@@ -673,7 +684,7 @@ export default function AlertDetailPage() {
           <div className="lg:col-span-2 space-y-6">
 
             {/* 24h Event Timeline */}
-            <div className="bg-[#0d1220] border border-[#1e2d42] rounded-xl p-5">
+            {inEdition('alert_timeline') && <div className="bg-[#0d1220] border border-[#1e2d42] rounded-xl p-5">
               <h2 className="text-sm font-semibold text-cyan-400 mb-4 flex items-center gap-2">
                 <Activity className="w-4 h-4" />
                 24時間イベントタイムライン
@@ -686,7 +697,7 @@ export default function AlertDetailPage() {
                   {timelinePeakHour !== null && <> · ピーク: {String(timelinePeakHour).padStart(2, '0')}:00 JST</>}
                 </span>
               </div>
-            </div>
+            </div>}
 
             {/* MITRE ATT&CK */}
             {(mitreTactics.length > 0 || mitreTechniques.length > 0) && (
@@ -750,6 +761,9 @@ export default function AlertDetailPage() {
           {/* ── RIGHT column (1/3) ── */}
           <div className="space-y-6">
 
+            {/* カスタムフィールド（定義は /admin/custom-fields） */}
+            {inEdition('custom_fields') && <CustomFieldsPanel entityType="alert" entityId={id} />}
+
             {/* Assignee */}
             <div className="bg-[#0d1220] border border-[#1e2d42] rounded-xl p-5">
               <h2 className="text-sm font-semibold text-cyan-400 mb-3 flex items-center gap-2">
@@ -771,15 +785,21 @@ export default function AlertDetailPage() {
                 <div className="mt-3 space-y-1">
                   <select
                     className="w-full px-3 py-2 text-sm bg-[#070d19] border border-[#1e2d42] rounded-lg text-[#c9d6e8] focus:outline-hidden focus:border-cyan-700/60"
-                    defaultValue={alert.assigned_to ?? ''}
+                    aria-label="担当者"
+                    // 候補が後から届いても、いまの担当者を選んだ状態にする。
+                    value={alert.assigned_to ?? ''}
                     onChange={e => assignMutation.mutate(e.target.value || null)}
-                    disabled={assignMutation.isPending}
+                    disabled={assignMutation.isPending || !(usersOk || usersStale)}
                   >
                     <option value="">未割り当て</option>
+                    {alert.assigned_to && !userList.some(u => u.id === alert.assigned_to) && (
+                      <option value={alert.assigned_to}>{alert.assigned_to_name ?? alert.assigned_to}</option>
+                    )}
                     {userList.map(u => (
                       <option key={u.id} value={u.id}>{u.full_name || u.email}</option>
                     ))}
                   </select>
+                  <CandidatesFailed what="担当者" error={usersError} ready={usersOk || usersStale} />
                   <button
                     onClick={() => setShowAssignSelect(false)}
                     className="text-xs text-[#4a6080] hover:text-[#7d92b0]"
@@ -818,6 +838,11 @@ export default function AlertDetailPage() {
                           </span>
                         </div>
                         <p className="text-xs text-[#c9d6e8] font-mono truncate">{ioc.value}</p>
+                        {ioc.feed_hosts && ioc.feed_hosts.length > 0 && (
+                          <p className="mt-1 text-[10px] text-[#7d92b0] truncate">
+                            出どころ: {ioc.feed_hosts.join(', ')}
+                          </p>
+                        )}
                       </div>
                       <button
                         onClick={() => copyToClipboard(ioc.value, `ioc-${i}`)}
@@ -859,23 +884,41 @@ export default function AlertDetailPage() {
 
             {/* Activity Timeline (status changes + comments) */}
             {(() => {
+              // 取得に失敗した方は前回の値も出さず、何が読めなかったかを言う。以前は
+              // 失敗も「アクティビティなし」（＝誰も対応していない／誰も何も書いていない）に見えていた。
               const activityItems: ActivityItem[] = [
-                ...statusHistory.map(e => ({ kind: 'status' as const, ts: e.changed_at, entry: e })),
-                ...comments.map(c => ({ kind: 'comment' as const, ts: c.created_at, comment: c })),
+                ...(historyError ? [] : statusHistory).map(e => ({ kind: 'status' as const, ts: e.changed_at, entry: e })),
+                ...(commentsError ? [] : comments).map(c => ({ kind: 'comment' as const, ts: c.created_at, comment: c })),
               ].sort((a, b) => new Date(a.ts).getTime() - new Date(b.ts).getTime())
+              const activityFailed = [
+                historyError && '状態の変更履歴',
+                commentsError && 'コメント',
+              ].filter(Boolean) as string[]
+              const activityLoaded = historyOk && commentsOk
 
               return (
                 <div className="bg-[#0d1220] border border-[#1e2d42] rounded-xl p-5 space-y-4">
                   <h2 className="text-sm font-semibold text-[#c9d6e8] flex items-center gap-2">
                     <Activity className="w-4 h-4 text-cyan-400" />
                     アクティビティログ
-                    <span className="ml-1 px-1.5 py-0.5 text-xs rounded-full bg-[#1e2d42] text-[#7d92b0]">
-                      {activityItems.length}
+                    <span
+                      className="ml-1 px-1.5 py-0.5 text-xs rounded-full bg-[#1e2d42] text-[#7d92b0]"
+                      title={activityFailed.length > 0 ? NOT_FETCHED_TITLE : undefined}
+                    >
+                      {activityFailed.length > 0 ? NOT_FETCHED : activityItems.length}
                     </span>
                   </h2>
 
+                  {activityFailed.length > 0 && (
+                    <p role="alert" className="text-xs text-red-400">
+                      {activityFailed.join('・')}を取得できませんでした（0 件ではありません）
+                    </p>
+                  )}
+
                   {activityItems.length === 0 ? (
-                    <p className="text-xs text-[#4a6080]">アクティビティなし</p>
+                    activityFailed.length > 0 ? null
+                      : activityLoaded ? <p className="text-xs text-[#4a6080]">アクティビティなし</p>
+                      : <p className="text-xs text-[#4a6080]">読み込み中…</p>
                   ) : (
                     <div className="relative">
                       {/* Vertical line */}

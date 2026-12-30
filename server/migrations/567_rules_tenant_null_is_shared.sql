@@ -1,0 +1,19 @@
+-- 567: rules.tenant_id の NULL を「共有のルール」と読むための整理（段階 2）。
+--
+-- docs/design/テナントごとの検知ルールとIOC設計.md の段階 2。検知エンジン（api の
+-- SigmaEvaluator、detection の RuleEngine、遡り探索）は、この版から
+--
+--   tenant_id IS NULL      共有のルール。全テナントの端末に当てる
+--   tenant_id = <テナント>  そのテナントの端末にだけ当てる
+--
+-- と読む。ところが migration 027 が既存の行をすべて既定テナント（…0001）で埋めており、
+-- このまま読むと**既存のルールが既定テナントの端末にしか当たらなくなる**。
+--
+-- 027 の後に tenant_id を書いた書き手は無い（rules への INSERT 4 か所 ——
+-- store/rules.go の 2 つ、store/rules_pack.go、handlers/sigma_handler.go —— はどれも
+-- 列を書かず、列に DEFAULT も無い）。つまり 0001 が入っているのは 027 の埋め戻しだけで、
+-- 「既定テナントのためのルール」として書かれた行は 1 本も無い。だから全部を共有へ戻す。
+--
+-- 一度だけ走る（schema_migrations）。この後でテナントのルールを書けるようになっても
+-- 消さない。
+UPDATE rules SET tenant_id = NULL WHERE tenant_id IS NOT NULL;

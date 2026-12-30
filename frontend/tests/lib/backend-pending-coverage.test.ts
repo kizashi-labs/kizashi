@@ -150,18 +150,25 @@ describe('バックエンドの無い画面の告知', () => {
   const announced = announcedRoutes(readFileSync(BANNER, 'utf8'))
 
   /** Pages where every apiFetch call is unrouted. One call is enough to count. */
-  const deadScreens = filesUnder(APP, ['page.tsx'])
-    .filter(f => {
-      const calls = frontendCalls(readFileSync(f, 'utf8'))
-      return calls.length > 0 && calls.every(c => isUnrouted(c, routes))
-    })
-    .map(routeOf)
+  const pageCalls = filesUnder(APP, ['page.tsx']).map(f => ({
+    file: f,
+    calls: frontendCalls(readFileSync(f, 'utf8')),
+  }))
+  const deadScreens = pageCalls
+    .filter(({ calls }) => calls.length > 0 && calls.every(c => isUnrouted(c, routes)))
+    .map(({ file }) => routeOf(file))
 
   it('走査が両側に届いている', () => {
     expect(goFiles.length, 'server/internal/api が見つかりません').toBeGreaterThan(10)
     expect(routes.size).toBeGreaterThan(250)
-    expect(announced.full.size, '告知リストが読めていません').toBeGreaterThan(50)
-    expect(deadScreens.length, '判定が1画面も見つけていません').toBeGreaterThan(0)
+    // 2026-12-07 に 20 画面を畳んで 32 になった（P3-1）。読めていないときは 0 なので下限は粗くてよい
+    // 2026-12-09 に運用系 9 画面を畳んで 14 になった（P3-1）ので、下限を 20 → 10 に下げた
+    // 2026-12-10 に判断待ちの画面を片づけて 10 になった（P3-1）ので、下限を 10 → 5 に下げた
+    expect(announced.full.size, '告知リストが読めていません').toBeGreaterThan(5)
+    // 以前は deadScreens.length > 0 を「走査が届いている」の目安にしていたが、2026-12-10（P3-1）に
+    // 呼び先が全部届かない画面が 0 になり、正しい 0 で落ちるようになった。目安は
+    // 「API を呼ぶ画面を見つけられているか」に替える（読めていなければ 0 になる）。
+    expect(pageCalls.filter(p => p.calls.length > 0).length, 'API を呼ぶ画面を 1 つも見つけていません').toBeGreaterThan(10)
   })
 
   it('API がすべて届かない画面は「準備中」と告知している', () => {
@@ -202,6 +209,73 @@ describe('バックエンドの無い画面の告知', () => {
   // （group-policies 9/10・yara 8/10）を「一部準備中」へ移しました ——
   // 「全部無い」と「ほぼ在る」を同じ告知で出していたのが元の形です。
   // 残る 17 は「使えるとは言えない」ままなので、告知も上限も据え置きです。
+  // **17 → 20 (2026-09-07)。** 接頭辞の取り違えを直したぶん、届く本数が
+  // 増えました。増えたのは告知が甘くなったからではなく、**呼び先が
+  // 正しくなったから**です。内訳:
+  //
+  //   /admin/quarantine          3/4（残るのは /stats。ルートが無い）
+  //   /admin/nta                 3/4（残るのは /detections/:id/investigate）
+  //   /admin/training-mgmt       2/3（残るのは個別更新の PATCH）
+  //   /admin/compliance-remediation 2/2（経路は在って 501。itdr・drp と同じ形）
+  //
+  // 全部届くようになった4画面（`/admin/custom-alert-rules` 5/5・
+  // `/admin/playbook-builder` 3/3・`/reports/builder` 1/1・
+  // `/alerts/rules` 5/5）は告知そのものを外しました。6/7 届く
+  // `/admin/auto-response` は「一部準備中」へ移しました。
+  //
+  // ★**20 → 21 (2026-09-08)。`/admin/detection-studio` が 1/5 届くように
+  // なった分です。** AI ルール生成が **API を一切呼ばず**、1.2 秒待って
+  // ハードコードした Sigma を返していたのを、実在する
+  // `POST /api/v1/rules/ai-generate`（`routes_commercial.go:422`）に
+  // 繋ぎ直しました。
+  //
+  // **この画面が「全部届かない」と数えられていたのは、呼んでいなかった
+  // からです。** 残り 4/5 は本当に宛先が無いので、告知は「全部準備中」の
+  // まま据え置きです。**上限が上がったのは退行ではなく開示です。**
+  // **19 → 18 (2026-09-12)。研修の 2 画面を告知から外した分です。**
+  // `/admin/training-mgmt` はルートも登録も在りながら、ハンドラ本体が
+  // 501 を返す殻でした —— **404 を数える走査には映らない形**です。
+  // 実装したので両画面とも全部届きます。告知そのものを外したため、
+  // この集合からも抜けました。
+  //
+  // **18 → 19 (2026-09-14)。`/admin/alert-routing` が 1/1 届くようになった分
+  // です (#1125)。** 上限が上がったのは退行ではなく開示です —— 画面が呼ぶ
+  // 宛先が実在するようになったので「告知したまま届く」に数えられました。
+  // 告知を外すかどうかは、その画面を持っているセッションの判断です。
+  // **19 → 17 (#1107)。** 自分が持っている 3 画面の告知を外した分です。
+  //
+  //   /forensics/memory          5/5 届く。この PR で forensics_jobs に繋いだ
+  //   /admin/encryption-mgmt     5/5 届く。#1121 で encryption_policies に繋いだ
+  //   /admin/supply-chain-risk   3/3 届く。#1125 で呼び先の綴りを直した
+  //
+  // 直前の 18 → 19 は「告知を外すかどうかは、その画面を持っている
+  // セッションの判断です」として上限だけ上げたものでした。**この 3 画面は
+  // こちらの持ち物なので、上限ではなく告知の方を外します。** 動いている
+  // 画面を「準備中」と案内し続ける理由がありません。
+  //
+  // 後ろ 2 つは #1121 / #1125 をマージした時点で外すべきでした。各 PR は
+  // 単体では緑で、**マージ後の合成状態を測っていなかった**ため main の
+  // ci.yml を赤くしました。
+  //
+  // **特権セッションの分はここを増やしません。** 足したルートは
+  // `POST /pam/sessions/:id/flag` 1本だけで、それを呼ぶ画面は
+  // `/admin/privileged-sessions`（告知から外した）と `/admin/pam`
+  // （そもそも告知されていない）だけです。
+  // **17 → 16 (2026-09-28)。** `/admin/quarantine` を quarantine-actions に
+  // 繋ぎ直し（4/4 届く）、告知から外した分。
+  // **16 → 18 (2026-11-10)。** 自動ハント（`/threat-hunting/automated`）と
+  // ノートブック（`/threat-hunting/notebook`）を「全部準備中」にした分です。
+  // どちらも経路は在りますが、**中身は作り物でした**（実行せずに
+  // `"queued"`、消さずに 204、一覧は常に `[]`）。サーバを 501 にしたので、
+  // itdr・drp と同じ「経路が在って 501」の形になり、ここに数えられます。
+  // 上限が上がったのは退行ではなく開示です。
+  // **18 → 12 (2026-12-05、P3-1 の棚卸し)。** 掲示が古かった画面を外した分
+  // （全面から外した 7 件のうち、ここに数えられていたもの）。
+  // **12 → 11 (2026-12-07、#2293)。** `/admin/alert-routing` を実装し、告知から外した分。
+  // **11 → 10 (2026-12-08、P3-1)。** `/admin/log-forwarding` を畳んだ分。届いていたのは
+  // `POST /admin/siem-connector/test` だけで、設定の読み書きは 3 本ともサーバに無かった。
+  // **10 → 9 (2026-12-10、P3-1)。** `/container-monitoring` を畳んだ分（経路は 4/4 届くが、表に入れる側が無かった）。
+  // **9 → 8 (2026-12-11、P3-1)。** `/wireless-security` を畳んだ分（経路は届くが、無線センサが製品に無かった）。
   const ANNOUNCED_BUT_ALIVE_CEILING = 0
 
   it('「準備中」と告知した画面に、届く呼び出しが増えていない', () => {
@@ -289,6 +363,53 @@ describe('バックエンドの無い画面の告知', () => {
   // へ移したぶんです（`/yara` はサイドバーに導線がありません）。数えて
   // いるのは**全部準備中の印**だけなので、一部準備中に移した画面は
   // ここから外れます。
+  // **59 → 55 (2026-09-07)。** 全部届くようになった4画面を告知から外した分
+  // です（`/admin/custom-alert-rules`・`/admin/playbook-builder`・
+  // `/reports/builder`・`/alerts/rules`）。減ったのは告知を諦めたからでは
+  // なく、**動くようになったから**です。
+  // **55 → 54 (2026-09-08)。** セキュリティ予算を実装して 5/5 全部届く
+  // ようになったので、告知そのものを外した分です。減ったのは告知を諦めた
+  // からではなく、**動くようになったから**です。
+  //
+  // **54 → 53 (2026-09-09)。** /admin/orchestration も同じ理由です。
+  // 一覧 (`GET /api/v1/admin/integrations`) と NATS 統計を実装しました。
+  // **どちらの PR も「準備中」を 1 つずつ減らしたので、合わせると 2 減ります**
+  // —— 片方の数字をそのまま使うとずれるので、マージ後に測り直しています。
+  // **レートリミット画面の GET を実装し、「準備中」の告知から外した分も
+  // 入っています (2026-09-10)。減ったのは告知を諦めたからではなく、
+  // 動くようになったから**です。並行 PR も同じ数字を動かしているので、
+  // **値はマージ後に測り直しています。**
+  // **49 → 48 (2026-09-12)。** 上と同じ 2 画面のうち、導線に出ている
+  // 1 つぶん。**「準備中から外せば必ず減る」ではありません** ——
+  // サイドバーに無い画面は外しても動きません（実際に 3 回外しました）。
+  // 48 → 47。#1107 が 3 画面を告知の一覧から外した分です。
+  // **同じ事実が 2 つの台帳に出ます** —— バナーもサイドバーも同じ一覧を
+  // 読むので、外すとここも減ります。main 側で既に 1 件減っていたので、
+  // ここでの差は 1 です。
+  // **48 → 47 (2026-09-14)。** 特権セッションを告知から外した分。
+  // **48 → 47 (2026-09-15)。** SIEM クエリビルダを「全部準備中」から
+  // 「一部準備中」へ移した分。**告知そのものは外していない** ——
+  // 4本中3本は本物だが、実行が 503 なので「問い合わせを作って保存は
+  // できるのに走らせられない」状態のため。
+  // **45 → 44 (2026-09-28)。** `/admin/quarantine` を告知から外した分。
+  // **44 → 46 (2026-11-10)。** 自動ハント（「一部準備中」から移した）と
+  // ノートブックを「全部準備中」にした分。どちらも中身が作り物だった
+  // （実行せずに "queued"、消さずに 204）ので、サーバを 501 にして告知した。
+  // **46 → 39 (2026-12-05、P3-1 の棚卸し)。** 掲示が古かった 7 画面を
+  // 「全部準備中」から外した（5 つは「一部準備中」へ移した）分。
+  // **39 → 22 (2026-12-07、P3-1)。** ガバナンス・事業系の 20 画面を畳んだ分
+  // （うちサイドバーにあったのは 17）。
+  // **22 → 21 (2026-12-07、P3-1)。** /admin/geo-blocking のサーバを作り、告知から外した分。
+  // **20 → 19 (2026-12-08、P3-1)。** /admin/log-forwarding を畳んだ分（/settings/siem と重複）。
+  // **19 → 18 (2026-12-08、P3-1)。** /admin/custom-fields のサーバを作り、告知から外した分。
+  // **18 → 17 (2026-12-08、P3-1)。** /forensics/network のサーバを作り、告知から外した分。
+  // **17 → 16 (2026-12-08、P3-1)。** /malware-analysis/families のサーバを作り、告知から外した分。
+  // **16 → 15 (2026-12-08、P3-1)。** /admin/audit-export を畳んだ分（/admin/audit と重複）。
+  // **15 → 6 (2026-12-09、P3-1)。** 運用・EDR 寄りの 9 画面を畳んだ分（呼び先も元の表も無い）。
+  // 6 → 5 (2026-12-10、P3-1): /admin/migrations をサーバへ繋いだ分。
+  // 5 → 4 (2026-12-10、P3-1): /admin/agent-performance を畳んだ分（/agent-health へ）。
+  // 4 → 3 (2026-12-10、P3-1): /container-monitoring を畳んだ分。
+  // 3 → 2 (2026-12-11、P3-1): /wireless-security を畳んだ分。
   const NAV_PENDING = 0
 
   it('サイドバーの「準備中」が、同じ一覧から来ている', () => {
@@ -328,10 +449,20 @@ describe('バックエンドの無い画面の告知', () => {
   it('告知リストを両方とも読めている', () => {
     const src = readFileSync(BANNER, 'utf8')
     const { full, partial } = announcedRoutes(src)
-    expect(full.has('/admin/custom-fields')).toBe(true)
-    expect(full.has('/admin/geo-blocking')).toBe(true)
-    expect(partial.has('/profile/notifications')).toBe(true)
+    // /admin/custom-fields を使っていたが、サーバを作って一覧から外れた（P3-1）。
+    // 次に使った /admin/migrations も、サーバを作って一覧から外れた（P3-1）。
+    expect(full.has('/admin/compliance-remediation')).toBe(true)
+    // /admin/geo-blocking を使っていたが、サーバを作って一覧から外れた（P3-1）。
+    // 次に使った /admin/control-testing も同じ日に畳まれた。
+    // 次に使った /admin/file-hashes も、サーバを作って一覧から外れた（P3-1）。
+    // 次に使った /admin/behavioral-baseline は畳まれた（P3-1、/endpoints/behavioral-baseline へ）。
+    expect(full.has('/admin/deception-technology')).toBe(true)
+    // partial 側の見本。**`/profile/notifications` を使っていたが、
+    // 全部届くようになって partial から外れたため差し替えた。** 見本に
+    // 使う経路は、いつか直って一覧から消える —— 消えたときにこの検査が
+    // 落ちるのは正しい動きで、そのとき別の見本に替える。
+    expect(partial.has('/incidents/[id]')).toBe(true)
     // 片方のリストをもう片方として読んでいないこと。
-    expect(full.has('/profile/notifications')).toBe(false)
+    expect(full.has('/incidents/[id]')).toBe(false)
   })
 })

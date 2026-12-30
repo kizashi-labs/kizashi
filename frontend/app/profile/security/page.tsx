@@ -18,6 +18,7 @@ import {
 } from 'lucide-react'
 
 import { PageDataUnavailable } from '@/components/PageDataUnavailable'
+import { QRCodeSVG } from 'qrcode.react'
 
 // ─── 型定義 ──────────────────────────────────────────────────────────────────
 
@@ -272,15 +273,26 @@ function TOTPTab({
         {/* QRコード */}
         <div className="flex flex-col items-center gap-3">
           <div className="bg-white p-3 rounded-lg inline-block">
-            {/* QRコード表示: otpauth_url をそのまま qrserver API で取得 */}
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={`https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(
-                setupData.otpauth_url
-              )}`}
-              alt="TOTP QRコード"
-              width={180}
-              height={180}
+            {/* **QR はブラウザの中で作ります。**
+              *
+              * ここは以前 `api.qrserver.com` に `otpauth_url` を渡して画像を
+              * 作らせていました。`otpauth_url` には **TOTP のシークレット
+              * そのもの**が入るので、MFA を登録するたびに二要素認証の種が
+              * 第三者のサーバへ URL クエリとして送られ、相手のアクセスログに
+              * 平文で残ります。
+              *
+              * 実際には CSP (`img-src 'self' data: blob:`) が止めていたため
+              * 流出はせず、**画像が出ないという形でだけ表面化**していました。
+              * CSP を外した配備や `next dev` では、そのまま送られます。
+              *
+              * `/settings` の MFA 設定は最初から `QRCodeSVG` を使っており、
+              * **同じ機能の画面が2つあって片方だけが壊れていました。** */}
+            <QRCodeSVG
+              value={setupData.otpauth_url}
+              size={180}
+              bgColor="#ffffff"
+              fgColor="#111827"
+              level="M"
             />
           </div>
           <p className="text-[#5a6a7a] text-xs">

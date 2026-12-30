@@ -126,7 +126,7 @@ export default function AlertComments({ alertId }: { alertId: string }) {
     isError,
     error,
   } = useQuery<CommentsResponse>({
-    queryKey: ['alert-comments', alertId],
+    queryKey: ['alert-comments-response', alertId],
     queryFn: () => apiFetch<CommentsResponse>(`/api/v1/alerts/${alertId}/comments`),
     retry: (failureCount, err) => {
       // Do not retry on 404
@@ -145,7 +145,7 @@ export default function AlertComments({ alertId }: { alertId: string }) {
         body: JSON.stringify(body),
       }),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['alert-comments', alertId] })
+      qc.invalidateQueries({ queryKey: ['alert-comments-response', alertId] })
       setContent('')
     },
   })
@@ -157,7 +157,7 @@ export default function AlertComments({ alertId }: { alertId: string }) {
         method: 'DELETE',
       }),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['alert-comments', alertId] })
+      qc.invalidateQueries({ queryKey: ['alert-comments-response', alertId] })
     },
   })
 

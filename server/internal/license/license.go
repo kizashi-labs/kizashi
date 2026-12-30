@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/edr-platform/server/internal/agentstatus"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -194,13 +196,15 @@ func (m *Manager) GetUsage(ctx context.Context) (*UsageSummary, error) {
 	if m.pool == nil {
 		return s, nil
 	}
-	// 実数だけは返す。上限が無いので割合は常に 0。
+	// 実数だけは返す。上限が無いので割合は常に 0。数えるのは退役・休眠を除いた
+	// 端末（本流の license.GetUsage と同じ）。以前は 'offline' だけを除いていたので、
+	// 削除した端末が台数に残り、電源を切っただけの端末は台数から消えていた。
 	//
 	// 数えられなかったことと 0 台であることを同じ値で返さない。0 は
 	// 「まだ1台も使っていない」と読めるので、読めなかった回だけコンソールに
 	// 「0台」と出て、それが本当かどうかを誰も見分けられなくなる。
 	if err := m.pool.QueryRow(ctx,
-		`SELECT COUNT(*) FROM agents WHERE status != 'offline'`).Scan(&s.AgentsActive); err != nil {
+		`SELECT COUNT(*) FROM agents WHERE `+agentstatus.NotGoneSQL).Scan(&s.AgentsActive); err != nil {
 		return nil, fmt.Errorf("license: エージェント数を数えられませんでした: %w", err)
 	}
 	if err := m.pool.QueryRow(ctx,
@@ -212,3 +216,37 @@ func (m *Manager) GetUsage(ctx context.Context) (*UsageSummary, error) {
 
 // SetCurrentLicenseForTest overrides the in-memory license. Test helper.
 func (m *Manager) SetCurrentLicenseForTest(lic *License) { m.current = lic }
+
+// SeatLimitError is never returned in this edition — there are no seat limits.
+// Kept so call sites compile unchanged.
+type SeatLimitError struct {
+	Kind   string
+	Active int
+	Limit  int
+}
+
+func (e *SeatLimitError) Error() string { return "no seat limit in the open source edition" }
+
+// IsSeatLimit always reports false in this edition.
+func IsSeatLimit(_ error) bool { return false }
+
+// RowQuerier matches *pgxpool.Pool and pgx.Tx.
+type RowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// CheckFreeAgentSeat always allows: this edition has no plans and no agent limit.
+func CheckFreeAgentSeat(_ context.Context, _ RowQuerier, _ string) error { return nil }
+
+// CheckFreeUserSeat always allows: this edition has no plans and no user limit.
+func CheckFreeUserSeat(_ context.Context, _ RowQuerier, _ string) error { return nil }
+
+// AdmitFreeAgent always allows and takes no lock in this edition.
+func AdmitFreeAgent(_ context.Context, _ *pgxpool.Pool, _ func(context.Context) string) (func(), error) {
+	return func() {}, nil
+}
+
+// AdmitFreeUser always allows and takes no lock in this edition.
+func AdmitFreeUser(_ context.Context, _ *pgxpool.Pool, _ string) (func(), error) {
+	return func() {}, nil
+}

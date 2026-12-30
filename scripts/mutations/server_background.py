@@ -26,6 +26,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from mutate import Harness  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _anchors import raise_ceiling  # noqa: E402
+
 M = 'server/internal/metrics/metrics.go'
 BT = 'server/internal/metrics/background_failed_test.go'
 AT = 'server/internal/metrics/alert_dropped_test.go'
@@ -71,8 +74,10 @@ CASES = [
      '探す文字列が、引数の宣言だけで満たされる形に戻る'),
 
     # ── 上限と理由リスト ───────────────────────────────────────────────────
-    (GATE, '\tanswerReturnCeiling = 13', '\tanswerReturnCeiling = 20',
-     'return の上限が0から上がる'),
+    # 変異先は現在値から遠く取る（server_answer.py と同じ理由。2026-09-06 に
+    # 実測値が 20 に到達し、両方の仕様が同時に無意味になった）。
+    raise_ceiling(GATE, 'answerReturnCeiling', 200)
+    + ('return の上限が黙って上がる',),
     (GATE, '\t\tif s.kind == "return" {\n'
            '\t\t\tif _, ok := returnExceptions[s.file+":"+s.fn]; ok {\n'
            '\t\t\t\tcontinue\n\t\t\t}\n\t\t}',

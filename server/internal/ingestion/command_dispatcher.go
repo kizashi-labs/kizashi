@@ -1,6 +1,7 @@
 package ingestion
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"sync"
@@ -8,7 +9,11 @@ import (
 )
 
 // InMemoryCommandDispatcher queues commands per-agent in memory.
-// In production, use NATS JetStream or Redis for persistence across restarts.
+//
+// **本番では使わない。** 再起動で消え、Send の失敗の扱いも 1 プロセスの中だけ
+// なので、cmd/ingestion は DBCommandQueue（agent_command_queue）を使う
+// （見直し B11）。ここに残すのは試験と、送り箱の契約（CommandQueue）を
+// DB 無しで確かめるため。
 type InMemoryCommandDispatcher struct {
 	mu     sync.Mutex
 	queues map[string][]*Command // agentID → pending commands
@@ -46,6 +51,53 @@ func (d *InMemoryCommandDispatcher) Dequeue(agentID string) ([]*Command, error) 
 	d.queues[agentID] = nil
 	return cmds, nil
 }
+
+// Due は CommandQueue.Due（積まれている間は true）。
+func (d *InMemoryCommandDispatcher) Due(agentID string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.queues[agentID]) > 0
+}
+
+// Claim は CommandQueue.Claim。全部を取り出して借りた回数を数える。
+func (d *InMemoryCommandDispatcher) Claim(_ context.Context, agentID string) ([]*Command, error) {
+	cmds, err := d.Dequeue(agentID)
+	for _, c := range cmds {
+		c.Attempts++
+	}
+	return cmds, err
+}
+
+// Hold は CommandQueue.Hold（メモリでは取り出した時点で自分のもの）。
+func (d *InMemoryCommandDispatcher) Hold(context.Context, string, *Command) (bool, error) {
+	return true, nil
+}
+
+// Sent は CommandQueue.Sent（メモリでは記録するものが無い）。
+func (d *InMemoryCommandDispatcher) Sent(context.Context, string, *Command) error { return nil }
+
+// Release は CommandQueue.Release。送れなかった分を、後から積まれた分より前へ戻す。
+func (d *InMemoryCommandDispatcher) Release(_ context.Context, agentID string, cmds []*Command) {
+	if len(cmds) == 0 {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	back := make([]*Command, 0, len(cmds)+len(d.queues[agentID]))
+	back = append(back, cmds...)
+	d.queues[agentID] = append(back, d.queues[agentID]...)
+}
+
+// Discard は CommandQueue.Discard（取り出した時点で無いので何もしない）。
+func (d *InMemoryCommandDispatcher) Discard(context.Context, string, *Command, string) {}
+
+// Acked は CommandQueue.Acked（メモリでは記録するものが無い）。
+func (d *InMemoryCommandDispatcher) Acked(context.Context, string, string) {}
+
+var (
+	_ CommandQueue    = (*InMemoryCommandDispatcher)(nil)
+	_ CommandEnqueuer = (*InMemoryCommandDispatcher)(nil)
+)
 
 // EnqueueIsolate creates and enqueues an isolation command.
 //

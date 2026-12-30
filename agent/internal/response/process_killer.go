@@ -7,9 +7,16 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/edr-platform/agent/internal/selfguard"
 )
 
 // ProcessKiller terminates processes by PID or name.
+//
+// ★ **エージェント本体はこれを使っていない。** サーバの kill_process は
+// Executor.KillProcess（collector.ProcessManager 経由）で実行される。
+// これを使う Manager はどこからも作られていない。自己除外は両方に
+// 同じ判定（internal/selfguard）で入れてある。
 type ProcessKiller struct{}
 
 // NewProcessKiller creates a new ProcessKiller.
@@ -17,14 +24,32 @@ func NewProcessKiller() *ProcessKiller {
 	return &ProcessKiller{}
 }
 
+// dropProtectedPIDs removes any PID belonging to the EDR's own supervision
+// chain from pids, so a name match that happens to include ourselves can never
+// become a self-kill.
+func (k *ProcessKiller) dropProtectedPIDs(pids []int) []int {
+	if len(pids) == 0 {
+		return pids
+	}
+	kept := make([]int, 0, len(pids))
+	for _, pid := range pids {
+		if reason, protected := selfguard.Target(pid); protected {
+			slog.Warn("自己または監督チェーンのプロセスを kill 対象から除外しました",
+				"pid", pid, "reason", reason)
+			continue
+		}
+		kept = append(kept, pid)
+	}
+	return kept
+}
+
 // KillByPID terminates a process by PID.
 func (k *ProcessKiller) KillByPID(ctx context.Context, pid int) error {
 	_ = ctx
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return fmt.Errorf("process %d not found: %w", pid, err)
+	if reason, protected := selfguard.Target(pid); protected {
+		return fmt.Errorf("refusing to kill PID %d (%s): the EDR must not kill its own supervision chain", pid, reason)
 	}
-	if err := proc.Kill(); err != nil {
+	if err := killProcess(pid); err != nil {
 		return fmt.Errorf("failed to kill process %d: %w", pid, err)
 	}
 	return nil
@@ -32,10 +57,13 @@ func (k *ProcessKiller) KillByPID(ctx context.Context, pid int) error {
 
 // KillByName terminates all processes matching the given name (cross-platform).
 func (k *ProcessKiller) KillByName(ctx context.Context, name string) ([]int, error) {
+	// 名前では拒否しない（internal/selfguard 冒頭参照）。一致した PID ごとに
+	// 実体で判定し、EDR 自身だけを落とす。
 	pids, err := k.findPIDsByName(ctx, name)
 	if err != nil {
 		return nil, err
 	}
+	pids = k.dropProtectedPIDs(pids)
 	return k.killPIDs(ctx, name, pids)
 }
 

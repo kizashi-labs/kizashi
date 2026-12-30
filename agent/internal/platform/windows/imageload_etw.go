@@ -10,11 +10,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
-	etw "github.com/0xrawsec/golang-etw/etw"
 	"github.com/edr-platform/agent/internal/collector"
+	"github.com/edr-platform/agent/internal/pidcache"
+	etw "github.com/edr-platform/agent/internal/platform/windows/etw"
 	"github.com/google/uuid"
 	"golang.org/x/sys/windows"
 )
@@ -37,7 +39,7 @@ const (
 type ETWImageLoadCollector struct {
 	cancel      context.CancelFunc
 	out         chan<- collector.ImageLoadEvent
-	verifyCh    chan collector.ImageLoadEvent
+	verifyCh    chan pendingImageLoad
 	etwSession  *etw.RealTimeSession
 	etwConsumer *etw.Consumer
 }
@@ -58,7 +60,7 @@ func (c *ETWImageLoadCollector) Start(ctx context.Context, out chan<- collector.
 	ctx, c.cancel = context.WithCancel(ctx)
 	// Verify signatures off the ETW callback thread: the callback enqueues here and
 	// the worker verifies + forwards. Buffered to absorb load bursts.
-	c.verifyCh = make(chan collector.ImageLoadEvent, 4096)
+	c.verifyCh = make(chan pendingImageLoad, 4096)
 	go c.verifyWorker(ctx)
 	if err := c.startETW(ctx); err != nil {
 		etwSensorFailed(sensorETWImageLoad, err)
@@ -74,6 +76,8 @@ func (c *ETWImageLoadCollector) startETW(ctx context.Context) error {
 		return err
 	}
 	goSuperviseETWSession(ctx, imageLoadSessionName, cons, c.establishETW, c.teardownETW)
+	// 届いた件数を見張る（etw_liveness.go の etwLivenessWatched）。
+	registerETWLiveness(ctx, imageLoadSessionName, sensorETWImageLoad, etwSilentAlwaysFlowing, imageLoadETWDelivered.Load)
 	return nil
 }
 
@@ -95,6 +99,7 @@ func (c *ETWImageLoadCollector) establishETW(ctx context.Context) (*etw.Consumer
 
 	consumer := etw.NewRealTimeConsumer(ctx).FromSessions(session)
 	consumer.EventCallback = func(e *etw.Event) error {
+		imageLoadETWDelivered.Add(1) // 捨てる前に数える
 		c.handleETWEvent(e)
 		return nil
 	}
@@ -163,7 +168,7 @@ func (c *ETWImageLoadCollector) handleETWEvent(e *etw.Event) {
 	// verification (WinVerifyTrust = file I/O + crypto) must not run here: blocking
 	// the high-frequency ETW callback drops image-load events.
 	select {
-	case c.verifyCh <- evt:
+	case c.verifyCh <- pendingImageLoad{evt: evt, at: actorTime(e, evt.Timestamp)}:
 	default:
 		// Worker saturated under a load burst — forward without a verdict rather
 		// than block the callback (better to lose a signature than lose the event).
@@ -189,7 +194,8 @@ func (c *ETWImageLoadCollector) verifyWorker(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case evt := <-c.verifyCh:
+		case p := <-c.verifyCh:
+			evt := p.evt
 			status := cachedAuthenticode(evt.ImagePath)
 			evt.SignatureStatus = status
 			evt.Signed = status == "valid"
@@ -198,8 +204,41 @@ func (c *ETWImageLoadCollector) verifyWorker(ctx context.Context) {
 			// signature check above, and blocking the callback drops events. Left
 			// empty when the process has already exited: an absent actor is honest,
 			// a wrong one silently corrupts every consumer of process_name.
-			if evt.ProcessName == "" && evt.PID != 0 {
-				evt.ProcessName = filepath_base(pidToName(evt.PID))
+			//
+			// The full path is kept too (ProcessImagePath → Sigma `Image`): it used to
+			// be reduced to a base name here and discarded, so every image_load rule
+			// excluding the loader by `Image|startswith` failed open (collector.
+			// FillLoaderImage). If the loader has already exited, fall back to the
+			// image remembered at its process start.
+			//
+			// ★Both are accepted only if that process STARTED before this load was
+			// observed (collector.LoaderCandidate). The signature check above can hold
+			// the event long enough for the loader to exit and its PID to be reused;
+			// the replacement's image would then put ITS trusted-location exclusions
+			// on this DLL load.
+			if evt.PID != 0 && (evt.ProcessName == "" || evt.ProcessImagePath == "") {
+				direct, directStart, err := pidImageAndStart(evt.PID)
+				if err != nil {
+					// 終わったプロセスでは正常に起きる。覚えた実体（開始時に記録）へ進む。
+					slog.Debug("image_load: 読み込んだ側のプロセスを引けません", "pid", evt.PID, "error", err)
+				}
+				cached, cachedStart, _ := pidcache.Default.Lookup(evt.PID)
+				collector.FillLoaderImage(&evt,
+					collector.LoaderCandidate(direct, directStart, evt.Timestamp),
+					collector.LoaderCandidate(cached, cachedStart, evt.Timestamp))
+			}
+			// 読み込んだ側の利用者（P4-14）。1.4.57 までは付けておらず、検証 EC2 の
+			// 実測で Windows の image_load 198,860 件/日がすべて利用者名なしだった
+			// —— UEBA は利用者名の無いイベントを入口で捨てる。
+			//
+			// 読み込みが**起きた**時刻（ETW ヘッダ）より前に始まったプロセスのときだけ
+			// 付ける。届いた時刻（evt.Timestamp）で判定すると、セッションのバッファ
+			// （FlushTimer 1 秒）と署名検証の待ちの間に PID が使い回されたプロセスを
+			// 通してしまう（#2334 の Codex の指摘）。引けなければ空のまま（空は「不明」）。
+			if evt.PID != 0 && evt.Username == "" {
+				if name, err := usernameForProcessAt(evt.PID, p.at); err == nil {
+					evt.Username = name
+				}
 			}
 			select {
 			case c.out <- evt:
@@ -208,6 +247,44 @@ func (c *ETWImageLoadCollector) verifyWorker(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// pendingImageLoad は署名検証を待つ読み込みと、それが起きた時刻。
+type pendingImageLoad struct {
+	evt collector.ImageLoadEvent
+	at  time.Time
+}
+
+// actorTime はイベントが起きた時刻（ETW ヘッダ）を返す。ヘッダに無い・先の時刻
+// になっている（時刻源の取り違え）ときは fallback（届いた時刻）を返す。
+// 利用者名を「イベントより前に始まったプロセス」に限るための時刻で、
+// 早すぎる値は名前を落とす側、遅すぎる値は別人を通す側に倒れる。
+func actorTime(e *etw.Event, fallback time.Time) time.Time {
+	t := e.System.TimeCreated.SystemTime
+	if t.IsZero() || t.After(fallback.Add(time.Second)) {
+		return fallback
+	}
+	return t
+}
+
+// pidImageAndStart は PID の実体と開始時刻を同じハンドルから引く（別々に引くと、その間に
+// PID が使い回されうる）。引けなければエラー（実体と時刻はゼロ値）。
+func pidImageAndStart(pid uint32) (string, time.Time, error) {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("OpenProcess(%d): %w", pid, err)
+	}
+	defer windows.CloseHandle(h)
+	var created, exited, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(h, &created, &exited, &kernel, &user); err != nil {
+		return "", time.Time{}, fmt.Errorf("GetProcessTimes(%d): %w", pid, err)
+	}
+	var buf [windows.MAX_PATH]uint16
+	size := uint32(len(buf))
+	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &size); err != nil {
+		return "", time.Time{}, fmt.Errorf("QueryFullProcessImageName(%d): %w", pid, err)
+	}
+	return windows.UTF16ToString(buf[:size]), time.Unix(0, created.Nanoseconds()), nil
 }
 
 func (c *ETWImageLoadCollector) Stop() error {
@@ -321,9 +398,25 @@ type wintrustData struct {
 	fdwRevocationChecks uint32
 	dwUnionChoice       uint32
 	// Union slot: *wintrustFileInfo (dwUnionChoice=wtdChoiceFile) or
-	// *wintrustCatalogInfo (wtdChoiceCatalog). Stored as a raw pointer so both
-	// callers can reuse the struct.
-	pUnion             uintptr
+	// *wintrustCatalogInfo (wtdChoiceCatalog).
+	//
+	// unsafe.Pointer であって uintptr ではない。ここは以前 uintptr だったが、
+	// uintptr は GC にもスタック伸長にも「ポインタ」として見えない。指し先の
+	// wintrustFileInfo / wintrustCatalogInfo は呼び出し側のローカル変数であり、
+	// uintptr に入れた時点で「アドレスが漏れていない」と判断されてスタックに
+	// 置かれたままになる。WinVerifyTrust を呼ぶまでの間にゴルーチンのスタックが
+	// 伸びると、コピー先へ移動した実体を古いアドレスが指したままになり、
+	// WinVerifyTrust の内部で 0xc0000005 (アクセス違反) になってプロセスごと落ちる。
+	// syscall 内での違反なので、呼び出し側の recover() では捕まえられない。
+	//
+	// 実際 2026-08-28 に imageload の署名検証ワーカーで再現した。発生は
+	// スタックの伸び方に依存するため、経路やコールバックの深さが変わると
+	// 出たり出なかったりする（それまで表に出ていなかったのはそのため）。
+	//
+	// unsafe.Pointer にすると指し先はエスケープ解析でヒープに置かれ、
+	// アドレスが安定する。レイアウトは uintptr と同じなので Win32 側への
+	// 渡り方は変わらない。
+	pUnion             unsafe.Pointer
 	dwStateAction      uint32
 	hWVTStateData      windows.Handle
 	pwszURLReference   *uint16
@@ -380,7 +473,7 @@ func verifyAuthenticode(path string) string {
 		dwUIChoice:          wtdUINone,
 		fdwRevocationChecks: wtdRevokeNone,
 		dwUnionChoice:       wtdChoiceFile,
-		pUnion:              uintptr(unsafe.Pointer(&fileInfo)),
+		pUnion:              unsafe.Pointer(&fileInfo),
 		dwStateAction:       wtdStateActionIgnore,
 	}
 	data.cbStruct = uint32(unsafe.Sizeof(data))
@@ -484,7 +577,7 @@ func verifyViaCatalog(path string) string {
 		dwUIChoice:          wtdUINone,
 		fdwRevocationChecks: wtdRevokeNone,
 		dwUnionChoice:       wtdChoiceCatalog,
-		pUnion:              uintptr(unsafe.Pointer(&wci)),
+		pUnion:              unsafe.Pointer(&wci),
 		dwStateAction:       wtdStateActionIgnore,
 	}
 	data.cbStruct = uint32(unsafe.Sizeof(data))
@@ -503,3 +596,6 @@ func verifyViaCatalog(path string) string {
 		return "invalid"
 	}
 }
+
+// imageLoadETWDelivered はこのセッションに届いた ETW イベントの累計（絞り込みの前）。
+var imageLoadETWDelivered atomic.Uint64

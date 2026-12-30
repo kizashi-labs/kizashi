@@ -1,6 +1,9 @@
 package api
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -128,18 +131,46 @@ func splitArgs(s string) []string {
 }
 
 // bodyAfter は open に位置する '{' に対応する '}' までの中身を返す。
+//
+// **波括弧を数えてはいけません。** ここは以前こう書かれていました:
+//
+//	depth := 0
+//	for i := open; i < len(src); i++ { switch src[i] { case '{': depth++ ... } }
+//
+// 文字列リテラルもコメントも素通しで数えるので、**対応する相方を持たない
+// 波括弧が本文のどこかに 1 つ現れた時点で壊れます。** 実際に壊れました ——
+// routes_noncore.go のコメントに書かれた
+//
+//	// 公開版生成のトリマーはこの形（`if s.handlers.X != nil {`）だけを…
+//
+// この 1 文字で depth が戻らなくなり、`registerPlatformUpgradeRoutes` の本体が
+// 切り出せず、**それに依存する走査系テストが 3 件まとめて落ちました**
+// （api-docs 突合・レスポンス形状・有償ルート被覆）。しかも落ち方が
+// 「解析できません」なので、**実装は正しいのにテストだけが赤い**という
+// いちばん読み違えやすい形でした。
+//
+// Go のソースを字句として正しく読めるのは Go のパーサだけです。数えるのを
+// やめて、`go/parser` に本体の範囲を教えてもらいます。
 func bodyAfter(src string, open int) (string, bool) {
-	depth := 0
-	for i := open; i < len(src); i++ {
-		switch src[i] {
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return src[open+1 : i], true
-			}
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "src.go", src, 0)
+	if err != nil {
+		return "", false
+	}
+	for _, decl := range f.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
 		}
+		lbrace := fset.Position(fn.Body.Lbrace).Offset
+		if lbrace != open {
+			continue
+		}
+		rbrace := fset.Position(fn.Body.Rbrace).Offset
+		if rbrace <= lbrace+1 || rbrace > len(src) {
+			return "", false
+		}
+		return src[lbrace+1 : rbrace], true
 	}
 	return "", false
 }

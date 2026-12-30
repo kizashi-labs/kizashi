@@ -13,9 +13,21 @@ spec:
       labels:
         app: frontend
     spec:
+      automountServiceAccountToken: false
+      # イメージの既定（nextjs, uid 1001。frontend/Dockerfile）。compose も同じ。
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: frontend
-          image: ghcr.io/YOUR_ORG/edr-platform-frontend:latest
+          image: ghcr.io/kizashi-labs/kizashi-frontend:main
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           ports:
             - containerPort: 3000
           env:

@@ -110,18 +110,30 @@ func (s *ComplianceScoreStore) GetByAgent(ctx context.Context, agentID, framewor
 	return result, nil
 }
 
-// ListAll returns all compliance scores ordered by score ascending (worst first).
-func (s *ComplianceScoreStore) ListAll(ctx context.Context) ([]*ComplianceScore, error) {
+// ListForTenant returns the tenant's compliance scores ordered by score
+// ascending (worst first).
+//
+// compliance_scores はテナント列も RLS も持たない（agent_id は TEXT で外部キーも
+// 無い）ので、端末の持ち主（agents.tenant_id）で絞る。以前の ListAll は全テナントの
+// 端末のスコアを返していた。agents.tenant_id は NOT NULL（migration 525）なので、
+// 持ち主の書かれていない端末という場合は無い。agents に行が無い agent_id の
+// スコアはどのテナントにも出さない。
+func (s *ComplianceScoreStore) ListForTenant(ctx context.Context, tenantID string) ([]*ComplianceScore, error) {
+	if tenantID == "" {
+		return nil, errors.New("compliance_scores list: テナントが必要です")
+	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, agent_id, framework, score, total_checks, passed_checks, details, computed_at
-		FROM compliance_scores
-		ORDER BY score ASC, computed_at DESC`,
+		SELECT cs.id, cs.agent_id, cs.framework, cs.score, cs.total_checks, cs.passed_checks, cs.details, cs.computed_at
+		FROM compliance_scores cs
+		JOIN agents a ON a.id::text = cs.agent_id
+		WHERE a.tenant_id::text = $1
+		ORDER BY cs.score ASC, cs.computed_at DESC`, tenantID,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("compliance_scores list_all: %w", err)
+		return nil, fmt.Errorf("compliance_scores list: %w", err)
 	}
 	defer rows.Close()
 

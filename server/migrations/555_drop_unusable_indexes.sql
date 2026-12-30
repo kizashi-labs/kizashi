@@ -1,0 +1,92 @@
+-- 555: どのコード経路からも使えない索引を 2 本落とす（160 MB）。
+--
+-- #1985（migration 554）の続き。検証 EC2 で走査 0 回の索引を棚卸しし、
+-- **統計ではなくコードの形で**「使えない」と言えたものだけを落とす。
+--
+-- ── 測ったこと（2026-11-18、検証 EC2。pg_stat_database.stats_reset は空） ──
+--
+--   走査 0 回・1 MB 以上の索引は 13 本・380 MB。うち 5 本は PK/UNIQUE で、
+--   走査 0 回でも落とせない（挿入のたびに重複検査で使われる）。
+--   残り 8 本・276 MB を 1 本ずつコードで当たった結果が下の表である。
+--
+--   索引                           大きさ  判定
+--   idx_alerts_enrichment          107 MB  ★落とす（下記）
+--   idx_ioc_last_seen               53 MB  ★落とす（下記）
+--   idx_playbook_runs_alert         52 MB  残す。planner 次第（下記）
+--   idx_ioc_severity                23 MB  残す。planner 次第（下記）
+--   idx_ioc_confidence              21 MB  残す。planner 次第（下記）
+--   idx_threat_intel_iocs_value     12 MB  残す。planner 次第（下記）
+--   idx_alerts_tags                7016 kB 残す。435 が意図を書いている（下記）
+--   idx_metrics_name_recorded      1864 kB 残す。planner 次第（下記）
+--
+-- ── 落とす 1: idx_alerts_enrichment（107 MB） ────────────────────────
+--
+--   CREATE INDEX idx_alerts_enrichment ON alerts USING GIN (enrichment)
+--     WHERE enrichment IS NOT NULL;                        -- migration 054
+--
+--   既定の `jsonb_ops` が支える述語は `@>` `?` `?|` `?&` `@?` `@@` だけ。
+--   `alerts.enrichment` に対してコードが出しているのは、これで全部である
+--   （非テストの Go を走査。SELECT の取り出しと UPDATE の SET を除く）:
+--
+--     alert_enrichment_pipeline.go:177  WHERE enrichment IS NULL
+--     alert_enrichment_pipeline.go:178     OR COALESCE(enrichment->>'status','') = $1
+--     insider_threat_handler.go:498/782 COALESCE(a.enrichment->>'...', '')
+--
+--   `->>` は式なので GIN は使えない。`IS NULL` は **この索引の述語
+--   （IS NOT NULL）の外側**なので、部分索引としても当たらない。つまり
+--   **どの経路からも使えない。** alerts は更新 91 万・挿入 8.6 万回で、
+--   status などの索引列が変わる更新は HOT にならず、全索引を書き換える。
+--
+-- ── 落とす 2: idx_ioc_last_seen（53 MB） ─────────────────────────────
+--
+--   CREATE INDEX idx_ioc_last_seen ON ioc_entries(last_seen DESC);  -- 202
+--
+--   btree が使われるのは、その列が述語・結合・並びの**先頭**に出るときだけ。
+--   `ioc_entries.last_seen` の出現は、SELECT の取り出しと INSERT/UPDATE の
+--   SET のほかに 1 か所しかない:
+--
+--     ioc_enrichment_handler.go:349  ORDER BY severity DESC, last_seen DESC NULLS LAST
+--
+--   **last_seen は 2 番目の鍵**なので、(last_seen) 単独の索引ではこの順序を
+--   作れない（先頭鍵ではないので incremental sort にも使えない）。
+--   `WHERE`・`JOIN`・`DELETE … WHERE` に last_seen は 1 件も無い（期限切れの
+--   掃除は expires_at で、専用の索引が別にある）。ioc_entries は挿入 71 万・
+--   更新 131 万回で、維持費だけを払っていた。
+--
+-- ── 残した 6 本（測ったが証明できていない） ──────────────────────────
+--
+--   ★**走査 0 回は「使えない」ではない。** 下の 5 本は列が述語や並びに
+--   現れるので、planner が選ばなかっただけで、選べる形ではある。
+--   「乗り換え先がある」ことを測れていないので触らない（554 と同じ理由）。
+--
+--     idx_playbook_runs_alert      ListRuns は playbook_id で絞ってから
+--                                  `alert_id IN (SELECT …)`。nested loop の
+--                                  半結合なら使える形である
+--     idx_ioc_severity             ORDER BY severity DESC, … の**先頭**鍵。
+--                                  incremental sort で使える形である
+--     idx_ioc_confidence           ORDER BY confidence DESC LIMIT 1（WHERE は
+--                                  lower(value) なので索引なし）。索引順に
+--                                  走って絞る計画は作れる形である
+--     idx_threat_intel_iocs_value  value 単独の照合。いまの経路は
+--                                  (ioc_type, value) の UNIQUE を 25 万回使う
+--     idx_metrics_name_recorded    (metric_name, recorded_at DESC)。
+--                                  metric_name 単独の索引が使われている（21 回）
+--
+--   idx_alerts_tags（GIN、7016 kB）は形の上では使えない（`tags` を述語に
+--   する箇所が無く、`?` が出るのは一括タグ付けの **SET 式の中**だけで、
+--   そこでは索引は効かない）。それでも落とさないのは、**migration 435 が
+--   「`tags ? 'triage'` で大きな alerts を絞れるようにするための索引」と
+--   目的を書いており**、タグでの絞り込みは次の一歩として用意されたものだから。
+--   7 MB なので、消して作り直す手間に見合わない。
+--
+-- ── 戻し方 ───────────────────────────────────────────────────────────
+--
+--   CREATE INDEX idx_alerts_enrichment ON alerts USING GIN (enrichment)
+--     WHERE enrichment IS NOT NULL;
+--   CREATE INDEX idx_ioc_last_seen ON ioc_entries(last_seen DESC);
+--
+--   ★`enrichment->>'…'` を速くしたいなら、戻しても効かない（式の索引が別に
+--   必要）。GIN が効くのは `@>` `?` などの述語に書き換えたときだけである。
+
+DROP INDEX IF EXISTS idx_alerts_enrichment;
+DROP INDEX IF EXISTS idx_ioc_last_seen;

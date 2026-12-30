@@ -4,6 +4,7 @@ import React, { useState, Suspense, useMemo, useEffect, useRef, useCallback } fr
 import { useQuery } from '@tanstack/react-query'
 import { useSearchParams } from 'next/navigation'
 import { apiFetch } from '@/lib/api'
+import { dayRangeParams } from '@/lib/dateRange'
 import {
   Search, Activity, RefreshCw, ChevronDown, ChevronRight, Filter, X, Download,
   Radio, Wifi, WifiOff, Plus, Code2, Sliders, ChevronUp,
@@ -51,7 +52,7 @@ const HEATMAP_TYPES = [
   'File Events',
   'DNS Queries',
   'Auth Events',
-  'System Events',
+  'Registry Events',
 ]
 
 const HEATMAP_TYPE_KEYS = ['process', 'network', 'file', 'dns', 'auth', 'registry']
@@ -332,6 +333,13 @@ function EventRateGraph({ rateData }: { rateData: RatePoint[] }) {
   )
 }
 
+// 閲覧者の UTC からのずれ（分、東が正）。タイムラインの集計の境目を閲覧者の
+// 正時にそろえるために API へ渡す。渡さないと UTC の正時で切られ、UTC+5:30 の
+// ような地域ではヒートマップの「16 時」に 16:30 以降の件数が入る。
+function utcOffsetMin(): number {
+  return -new Date().getTimezoneOffset()
+}
+
 // ── Event Type Heatmap (6 rows × 24 cols) ───────────────────────────────────
 
 interface HeatmapCell { type: string; hour: number; count: number }
@@ -411,7 +419,7 @@ function EventsContent() {
   const [chartInterval, setChartInterval]   = useState<Interval>('1h')
   const perPage = 50
 
-  // SSE state
+  // ライブ（取り直し）の状態
   const [liveEnabled, setLiveEnabled]       = useState(false)
   const [liveStatus, setLiveStatus]         = useState<LiveStatus>('idle')
   const [liveEvents, setLiveEvents]         = useState<EventRow[]>([])
@@ -423,48 +431,96 @@ function EventsContent() {
   const rateRef = useRef<RatePoint[]>(Array.from({ length: 60 }, (_, i) => ({ minute: i, count: 0 })))
   const minuteCounterRef = useRef(0)
 
-  // Heatmap cells derived from liveEvents + static data
-  const heatmapCells = useMemo<HeatmapCell[]>(() => {
-    const map = new Map<string, number>()
-    // Seed from live events
-    for (const ev of liveEvents) {
-      const hour = new Date(ev.timestamp).getHours()
-      const key = `${ev.event_type}|${hour}`
-      map.set(key, (map.get(key) ?? 0) + 1)
-    }
-    const result: HeatmapCell[] = []
-    for (const type of HEATMAP_TYPE_KEYS) {
-      for (let h = 0; h < 24; h++) {
-        result.push({ type, hour: h, count: map.get(`${type}|${h}`) ?? 0 })
-      }
-    }
-    return result
-  }, [liveEvents])
+  // ライブは /api/v1/events を数秒おきに取り直し、まだ見ていない行だけを積む。
+  //
+  // 以前は `/api/v1/stream?types=alerts,agents`（SSE）に繋いでいたが、そこは
+  // アラートとエージェントの状態しか流しておらず、**イベントは 1 件も届かなかった**
+  // （届いた通知をイベント行として並べていた）。しかもそのルートは認証が掛かって
+  // おらず、全テナントの通知を匿名で流していたので 2026-11-25 に消した。
+  // イベントは秒あたり数件〜数十件あり、テナントで絞った配信を新しく作るより、
+  // 認証もテナントの絞り込みも効いている一覧を取り直すほうが安全。
+  //
+  // ★**1 回の取り直しで 100 件を超えて届くことがある。** 一覧は時刻の新しい順で
+  // 先頭の 100 件しか返さないので、1 ページ目だけ見ると、それより古い新着が
+  // 次の取り直しで先頭から押し出されて永久に拾えない（#2120 の Codex の指摘）。
+  // 前回までに見た行に当たるまでページを遡る。上限（LIVE_MAX_PAGES）まで
+  // 遡っても当たらなければ、**取りこぼしがあり得ることを画面に出す**
+  // （黙って少ない件数を出さない）。
+  //
+  // 残る穴: 並びはイベントの時刻順なので、端末が溜めて後から送った古い時刻の
+  // イベントは先頭に来ず、ライブには出ない（一覧の検索では見える）。
+  const LIVE_POLL_MS = 5_000
+  const LIVE_PAGE_SIZE = 100
+  const LIVE_MAX_PAGES = 5
+  const seenLiveIdsRef = useRef<Set<string> | null>(null)
+  const [liveGap, setLiveGap] = useState(false)
 
-  // SSE connection
+  // ★**絞り込みを変えたら、ライブの積み上げを初めからやり直す。** 前の絞り込みで
+  // 見た行を基準にすると、新しい絞り込みの 1 回目がまるごと「新着」になり、
+  // 前の絞り込みの行も一覧の上に残る（#2120 の Codex の指摘）。
+  useEffect(() => {
+    seenLiveIdsRef.current = null
+    setLiveEvents([])
+    setLiveGap(false)
+  }, [agentId, eventType])
+
+  const { isError: livePollError, isSuccess: livePollOk } = useQuery<number>({
+    queryKey: ['events-live', agentId, eventType],
+    enabled: liveEnabled,
+    refetchInterval: liveEnabled ? LIVE_POLL_MS : false,
+    gcTime: 0,
+    queryFn: async () => {
+      const fetchPage = async (page: number) => {
+        const params = new URLSearchParams({ page: String(page), per_page: String(LIVE_PAGE_SIZE) })
+        if (agentId) params.set('agent_id', agentId)
+        if (eventType) params.set('type', eventType)
+        const res = await apiFetch<EventsResponse>(`/api/v1/events?${params}`)
+        return res?.data ?? []
+      }
+
+      const seen = seenLiveIdsRef.current
+      if (seen === null) {
+        // 1 回目は「開始した時点で既にあった行」。新着として数えない。
+        seenLiveIdsRef.current = new Set((await fetchPage(1)).map(r => r.id))
+        return 0
+      }
+
+      // ★**ページをまたいで同じ行が来る。** 一覧は OFFSET でページを切るので、
+      // 遡っている間に新着が入ると、前のページの末尾が次のページの先頭にも出る。
+      // 今回の取り直しの中でも id で重ねない（#2120 の Codex の指摘）。
+      const fresh: EventRow[] = []
+      const freshIds = new Set<string>()
+      let reachedSeen = false
+      for (let page = 1; page <= LIVE_MAX_PAGES && !reachedSeen; page++) {
+        const rows = await fetchPage(page)
+        for (const r of rows) {
+          if (!r.id) continue
+          if (seen.has(r.id)) { reachedSeen = true; continue }
+          if (freshIds.has(r.id)) continue
+          freshIds.add(r.id)
+          fresh.push(r)
+        }
+        if (rows.length < LIVE_PAGE_SIZE) reachedSeen = true // 最後のページ
+      }
+      if (!reachedSeen) setLiveGap(true)
+      for (const r of fresh) seen.add(r.id)
+      if (fresh.length > 0) {
+        setLiveEvents(prev => [...fresh, ...prev].slice(0, 500))
+        minuteCounterRef.current += fresh.length
+      }
+      return fresh.length
+    },
+  })
+
   useEffect(() => {
     if (!liveEnabled) {
+      seenLiveIdsRef.current = null
+      setLiveGap(false)
       setLiveStatus('idle')
       return
     }
-    const es = new EventSource('/api/v1/stream?types=alerts,agents')
-    es.onopen = () => setLiveStatus('connected')
-    es.onerror = () => setLiveStatus('reconnecting')
-    es.onmessage = (e) => {
-      try {
-        const event = JSON.parse(e.data) as EventRow
-        setLiveEvents(prev => [event, ...prev].slice(0, 500))
-        // Update rate counter
-        minuteCounterRef.current += 1
-      } catch {
-        // ignore parse errors
-      }
-    }
-    return () => {
-      es.close()
-      setLiveStatus('idle')
-    }
-  }, [liveEnabled])
+    setLiveStatus(livePollError ? 'reconnecting' : livePollOk ? 'connected' : 'idle')
+  }, [liveEnabled, livePollError, livePollOk])
 
   // Advance rate graph every minute
   useEffect(() => {
@@ -487,21 +543,53 @@ function EventsContent() {
       if (eventType) params.set('type', eventType)
       const effectiveSearch = qbSearch || search
       if (effectiveSearch) params.set('search', effectiveSearch)
-      if (fromDate) params.set('from', new Date(fromDate).toISOString())
-      if (toDate) params.set('to', new Date(toDate + 'T23:59:59').toISOString())
+      const range = dayRangeParams(fromDate, toDate)
+      if (range.from) params.set('from', range.from)
+      if (range.to) params.set('to', range.to)
       return apiFetch<EventsResponse>(`/api/v1/events?${params}`)
     },
   })
 
-  const { data: timeline } = useQuery<TimelineResponse>({
+  const { data: timeline, isError: timelineError } = useQuery<TimelineResponse>({
     queryKey: ['events-timeline', agentId, chartInterval],
     queryFn: () => {
-      const params = new URLSearchParams({ interval: chartInterval })
+      const params = new URLSearchParams({ interval: chartInterval, utc_offset_min: String(utcOffsetMin()) })
       if (agentId) params.set('agent_id', agentId)
       return apiFetch<TimelineResponse>(`/api/v1/events/timeline?${params}`)
     },
     staleTime: 60_000,
   })
+
+  // ヒートマップは直近 24 時間を 1 時間刻みで DB から集計した値で描く。
+  // 以前はライブで受け取った分だけを数えていたが、ライブの接続先
+  // （`/api/v1/stream`。2026-11-25 に消した）はイベントを流していなかったので、
+  // 開始しても Process 等の行は埋まらず、開始前は常に空だった。
+  // queryKey をタイムラインの 1h と揃えてあるので、1h 表示中は同じ取得を共有する。
+  const { data: heatmapTimeline, isError: heatmapError } = useQuery<TimelineResponse>({
+    queryKey: ['events-timeline', agentId, '1h'],
+    queryFn: () => {
+      const params = new URLSearchParams({ interval: '1h', utc_offset_min: String(utcOffsetMin()) })
+      if (agentId) params.set('agent_id', agentId)
+      return apiFetch<TimelineResponse>(`/api/v1/events/timeline?${params}`)
+    },
+    staleTime: 60_000,
+  })
+
+  const heatmapCells = useMemo<HeatmapCell[]>(() => {
+    const map = new Map<string, number>()
+    for (const row of heatmapTimeline?.data ?? []) {
+      const hour = new Date(row.bucket).getHours()
+      const key = `${row.event_type}|${hour}`
+      map.set(key, (map.get(key) ?? 0) + row.count)
+    }
+    const result: HeatmapCell[] = []
+    for (const type of HEATMAP_TYPE_KEYS) {
+      for (let h = 0; h < 24; h++) {
+        result.push({ type, hour: h, count: map.get(`${type}|${h}`) ?? 0 })
+      }
+    }
+    return result
+  }, [heatmapTimeline])
 
   // Pivot {bucket, count, event_type}[] → [{bucket, process:N, network:M, ...}]
   const chartData = useMemo(() => {
@@ -519,8 +607,9 @@ function EventsContent() {
 
   // Merge live events on top of fetched events
   const fetchedEvents = data?.data ?? []
+  // ライブで積んだ行は、一覧を取り直すと同じ行が下にも出るので id で重ねない。
   const events = liveEnabled && liveEvents.length > 0
-    ? [...liveEvents, ...fetchedEvents].slice(0, perPage * 2)
+    ? [...liveEvents, ...fetchedEvents.filter(e => !liveEvents.some(l => l.id === e.id))].slice(0, perPage * 2)
     : fetchedEvents
   const total  = data?.total ?? 0
 
@@ -651,6 +740,13 @@ function EventsContent() {
         </div>
       )}
 
+      {liveEnabled && liveGap && (
+        <div className="text-xs text-yellow-300 bg-yellow-900/20 border border-yellow-800/40 rounded-lg px-4 py-2">
+          5 秒間に {LIVE_PAGE_SIZE * LIVE_MAX_PAGES} 件を超えて届いたため、ライブの一覧と件数に取りこぼしがあり得ます。
+          すべて見るには一覧を検索してください。
+        </div>
+      )}
+
       {/* Query Builder */}
       <QueryBuilder onApply={kql => { setQbSearch(kql); setPage(1) }} />
 
@@ -674,18 +770,13 @@ function EventsContent() {
           <h2 className="text-sm font-medium text-[#8899aa]">
             イベントタイプ別ヒートマップ（時間帯別）
           </h2>
-          {liveEnabled && (
-            <span className="text-xs text-green-400 bg-green-900/20 px-2 py-0.5 rounded-sm font-mono">
-              ライブ更新中
-            </span>
-          )}
         </div>
         <EventHeatmap cells={heatmapCells} />
-        {!liveEnabled && liveEvents.length === 0 && (
-          <p className="text-xs text-[#5a6a7a] mt-2">
-            ライブモードを開始するとイベントデータがヒートマップに反映されます
-          </p>
-        )}
+        <p className="text-xs text-[#5a6a7a] mt-2">
+          {heatmapError
+            ? 'イベント件数を取得できませんでした'
+            : '直近 24 時間（時刻は端末のタイムゾーン）'}
+        </p>
       </div>
 
       {/* Timeline chart */}
@@ -714,7 +805,7 @@ function EventsContent() {
 
         {chartData.length === 0 ? (
           <div className="h-32 flex items-center justify-center text-[#5a6a7a] text-sm">
-            データなし
+            {timelineError ? 'イベント件数を取得できませんでした' : 'データなし'}
           </div>
         ) : (
           <ResponsiveContainer width="100%" height={140}>

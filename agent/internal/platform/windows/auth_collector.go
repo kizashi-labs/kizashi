@@ -4,6 +4,7 @@ package windows
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"syscall"
@@ -56,10 +57,6 @@ const (
 	// ERROR_INVALID_OPERATION appeared at 0 — and the A/B showed the sweep alone
 	// restores delivery. Recorded so the timeout is not "fixed" again.
 	evtNextTimeoutMS = 0
-
-	// authSubscribeReportEvery rate-limits the drain-failure log and drives the
-	// periodic "subscribed but delivering nothing" report.
-	authSubscribeReportEvery = 5 * time.Minute
 
 	// authSubscribeSweepEvery is how often the loop drains even without a signal,
 	// so a batch the auto-reset signal already consumed cannot be stranded.
@@ -165,9 +162,10 @@ func (c *WindowsAuthCollector) consumeSubscription(ctx context.Context, hSub uin
 	defer procEvtClose.Call(hSub)
 
 	handles := make([]uintptr, 32)
-	var delivered, renderFail, parseFail uint64
+	// 累計と期間の持ち方、報告の間隔、文面の決定はすべて authReporter 側
+	// (untagged) にある。ここに書くと Linux の CI から検査できない。
+	reporter := newAuthReporter(authReportSubscription, time.Now())
 	lastSweep := time.Now()
-	lastReport := time.Now()
 
 	for {
 		select {
@@ -190,7 +188,7 @@ func (c *WindowsAuthCollector) consumeSubscription(ctx context.Context, hSub uin
 		// makes the loop self-healing rather than dependent on a lucky signal.
 		if signaled || time.Since(lastSweep) >= authSubscribeSweepEvery {
 			lastSweep = time.Now()
-			c.drain(ctx, hSub, handles, out, &delivered, &renderFail, &parseFail)
+			reporter.add(c.drain(ctx, hSub, handles, out))
 		}
 
 		// A subscription that is up but has handed over nothing is precisely the
@@ -201,28 +199,23 @@ func (c *WindowsAuthCollector) consumeSubscription(ctx context.Context, hSub uin
 		// matters is at the OUTCOME level — a subscription that has been up for a
 		// full report interval and handed over nothing at all. That is the exact
 		// state this collector shipped in, and it is what must never be quiet again.
-		if time.Since(lastReport) >= authSubscribeReportEvery {
-			lastReport = time.Now()
-			switch {
-			case delivered == 0:
-				slog.Warn("認証イベントを購読中ですが、この間 1 件も配送されていません。"+
-					"Security ログに 4624/4625 が出ているか、監査ポリシ(Logon: Success and Failure)を確認してください。"+
-					"ブルートフォース検知(T1110)はこの入力が無ければ発火しません",
-					"経過", authSubscribeReportEvery.String(),
-					"レンダリング失敗", renderFail, "パース失敗", parseFail)
-			case renderFail > 0:
-				slog.Warn("認証イベントの購読で取りこぼしが発生しています",
-					"配送", delivered, "レンダリング失敗", renderFail, "パース失敗", parseFail)
-			}
+		//
+		// **どの文面を出すかは buildAuthReport が決める** (untagged なので Linux の
+		// CI で検査できる)。ここで分岐を書くと、文面の誤りが実機のログを人が
+		// 読むまで見えない——それが 2026-10-08 に起きたことである。
+		if rep := reporter.due(time.Now()); rep.Warn {
+			slog.Warn(rep.Msg, rep.Attrs...)
 		}
 	}
 }
 
-// drain pulls every currently-available event out of the subscription.
+// drain pulls every currently-available event out of the subscription and
+// returns what became of them.
 func (c *WindowsAuthCollector) drain(
 	ctx context.Context, hSub uintptr, handles []uintptr,
-	out chan<- collector.AuthEvent, delivered, renderFail, parseFail *uint64,
-) {
+	out chan<- collector.AuthEvent,
+) authDrainCounts {
+	var n authDrainCounts
 	for {
 		var returned uint32
 		// EvtNext returns FALSE both for ERROR_NO_MORE_ITEMS (the batch is genuinely
@@ -241,30 +234,38 @@ func (c *WindowsAuthCollector) drain(
 		)
 		if ret == 0 {
 			c.logDrainStop(callErr)
-			return
+			return n
 		}
+		n.received += uint64(returned)
 		for i := uint32(0); i < returned; i++ {
 			h := handles[i]
 			xmlStr, err := evtRenderXML(h)
 			procEvtClose.Call(h)
 			if err != nil {
-				*renderFail++
+				n.renderFail++
 				c.logOnce("evtRender", err)
 				continue
 			}
 			evt, err := parseAuthEvent(xmlStr)
 			if err != nil {
-				// Not every miss is a defect: 4624/4634 for SYSTEM and the other
-				// service accounts are skipped on purpose (parseAuthEvent), and an
-				// event ID outside our five is filtered too. Counted, not logged.
-				*parseFail++
+				// **意図的な除外と実装の欠陥を同じ数字にしてはならない。**
+				// 4624/4634/4672 の SYSTEM ログオンや Kerberoasting に当たらない
+				// 4769 は設計どおり捨てている。それを「パース失敗」と数えていた
+				// ため、読んだ側が実装の欠陥を疑った (2026-10-08, ENDPOINT-01)。
+				if errors.Is(err, errAuthEventFiltered) {
+					n.filtered++
+					continue
+				}
+				// XML として壊れていた。こちらは本当の欠陥なので 1 行出す。
+				n.parseFail++
+				c.logOnce("parseAuthEvent", err)
 				continue
 			}
 			select {
 			case out <- evt:
-				*delivered++
+				n.delivered++
 			case <-ctx.Done():
-				return
+				return n
 			}
 		}
 	}
@@ -312,6 +313,15 @@ func (c *WindowsAuthCollector) Stop() error {
 	return nil
 }
 
+// run is the DEFAULT collection path: etwEnabled() is opt-in via EDR_AGENT_ETW
+// and ships false, so this — not the subscription — is what the fleet runs.
+//
+// It had no periodic report at all. Only an EvtQuery *error* said anything
+// (logQueryFailure); a query that succeeded and returned nothing was
+// indistinguishable from a healthy quiet host, forever. That is the exact shape
+// of the 2026-07-26 incident (24 hours, zero auth events, T1110 with no input),
+// and in the 2026-10-08 fleet measurement it is why ENDPOINT-02 showed no warning
+// while ENDPOINT-01 did: the quiet machine was on this path, which does not speak.
 func (c *WindowsAuthCollector) run(ctx context.Context, out chan<- collector.AuthEvent) {
 	// Capture events from the past minute on startup, then track last-seen time.
 	lastSeen := time.Now().Add(-60 * time.Second)
@@ -319,48 +329,99 @@ func (c *WindowsAuthCollector) run(ctx context.Context, out chan<- collector.Aut
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 
+	reporter := newAuthReporter(authReportPolling, time.Now())
+
+	// 送信済みの EventRecordID。**これが無いと同じイベントを永久に送り続ける。**
+	// 窓は時刻 lastSeen のイベントを毎回ふたたび含むため (auth_dedup.go に
+	// 仕組みと実測)、重複排除は窓の調整ではなく記録番号で行う。
+	seen := newAuthSeen()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			events, err := c.queryAuthEvents(lastSeen)
-			if err != nil {
-				// NEVER skip quietly. This used to `continue` with no log line, and a
-				// malformed time predicate in the query made every poll fail — the agent
-				// shipped ZERO auth events for the product's lifetime with nothing to
-				// show for it, leaving T1110 brute-force detection with no input at all.
-				// A collector that cannot read its source must say so.
-				c.logQueryFailure(err)
-				continue
+			pass, next, alive := c.pollOnce(ctx, lastSeen, seen, out)
+			lastSeen = next
+			reporter.add(pass)
+			if !alive {
+				return
 			}
-			c.failures = 0
-			for _, evt := range events {
-				if evt.Timestamp.After(lastSeen) {
-					lastSeen = evt.Timestamp
-				}
-				select {
-				case out <- evt:
-				case <-ctx.Done():
-					return
-				}
+			if rep := reporter.due(time.Now()); rep.Warn {
+				slog.Warn(rep.Msg, rep.Attrs...)
 			}
 		}
 	}
 }
 
-func (c *WindowsAuthCollector) queryAuthEvents(since time.Time) ([]collector.AuthEvent, error) {
+// pollOnce runs one 10s poll. It returns what became of the events, the new
+// last-seen watermark, and false if ctx was cancelled mid-delivery.
+func (c *WindowsAuthCollector) pollOnce(
+	ctx context.Context, lastSeen time.Time, seen *authSeen, out chan<- collector.AuthEvent,
+) (authDrainCounts, time.Time, bool) {
+	records, n, err := c.queryAuthEvents(lastSeen)
+	if err != nil {
+		// NEVER skip quietly. This used to `continue` with no log line, and a
+		// malformed time predicate in the query made every poll fail — the agent
+		// shipped ZERO auth events for the product's lifetime with nothing to
+		// show for it, leaving T1110 brute-force detection with no input at all.
+		// A collector that cannot read its source must say so.
+		c.logQueryFailure(err)
+		return n, lastSeen, true
+	}
+	c.failures = 0
+	now := time.Now()
+	seen.prune(now)
+	for _, rec := range records {
+		if rec.evt.Timestamp.After(lastSeen) {
+			lastSeen = rec.evt.Timestamp
+		}
+		// 送ったものは二度送らない。lastSeen を進めるのは上で済ませて
+		// あるので、ここで飛ばしても取りこぼしにはならない。
+		//
+		// **飛ばした分は duplicate に数える。** 数えないと、窓が同じイベントを
+		// 掴み直しただけの端末で「取得 N / 配送 0」となり、内訳のどこにも N が
+		// 出てこない——この collector の警告が読む人を誤らせていた形そのもの
+		// である (auth_report.go の errAuthEventFiltered の経緯)。
+		if !seen.shouldDeliver(rec.recordID, rec.hasRecordID, now) {
+			n.duplicate++
+			continue
+		}
+		select {
+		case out <- rec.evt:
+			n.delivered++
+		case <-ctx.Done():
+			return n, lastSeen, false
+		}
+	}
+	return n, lastSeen, true
+}
+
+// authRecord は 1 件のイベントと、その Security ログ上の記録番号。
+// 記録番号は重複排除にしか使わないので、サーバへ送る AuthEvent には載せない。
+type authRecord struct {
+	evt         collector.AuthEvent
+	recordID    uint64
+	hasRecordID bool
+}
+
+// queryAuthEvents reads one window out of the Security channel. The counts come
+// back alongside the records: render and parse outcomes used to be dropped with a
+// bare `continue`, so the polling path could not tell "nothing happened" from
+// "everything was lost on the way out".
+func (c *WindowsAuthCollector) queryAuthEvents(since time.Time) ([]authRecord, authDrainCounts, error) {
+	var n authDrainCounts
 	// Window back to `since`, plus a margin for poll jitter and clock skew.
 	// Windows only supports timediff() for time filtering — see buildAuthQuery.
 	query := buildAuthQuery(time.Since(since).Milliseconds() + 2000)
 
 	channelPtr, err := winsys.UTF16PtrFromString("Security")
 	if err != nil {
-		return nil, err
+		return nil, n, err
 	}
 	queryPtr, err := winsys.UTF16PtrFromString(query)
 	if err != nil {
-		return nil, err
+		return nil, n, err
 	}
 
 	hQuery, _, callErr := procEvtQuery.Call(
@@ -370,16 +431,19 @@ func (c *WindowsAuthCollector) queryAuthEvents(since time.Time) ([]collector.Aut
 		evtQueryChannelPath,
 	)
 	if hQuery == 0 {
-		return nil, fmt.Errorf("EvtQuery failed: %w", callErr)
+		return nil, n, fmt.Errorf("EvtQuery failed: %w", callErr)
 	}
 	defer procEvtClose.Call(hQuery)
 
-	var results []collector.AuthEvent
+	var results []authRecord
 	handles := make([]uintptr, 32)
 
 	for {
 		var returned uint32
-		ret, _, _ := procEvtNext.Call(
+		// Zero the thread's last error first, for the same reason drain() does:
+		// otherwise logDrainStop would report whatever the previous call left.
+		procSetLastError.Call(0)
+		ret, _, callErr := procEvtNext.Call(
 			hQuery,
 			uintptr(len(handles)),
 			uintptr(unsafe.Pointer(&handles[0])),
@@ -388,25 +452,41 @@ func (c *WindowsAuthCollector) queryAuthEvents(since time.Time) ([]collector.Aut
 			uintptr(unsafe.Pointer(&returned)),
 		)
 		if ret == 0 {
-			break // ERROR_NO_MORE_ITEMS or error
+			// ERROR_NO_MORE_ITEMS is the normal exit and stays silent; a real
+			// failure here truncates the window, so it must not look the same.
+			c.logDrainStop(callErr)
+			break
 		}
 
+		n.received += uint64(returned)
 		for i := uint32(0); i < returned; i++ {
 			h := handles[i]
 			xmlStr, err := evtRenderXML(h)
 			procEvtClose.Call(h)
 			if err != nil {
+				n.renderFail++
+				c.logOnce("evtRender", err)
 				continue
 			}
-			evt, err := parseAuthEvent(xmlStr)
+			evt, recordID, err := parseAuthEventRecord(xmlStr)
 			if err != nil {
+				// 購読側と同じ理由で、意図的な除外と実装の欠陥を同じ数字に
+				// 入れてはならない (auth_parse.go の errAuthEventFiltered)。
+				if errors.Is(err, errAuthEventFiltered) {
+					n.filtered++
+					continue
+				}
+				n.parseFail++
+				c.logOnce("parseAuthEvent", err)
 				continue
 			}
-			results = append(results, evt)
+			results = append(results, authRecord{
+				evt: evt, recordID: recordID, hasRecordID: recordID != 0,
+			})
 		}
 	}
 
-	return results, nil
+	return results, n, nil
 }
 
 // evtRenderXML renders a Windows event handle as an XML string.

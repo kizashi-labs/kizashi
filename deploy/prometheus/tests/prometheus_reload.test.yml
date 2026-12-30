@@ -1,0 +1,223 @@
+# edr_prom_reload の 6 本の検査（EDRPrometheusConfigStale / NeedsRestart /
+# ReloadFailing / ReloadStale / ReloadStoodDown / ReloadMetricsMissing）。
+#
+# **鳴る側と鳴らない側の両方**を固定する。閾値だけ書いた試験は、式を
+# 「常に真」に壊しても緑のままになる。
+#
+# 背景 (2026-12-09): #2347 で足した警報 EDRImagePruneUntracked は、ファイルは
+# 置かれ promtool も通っていたのに、**Prometheus が 14 時間読み直さなかった**ので
+# 存在しなかった。その間 EDRDeployedStateDrift は 12-03 から firing し続けていて、
+# 新しい問題が加わっても値が動かなかった（ラベルが check だけで、同じ check の中の
+# 入れ替わりを区別できない）。この 4 本は**その問題だけ**を見るので値が動く。
+#
+# ★**発火を期待する試験では interval を 1m にすること。** サンプルの間隔を 5 分より
+# 広げると系列が失効して途切れ、`for:` の計時がそのたびにリセットされるので、
+# **閾値を超えていても永久に鳴らない**（2026-11-23 に build_cache 側で 2 件空振りした）。
+# for: 2h の ConfigStale だけ 4m にしてサンプル数を抑えている —— 失効幅 5m の内側なら
+# 計時は途切れない。**5m 以上に広げないこと。**
+#
+# ★**ConfigStale の境目は「毎時の観測 1 回では鳴らない」を押さえる。** タイマーは
+# 毎時 :33 ＋ 最大 4 分の散らしなので、観測の間隔は最大 1 時間 4 分。1 回の観測
+# （= 1 時間 4 分）では for: 2h を満たさず、2 回続いて初めて鳴る。
+rule_files:
+  - ../rules/edr-infra-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ── ConfigStale: 読み直せている（needed=0）→ 鳴らない ──
+  - interval: 4m
+    input_series:
+      - series: 'kizashi_prom_reload_needed{job="node", instance="node-exporter:9100"}'
+        values: '0x100'
+    alert_rule_test:
+      - eval_time: 5h
+        alertname: EDRPrometheusConfigStale
+        exp_alerts: []
+
+  # ── ConfigStale: 毎時の観測 1 回ぶん（1 時間 4 分）では鳴らない ──
+  - interval: 4m
+    input_series:
+      - series: 'kizashi_prom_reload_needed{job="node", instance="node-exporter:9100"}'
+        values: '1x100'
+    alert_rule_test:
+      - eval_time: 1h4m
+        alertname: EDRPrometheusConfigStale
+        exp_alerts: []
+
+  # ── ConfigStale: 2 時間を超えて続けば鳴る ──
+  - interval: 4m
+    input_series:
+      - series: 'kizashi_prom_reload_needed{job="node", instance="node-exporter:9100"}'
+        values: '1x100'
+    alert_rule_test:
+      - eval_time: 2h30m
+        alertname: EDRPrometheusConfigStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "Prometheus が、置かれている設定を読んでいません"
+              description: >-
+                ホストの prometheus.yml か警報ルールが、Prometheus の最後の読み込みより 新しい状態が 2 時間以上続いています。**この間、新しく置いた警報は 存在しません**（/api/v1/rules に出てきません）。 毎時の edr-prometheus-reload.timer が打つはずなので、打てていません。 `systemctl status edr-prometheus-reload.timer` と `journalctl -u edr-prometheus-reload -n 50`、手で測るなら `scripts/prometheus-reload.sh check`。
+
+  # ── NeedsRestart: reload で直る形（restart_required=0）→ 鳴らない ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_prom_reload_restart_required{job="node", instance="node-exporter:9100"}'
+        values: '0x120'
+    alert_rule_test:
+      - eval_time: 1h
+        alertname: EDRPrometheusNeedsRestart
+        exp_alerts: []
+
+  # ── NeedsRestart: 中身が違う（reload では直らない）→ 30 分で鳴る ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_prom_reload_restart_required{job="node", instance="node-exporter:9100"}'
+        values: '1x120'
+    alert_rule_test:
+      - eval_time: 29m
+        alertname: EDRPrometheusNeedsRestart
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: EDRPrometheusNeedsRestart
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "Prometheus の中の設定がホストと違います（再起動が要ります）"
+              description: >-
+                コンテナの中から見える prometheus.yml か警報ルールが、ホストのファイルと 違います。ファイル単体の bind mount が古い inode を掴んでいる形なので、 **読み直しでは直りません**。道具は打たずに止まっています。 `edr-change run --by <名前> --service prometheus --why '<理由>' -- docker restart edr-prometheus` で作り直してください。
+
+  # ── ReloadFailing: 読み込みが通っている → 鳴らない ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_prom_reload_failed{job="node", instance="node-exporter:9100"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: EDRPrometheusReloadFailing
+        exp_alerts: []
+
+  # ── ReloadFailing: 設定が壊れている → 15 分で鳴る ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_prom_reload_failed{job="node", instance="node-exporter:9100"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: EDRPrometheusReloadFailing
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EDRPrometheusReloadFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "Prometheus の設定の読み込みが失敗しています"
+              description: >-
+                直近の読み込みが失敗しているか、打った読み直しが据わりませんでした。 Prometheus は**古い設定のまま動いています**（止まってはいないので healthy に見えます）。`docker logs edr-prometheus` で理由を見てください。 promtool が通っていても、コンテナの中のファイルが別物なら落ちます。
+
+  # ── ReloadStale: 毎時走っている（遅れが 1 時間で一定）→ 鳴らない ──
+  # 値を「1 時間前」から 1 分ずつ進めるので time() - 値 は 1 時間のまま。
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_prom_reload_last_run_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '-3600+60x400'
+    alert_rule_test:
+      - eval_time: 6h
+        alertname: EDRPrometheusReloadStale
+        exp_alerts: []
+
+  # ── ReloadStale: タイマーが止まった（時刻が進まない）→ 3 時間を超えて 15 分で鳴る ──
+  # ★**指標は消えない**（textfile がディスクに残り、node-exporter が同じ値を出し
+  # 続ける）ので MetricsMissing では捕まらない。ここが Codex の指摘の芯。
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_prom_reload_last_run_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '-10800x90'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: EDRPrometheusReloadStale
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: EDRPrometheusReloadStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "Prometheus の読み直しが 3 時間以上走っていません"
+              description: >-
+                毎時書くはずの /var/lib/edr-drift/edr_prom_reload.prom が 3h 25m 0s 更新されていません。**指標は残るので EDRPrometheusConfigStale は鳴りません** —— 止まった時点の値を 出し続けるだけです。この間に置いた警報ルールは読み込まれません。 `systemctl status edr-prometheus-reload.timer edr-prometheus-reload.service` と `journalctl -u edr-prometheus-reload -n 50` を見てください。
+
+  # ── StoodDown: 見送っていない → 鳴らない ──
+  - interval: 4m
+    input_series:
+      - series: 'kizashi_prom_reload_skipped{job="node", instance="node-exporter:9100"}'
+        values: '0x200'
+    alert_rule_test:
+      - eval_time: 9h
+        alertname: EDRPrometheusReloadStoodDown
+        exp_alerts: []
+
+  # ── StoodDown: 印が居座って 6 時間以上見送り続け → 鳴る ──
+  # ★同時に ConfigStale も鳴る形にしてある（見送るのは打つ操作だけで、measure した
+  # needed はそのまま出すので）。ここでは skipped だけを置いて、こちらが
+  # 「なぜ打てていないか」を言う担当であることを押さえる。
+  - interval: 4m
+    input_series:
+      - series: 'kizashi_prom_reload_skipped{job="node", instance="node-exporter:9100"}'
+        values: '1x200'
+    alert_rule_test:
+      - eval_time: 5h
+        alertname: EDRPrometheusReloadStoodDown
+        exp_alerts: []
+      - eval_time: 6h30m
+        alertname: EDRPrometheusReloadStoodDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "実機確認の印があるため、読み直しを見送り続けています"
+              description: >-
+                6 時間以上、毎時の走行が .verify-in-progress を見て見送っています。 本当に確認中ならそのままで構いませんが、**置き忘れなら印を外して ください**（持ち主が消えた印は実際に起きています）。 `scripts/verify-ec2.sh --script scripts/verify-marker.sh show` で 持ち主と期限を見て、期限切れなら expire。
+
+  # ── MetricsMissing: 取れている → 鳴らない ──
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_prom_reload_last_run_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '1000x120'
+    alert_rule_test:
+      - eval_time: 1h
+        alertname: EDRPrometheusReloadMetricsMissing
+        exp_alerts: []
+
+  # ── MetricsMissing: 途中で系列が消えた → 15 分で鳴る ──
+  # 30 分ぶん出してから止める（max_over_time[30d] が覚えている）。
+  - interval: 1m
+    input_series:
+      - series: 'kizashi_prom_reload_last_run_timestamp_seconds{job="node", instance="node-exporter:9100"}'
+        values: '1000x30'
+    alert_rule_test:
+      - eval_time: 55m
+        alertname: EDRPrometheusReloadMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: node-exporter:9100
+            exp_annotations:
+              summary: "Prometheus の読み直しの指標が取れなくなりました"
+              description: >-
+                以前は取れていた kizashi_prom_reload_* が今は取れていません。この間、 EDRPrometheusConfigStale も EDRPrometheusNeedsRestart も**鳴りません**。 /var/lib/edr-drift/edr_prom_reload.prom があるか、node-exporter の node_textfile_scrape_error を見てください。 意図して外したなら、この警報は 30 日で消えます。

@@ -1,5 +1,8 @@
-# Stage 1: Build
-FROM golang:1.26.6-alpine AS builder
+# エージェントのバイナリを組み立てるだけの Dockerfile。`deploy.sh --build-agent` が
+# `--target builder` で焼き、/out から取り出す。
+#
+# コンテナで動かすためのイメージではない。コンテナ版のエージェントは提供していない。
+FROM golang:1.27.5-alpine AS builder
 
 WORKDIR /build
 
@@ -27,23 +30,3 @@ RUN CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 \
     go build -ldflags="-s -w -X main.version=${AGENT_VERSION}" -o /out/edr-agent.exe   ./cmd/agent && \
     CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
     go build -ldflags="-s -w"                                  -o /out/edr-watchdog.exe ./cmd/watchdog
-
-# Stage 2: Minimal runtime image
-FROM alpine:3.20
-
-RUN apk add --no-cache ca-certificates tzdata && \
-    addgroup -S edr && adduser -S -G edr edr
-
-# Binaries
-COPY --from=builder /out/edr-agent    /usr/local/bin/edr-agent
-COPY --from=builder /out/edr-watchdog /usr/local/bin/edr-watchdog
-
-# Directories
-RUN mkdir -p /etc/edr /var/log/edr /var/quarantine/edr /var/lib/edr-agent/buffer && \
-    chown -R edr:edr /var/log/edr /var/quarantine/edr /var/lib/edr-agent
-
-# Enrollment entrypoint: reads EDR_SERVER_URL and EDR_ENROLLMENT_TOKEN from environment
-COPY agent/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-RUN chmod +x /usr/local/bin/docker-entrypoint.sh
-
-ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]

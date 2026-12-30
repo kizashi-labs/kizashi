@@ -105,3 +105,57 @@ func TestServiceSuffixMatchingIsSpecific(t *testing.T) {
 		t.Errorf("無関係な名前にサービスサフィックスを適用した: %v", got)
 	}
 }
+
+// A bucket named after the AWS account ("<words>-<12-digit account id>") is words
+// and a number, not an encoded chunk. It fired sev 7 on the server and on the
+// Windows measurement endpoint each time the CI live measurement used S3
+// (2026-11-03). Encoded chunks dressed with hyphens must still score.
+func TestAnalyzeDNSQueryAccountNamedBucket(t *testing.T) {
+	for _, q := range []string{
+		"edr-ci-transfer-123456789012.s3.ap-northeast-1.amazonaws.com",
+		"terraform-state-123456789012-us-east-1.s3.us-east-1.amazonaws.com",
+	} {
+		if v := AnalyzeDNSQuery(q); v.Suspicious {
+			t.Errorf("良性を検知した: %s (score=%d, %s)", q, v.Score, strings.Join(v.Reasons, ", "))
+		}
+	}
+	for _, q := range []string{
+		"nbswy3dp-eb2gqzls-muxa4tbm.orsxg5bn-nvxgo3df.t.evil.com",
+	} {
+		if v := AnalyzeDNSQuery(q); !v.Suspicious {
+			t.Errorf("悪性を見逃した: %s (score=%d, %s)", q, v.Score, strings.Join(v.Reasons, ", "))
+		}
+	}
+	if wordLikeLabels([]string{"nbswydpebgqzlsmuxa"}) {
+		t.Error("ハイフンの無い英字だけのラベルを語とみなした（数字を引かなかった base32 を見逃す）")
+	}
+}
+
+// 2026-12-26 に検証環境の 60 日分のアラートから取った名前（アカウント番号は置き換えた）。
+// 正規の名前は鳴らさず、同じ期間に流した検知試験の名前は鳴り続けること。
+func TestAnalyzeDNSQueryMeasuredNames(t *testing.T) {
+	for _, q := range []string{
+		"aws-cloudtrail-logs-123456789012-702e421a.s3.ap-northeast-1.amazonaws.com",
+		"msedge.b.tlu.dl.delivery.mp.microsoft.com",
+		"msedgeextensions.sf.tlu.dl.delivery.mp.microsoft.com",
+		"_ldap._tcp.dc._msdcs.WORKGROUP.ap-northeast-1.ec2-utilities.amazonaws.com",
+		"vs-exp-afd-prod-endpoint-e3b9a0c0h0e8d6fd.b02.azurefd.net",
+	} {
+		if v := AnalyzeDNSQuery(q); v.Suspicious {
+			t.Errorf("良性を検知した: %s (score=%d, %s)", q, v.Score, strings.Join(v.Reasons, ", "))
+		}
+	}
+	for _, q := range []string{
+		"5gmkar6ijwpeay2yjmawo5356h6w6ygzrmu7wi2wmgn5esmi.p428b.example.com",
+		"h66cblx32fvyubjjz4prq6xhvxryg2uiimllo4ybhy7vkwlg.p428.example.com",
+		"mzxw6ytboi2dmnbz.gu4tqojrgezdgnbv.gy3tmnzygq3tkmrt.ojsxg5dfmfzxi.qxzkvbnmrtwpl.com",
+		// 事業者の末尾に見せかけた別のドメイン
+		"mzxw6ytboi2dmnbz.gu4tqojrgezdgnbv.gy3tmnzygq3tkmrt.dl.delivery.mp.microsoft.com.evil.net",
+		// 既知の末尾の下でも、符号化した塊は鳴る
+		"mzxw6ytboi2dmnbzgu4tqojrgezdgnbvgy3tmnzygq3tkmrt.b02.azurefd.net",
+	} {
+		if v := AnalyzeDNSQuery(q); !v.Suspicious {
+			t.Errorf("悪性を見逃した: %s (score=%d, %s)", q, v.Score, strings.Join(v.Reasons, ", "))
+		}
+	}
+}

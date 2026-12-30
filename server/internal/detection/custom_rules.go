@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/edr-platform/server/internal/metrics"
+	"github.com/edr-platform/server/internal/store"
 	"log/slog"
 	"regexp"
 	"strconv"
@@ -40,7 +41,11 @@ type CustomRuleCondition struct {
 
 // CustomRule は評価に必要な形へ展開したルール。
 type CustomRule struct {
-	ID                string
+	ID string
+	// TenantID はルールの持ち主（custom_alert_rules.tenant_id、migration 609）。
+	// **そのテナントの端末のイベントにだけ当てる。** 以前は列が無く、どのテナントの
+	// 利用者が作ったルールも全テナントのイベントで発火していた（技術見直し B10）。
+	TenantID          string
 	Name              string
 	EventType         string // 空なら全イベント種別が対象
 	Conditions        []CustomRuleCondition
@@ -60,6 +65,19 @@ type CustomRule struct {
 type CustomRuleMatch struct {
 	Rule  CustomRule
 	Count int // 窓内の該当件数 (閾値に達した時点の値)
+
+	// pendingKey は、書けなかった一致を再配信まで保留するための鍵（ReleaseMatch）。
+	// 閾値 2 以上のルールで、イベントの鍵を渡して評価したときだけ埋まる。
+	pendingKey string
+}
+
+// pendingMatchTTL は、書けなかった一致を保留しておく時間。再配信の遅れ
+// （Nak の 15 秒＋60 秒、Ack の届かない場合の AckWait 60 秒）を十分に跨ぐ。
+const pendingMatchTTL = 10 * time.Minute
+
+type pendingMatch struct {
+	match CustomRuleMatch
+	until time.Time
 }
 
 // CustomRuleEvaluator はルール集合と、ルール×エージェントごとの
@@ -72,10 +90,15 @@ type CustomRuleEvaluator struct {
 	// 閾値 1 のルール (大半) では 1 件入って即座に消えるだけなので、
 	// メモリは実質的に「閾値 > 1 のルール × 監視対象エージェント」分。
 	hits map[string][]time.Time
+
+	// pending は書けなかった閾値の一致（ReleaseMatch）。鍵は
+	// "ruleID\x00agentID\x00イベントの鍵"。再配信された同じイベントが来たら、
+	// 窓を数え直さずにこの一致をそのまま返す。ルールの読み直しでは消さない。
+	pending map[string]pendingMatch
 }
 
 func NewCustomRuleEvaluator() *CustomRuleEvaluator {
-	return &CustomRuleEvaluator{hits: make(map[string][]time.Time)}
+	return &CustomRuleEvaluator{hits: make(map[string][]time.Time), pending: make(map[string]pendingMatch)}
 }
 
 // RuleCount は読み込み済みのルール数。
@@ -89,13 +112,19 @@ func (e *CustomRuleEvaluator) RuleCount() int {
 //
 // 失敗はエラーとして返す。ここを握りつぶすと「ルールを作ったのに鳴らない」が
 // 静かに再発する — この機能がずっと死んでいた原因がまさにそれだった。
+//
+// **全テナントを名乗って読む**（migration 609 で RLS が付いた）。名乗らない接続には
+// 1 行も見えず、ルールが黙って全部抜ける。呼び手（起動時・画面からの書き込み後の
+// 読み直し）が渡す ctx の名乗りに頼らず、ここで張る（取り消しは呼び手の ctx に従う）。
+// どのイベントにどのルールを当てるかは、評価のときに端末のテナントで選ぶ。
 func (e *CustomRuleEvaluator) LoadFromDB(ctx context.Context, pool *pgxpool.Pool) error {
 	if pool == nil {
 		return nil
 	}
+	ctx = store.WithSystemAccess(ctx)
 
 	rows, err := pool.Query(ctx, `
-		SELECT id, name, COALESCE(event_type,''), conditions,
+		SELECT id, tenant_id::text, name, COALESCE(event_type,''), conditions,
 		       threshold_count, time_window_seconds, severity,
 		       alert_title, COALESCE(alert_description,''),
 		       COALESCE(mitre_tags, '{}')
@@ -113,7 +142,7 @@ func (e *CustomRuleEvaluator) LoadFromDB(ctx context.Context, pool *pgxpool.Pool
 			r        CustomRule
 			condJSON []byte
 		)
-		if err := rows.Scan(&r.ID, &r.Name, &r.EventType, &condJSON,
+		if err := rows.Scan(&r.ID, &r.TenantID, &r.Name, &r.EventType, &condJSON,
 			&r.ThresholdCount, &r.TimeWindowSeconds, &r.Severity,
 			&r.AlertTitle, &r.AlertDescription, &r.MitreTags); err != nil {
 			slog.Warn("custom_rules: 行の読み取りに失敗しました", "error", err)
@@ -237,23 +266,44 @@ func compileRegexConditions(ruleName string, conds []CustomRuleCondition) map[in
 	return out
 }
 
-// EvaluateEvent はイベントを全ルールに当て、閾値に達したものを返す。
-func (e *CustomRuleEvaluator) EvaluateEvent(event map[string]interface{}) []CustomRuleMatch {
-	return e.evaluateAt(event, time.Now())
+// EvaluateEventForTenant はイベントを、端末のテナント（tenantID）のルールにだけ当て、
+// 閾値に達したものを返す。
+//
+// **テナントが空なら何も当てない。** ルールはどれもテナントのもの（共有のルールは
+// 無い）なので、端末のテナントが引けないイベントに当ててよいルールは無い。
+// 空を「全部」に倒すと、修正前と同じく他社のルールが鳴る。
+func (e *CustomRuleEvaluator) EvaluateEventForTenant(event map[string]interface{}, tenantID string) []CustomRuleMatch {
+	return e.evaluateAt(event, tenantID, time.Now())
 }
 
-// evaluateAt は時刻を注入できる評価本体 (窓の挙動をテストするため)。
-func (e *CustomRuleEvaluator) evaluateAt(event map[string]interface{}, now time.Time) []CustomRuleMatch {
+// EvaluateEventForTenantKeyed は EvaluateEventForTenant と同じだが、イベントを識別する鍵
+// （再配信で変わらないもの。AlertPipeline はメッセージ本文のハッシュを渡す）を
+// 受け取り、ReleaseMatch で保留した一致を再配信のときに返せるようにする。
+// 保留した一致もテナントで絞った後に引く（他社のルールの保留は返らない）。
+func (e *CustomRuleEvaluator) EvaluateEventForTenantKeyed(event map[string]interface{}, tenantID, eventKey string) []CustomRuleMatch {
+	return e.evaluateKeyedAt(event, tenantID, time.Now(), eventKey)
+}
+
+// evaluateAt は時刻を注入できる評価 (窓の挙動をテストするため)。イベントの鍵は持たない。
+func (e *CustomRuleEvaluator) evaluateAt(event map[string]interface{}, tenantID string, now time.Time) []CustomRuleMatch {
+	return e.evaluateKeyedAt(event, tenantID, now, "")
+}
+
+// evaluateKeyedAt は評価の本体。eventKey が空でなければ、保留した一致を返せる。
+func (e *CustomRuleEvaluator) evaluateKeyedAt(event map[string]interface{}, tenantID string, now time.Time, eventKey string) []CustomRuleMatch {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if len(e.rules) == 0 {
+	if len(e.rules) == 0 || tenantID == "" {
 		return nil
 	}
 	agentID, _ := event["agent_id"].(string)
 
 	var matches []CustomRuleMatch
 	for _, r := range e.rules {
+		if r.TenantID != tenantID {
+			continue
+		}
 		if !ruleMatchesEvent(r, event) {
 			continue
 		}
@@ -266,6 +316,20 @@ func (e *CustomRuleEvaluator) evaluateAt(event map[string]interface{}, now time.
 		}
 
 		key := r.ID + "\x00" + agentID
+		var pendingKey string
+		if eventKey != "" {
+			pendingKey = key + "\x00" + eventKey
+			// 書けなかった一致の再配信。窓には触れずに、そのときの一致を返す。
+			// 窓を数え直すと、保留の間に古い該当が窓から外れて閾値に届かない
+			// ことがある（ReleaseMatch の注記）。
+			if pm, ok := e.pending[pendingKey]; ok {
+				delete(e.pending, pendingKey)
+				if now.Before(pm.until) {
+					matches = append(matches, pm.match)
+					continue
+				}
+			}
+		}
 		window := time.Duration(r.TimeWindowSeconds) * time.Second
 		if window <= 0 {
 			window = 5 * time.Minute
@@ -282,13 +346,48 @@ func (e *CustomRuleEvaluator) evaluateAt(event map[string]interface{}, now time.
 		e.hits[key] = kept
 
 		if len(kept) >= r.ThresholdCount {
-			matches = append(matches, CustomRuleMatch{Rule: r, Count: len(kept)})
+			matches = append(matches, CustomRuleMatch{Rule: r, Count: len(kept), pendingKey: pendingKey})
 			// 発報したら窓をクリアする。残したままだと、閾値に達した後は
 			// 窓が空くまで 1 件ごとに鳴り続ける。
 			delete(e.hits, key)
 		}
 	}
 	return matches
+}
+
+// ReleaseMatch は、書けなかった閾値の一致を保留する。アラートを書けなかったときに呼ぶ。
+// 同じイベント（同じ鍵）が再配信されたら、evaluateAt は窓を数え直さずにこの一致を返す。
+//
+// ★**畳みの鍵を戻すだけでは足りない（2026-12-18 見直し A5、PR #2544 への指摘）。**
+// evaluateAt は閾値に達した時点で窓を消すので、INSERT が一時失敗して同じイベントが
+// 再配信されても、窓は 1 件から数え直しになって閾値に届かない。結果は「一致なし」で
+// Ack され、アラートは作られないまま消える。
+//
+// ★**消した窓を戻すだけでも足りない（同 PR への 2 つ目の指摘）。** 戻した時刻は
+// 再配信を待つ間（Nak の 15 秒・60 秒）も窓の時計で古くなる。閾値 2・窓 60 秒で
+// t=0 と t=59 が一致を作り、t=74 に再配信されると t=0 は窓から外れ、閾値に届かない。
+// だから一致そのものを、窓とは別に保留する。
+//
+// 窓は戻さない。保留した一致が返るので、戻すと同じ該当が次の一致にも数えられる。
+// 再配信されなかった（上限に達した）一致は pendingMatchTTL で捨てる。
+// 閾値 1 のルールは窓を持たず、再配信でそのまま一致するので保留しない。
+func (e *CustomRuleEvaluator) ReleaseMatch(m CustomRuleMatch) {
+	if m.pendingKey == "" {
+		return
+	}
+	now := time.Now()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	// 期限切れを掃除する（再配信されなかった一致が溜まり続けないように）。
+	for k, pm := range e.pending {
+		if !now.Before(pm.until) {
+			delete(e.pending, k)
+		}
+	}
+	if e.pending == nil {
+		e.pending = make(map[string]pendingMatch)
+	}
+	e.pending[m.pendingKey] = pendingMatch{match: m, until: now.Add(pendingMatchTTL)}
 }
 
 // ruleMatchesEvent は event_type と全条件 (AND) の一致を見る。

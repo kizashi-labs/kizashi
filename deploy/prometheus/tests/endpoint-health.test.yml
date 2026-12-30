@@ -1,0 +1,213 @@
+# 端末ごとの健全性ルール（edr-alerts.yml の edr_endpoint_health）の単体試験。
+#
+# 回し方: scripts/check-prometheus-rule-tests.sh（本番と同じ prom/prometheus:v2.52.0
+# の promtool を Docker で使う）。
+#
+# ALERTS 系列を promql_expr_test で問い合わせているのは、alert_rule_test が
+# **注釈の全文まで**照合するから。説明文を直すたびに試験が壊れる形は、
+# やがて試験ごと消される。ここで確かめたいのは「どの端末・どの種別で鳴るか」
+# なので、ラベルだけを見る。
+#
+# 時刻: promtool の time() は評価時刻の秒（30m なら 1800）。最終受信の系列を
+# '0+60x..' にすると、その時点の time() と同じ値＝いま受信した、になる。
+
+rule_files:
+  - ../rules/edr-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ── 1.4.20 の Windows: 端末はオンラインのまま、file だけが 0 件 ──────────
+  - name: file だけが止まった端末で EventTypeSilent が鳴り、他の種別は鳴らない
+    interval: 1m
+    input_series:
+      - series: 'edr_endpoint_last_seen_timestamp_seconds{job="edr-api",instance="api:8080",hostname="win-endpoint-01",os_type="windows",version="1.4.20",watchdog="true"}'
+        values: '0+60x240'
+      # 実測値（検証EC2 2026-09-29 09:00Z の窓）
+      - series: 'edr_endpoint_events_baseline_min{job="edr-api",instance="api:8080",hostname="win-endpoint-01",event_type="file"}'
+        values: '4886x240'
+      - series: 'edr_endpoint_events_recent{job="edr-api",instance="api:8080",hostname="win-endpoint-01",event_type="file"}'
+        values: '0x240'
+      - series: 'edr_endpoint_events_baseline_min{job="edr-api",instance="api:8080",hostname="win-endpoint-01",event_type="image_load"}'
+        values: '12229x240'
+      - series: 'edr_endpoint_events_recent{job="edr-api",instance="api:8080",hostname="win-endpoint-01",event_type="image_load"}'
+        values: '12976x240'
+      - series: 'edr_endpoint_events_baseline_min{job="edr-api",instance="api:8080",hostname="win-endpoint-01",event_type="process"}'
+        values: '335x240'
+      - series: 'edr_endpoint_events_recent{job="edr-api",instance="api:8080",hostname="win-endpoint-01",event_type="process"}'
+        values: '348x240'
+    promql_expr_test:
+      # for: 15m の間は pending（firing ではない）
+      - expr: 'ALERTS{alertname="EDREndpointEventTypeSilent",alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="EDREndpointEventTypeSilent",alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="EDREndpointEventTypeSilent",alertstate="firing",severity="warning",team="platform",job="edr-api",instance="api:8080",hostname="win-endpoint-01",event_type="file"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"EDREndpointEventTypeDropped|EDREndpointHeartbeatLost",alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # ── RHEL 機: ウォッチドッグ無しで更新後に終了し、端末ごと黙る ─────────
+  - name: 端末ごと黙ったら HeartbeatLost だけが鳴り、種別ごとの 0 件は鳴らない
+    interval: 1m
+    input_series:
+      # 10 分目（600 秒）で受信が止まる
+      - series: 'edr_endpoint_last_seen_timestamp_seconds{job="edr-api",instance="api:8080",hostname="ip-10-0-0-11",os_type="linux",version="1.4.20",watchdog="false"}'
+        values: '0+60x10 600x230'
+      - series: 'edr_endpoint_events_baseline_min{job="edr-api",instance="api:8080",hostname="ip-10-0-0-11",event_type="process_stats"}'
+        values: '360x240'
+      - series: 'edr_endpoint_events_recent{job="edr-api",instance="api:8080",hostname="ip-10-0-0-11",event_type="process_stats"}'
+        values: '0x240'
+      # 隣の端末は元気（巻き込まれて鳴らないこと）
+      - series: 'edr_endpoint_last_seen_timestamp_seconds{job="edr-api",instance="api:8080",hostname="ip-10-0-0-10",os_type="linux",version="1.4.20",watchdog="true"}'
+        values: '0+60x240'
+    promql_expr_test:
+      # 受信が止まって 10 分（=20m）+ for 5m で firing
+      - expr: 'ALERTS{alertname="EDREndpointHeartbeatLost",alertstate="firing"}'
+        eval_time: 22m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="EDREndpointHeartbeatLost",alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="EDREndpointHeartbeatLost",alertstate="firing",severity="warning",team="platform",hostname="ip-10-0-0-11",os_type="linux",version="1.4.20",watchdog="false"}'
+            value: 1
+      - expr: 'ALERTS{alertname="EDREndpointEventTypeSilent"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # ── 大きく減った（0 ではない） ────────────────────────────────────────
+  - name: 最小値の 1 割を割ったら Dropped、1 割以上や小さい種別は鳴らない
+    interval: 1m
+    input_series:
+      - series: 'edr_endpoint_last_seen_timestamp_seconds{job="edr-api",instance="api:8080",hostname="lin1",os_type="linux",version="1.4.20",watchdog="true"}'
+        values: '0+60x240'
+      - series: 'edr_endpoint_events_baseline_min{job="edr-api",instance="api:8080",hostname="lin1",event_type="network"}'
+        values: '4000x240'
+      - series: 'edr_endpoint_events_recent{job="edr-api",instance="api:8080",hostname="lin1",event_type="network"}'
+        values: '100x240'
+      # 12.5% — 1 割以上なので鳴らない
+      - series: 'edr_endpoint_events_baseline_min{job="edr-api",instance="api:8080",hostname="lin1",event_type="dns"}'
+        values: '4000x240'
+      - series: 'edr_endpoint_events_recent{job="edr-api",instance="api:8080",hostname="lin1",event_type="dns"}'
+        values: '500x240'
+      # 基準 118（< 300）— 小さい数の 1 割は偶然で割れるので対象外
+      - series: 'edr_endpoint_events_baseline_min{job="edr-api",instance="api:8080",hostname="lin1",event_type="auth"}'
+        values: '118x240'
+      - series: 'edr_endpoint_events_recent{job="edr-api",instance="api:8080",hostname="lin1",event_type="auth"}'
+        values: '5x240'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="EDREndpointEventTypeDropped",alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="EDREndpointEventTypeDropped",alertstate="firing",severity="warning",team="platform",job="edr-api",instance="api:8080",hostname="lin1",event_type="network"}'
+            value: 1
+      - expr: 'ALERTS{alertname="EDREndpointEventTypeSilent"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # ── 後退が続いて最小値が 0 に落ちても、黙って解けない ──────────────────
+  - name: 基準が後退後の日を取り込んで 0 になっても鳴り続け、回復したら解ける
+    interval: 1m
+    input_series:
+      - series: 'edr_endpoint_last_seen_timestamp_seconds{job="edr-api",instance="api:8080",hostname="stuck",os_type="windows",version="1.4.20",watchdog="true"}'
+        values: '0+60x300'
+      # 1 時間後に基準が 0 へ（後退した日が 7 日窓に入った）
+      - series: 'edr_endpoint_events_baseline_min{job="edr-api",instance="api:8080",hostname="stuck",event_type="file"}'
+        values: '4886x60 0x240'
+      - series: 'edr_endpoint_events_recent{job="edr-api",instance="api:8080",hostname="stuck",event_type="file"}'
+        values: '0x300'
+      - series: 'edr_endpoint_last_seen_timestamp_seconds{job="edr-api",instance="api:8080",hostname="fixed",os_type="windows",version="1.4.21",watchdog="true"}'
+        values: '0+60x300'
+      - series: 'edr_endpoint_events_baseline_min{job="edr-api",instance="api:8080",hostname="fixed",event_type="file"}'
+        values: '3908x300'
+      # 2 時間後に修正版で戻る
+      - series: 'edr_endpoint_events_recent{job="edr-api",instance="api:8080",hostname="fixed",event_type="file"}'
+        values: '0x120 3500x180'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="EDREndpointEventTypeSilent",alertstate="firing"}'
+        eval_time: 90m
+        exp_samples:
+          - labels: 'ALERTS{alertname="EDREndpointEventTypeSilent",alertstate="firing",severity="warning",team="platform",job="edr-api",instance="api:8080",hostname="fixed",event_type="file"}'
+            value: 1
+          - labels: 'ALERTS{alertname="EDREndpointEventTypeSilent",alertstate="firing",severity="warning",team="platform",job="edr-api",instance="api:8080",hostname="stuck",event_type="file"}'
+            value: 1
+      - expr: 'ALERTS{alertname="EDREndpointEventTypeSilent",alertstate="firing"}'
+        eval_time: 4h
+        exp_samples:
+          - labels: 'ALERTS{alertname="EDREndpointEventTypeSilent",alertstate="firing",severity="warning",team="platform",job="edr-api",instance="api:8080",hostname="stuck",event_type="file"}'
+            value: 1
+
+  # ── 材料が無い ────────────────────────────────────────────────────────
+  - name: 端末が居るのに材料が出ていなければ InputMissing が鳴る
+    interval: 1m
+    input_series:
+      - series: 'edr_active_agents{job="edr-api",instance="api:8080"}'
+        values: '4x120'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="EDREndpointHealthInputMissing",alertstate="firing"}'
+        eval_time: 40m
+        exp_samples:
+          - labels: 'ALERTS{alertname="EDREndpointHealthInputMissing",alertstate="firing",severity="warning",team="platform",job="edr-api"}'
+            value: 1
+
+  - name: 端末が 1 台も居ない新規の設置では InputMissing は鳴らない
+    interval: 1m
+    input_series:
+      - series: 'edr_active_agents{job="edr-api",instance="api:8080"}'
+        values: '0x120'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="EDREndpointHealthInputMissing"}'
+        eval_time: 40m
+        exp_samples: []
+
+  # ── 材料が古い（連続集計の refresh が止まった） ───────────────────────
+  - name: 窓の終わりが 4 時間より古くなったら InputStale が鳴る
+    interval: 1m
+    input_series:
+      - series: 'edr_endpoint_health_window_end_timestamp_seconds{job="edr-api",instance="api:8080",source="events_hourly"}'
+        values: '0x360'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="EDREndpointHealthInputStale",alertstate="firing"}'
+        eval_time: 3h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="EDREndpointHealthInputStale",alertstate="firing"}'
+        eval_time: 5h
+        exp_samples:
+          - labels: 'ALERTS{alertname="EDREndpointHealthInputStale",alertstate="firing",severity="warning",team="platform",job="edr-api",instance="api:8080",source="events_hourly"}'
+            value: 1
+
+  # ── 健全なら何も鳴らない ──────────────────────────────────────────────
+  - name: 全部が普段どおりなら edr_endpoint_health は 1 本も鳴らない
+    interval: 1m
+    input_series:
+      - series: 'edr_active_agents{job="edr-api",instance="api:8080"}'
+        values: '2x360'
+      # 普段の遅れ（2 時間）のまま進む窓
+      - series: 'edr_endpoint_health_window_end_timestamp_seconds{job="edr-api",instance="api:8080",source="events_hourly"}'
+        values: '-7200+60x360'
+      - series: 'edr_endpoint_last_seen_timestamp_seconds{job="edr-api",instance="api:8080",hostname="win1",os_type="windows",version="1.4.21",watchdog="true"}'
+        values: '0+60x360'
+      - series: 'edr_endpoint_last_seen_timestamp_seconds{job="edr-api",instance="api:8080",hostname="lin1",os_type="linux",version="1.4.21",watchdog="true"}'
+        values: '0+60x360'
+      - series: 'edr_endpoint_events_baseline_min{job="edr-api",instance="api:8080",hostname="win1",event_type="file"}'
+        values: '3908x360'
+      - series: 'edr_endpoint_events_recent{job="edr-api",instance="api:8080",hostname="win1",event_type="file"}'
+        values: '4100x360'
+      # 基準 0 の種別が 0 件でも鳴らない（活動で動く種別）
+      - series: 'edr_endpoint_events_baseline_min{job="edr-api",instance="api:8080",hostname="lin1",event_type="auth"}'
+        values: '0x360'
+      - series: 'edr_endpoint_events_recent{job="edr-api",instance="api:8080",hostname="lin1",event_type="auth"}'
+        values: '0x360'
+      # 基準が 3 日に満たず出ていない種別（recent だけある）も鳴らない
+      - series: 'edr_endpoint_events_recent{job="edr-api",instance="api:8080",hostname="lin1",event_type="file"}'
+        values: '0x360'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"EDREndpoint.*"}'
+        eval_time: 1h
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"EDREndpoint.*"}'
+        eval_time: 6h
+        exp_samples: []

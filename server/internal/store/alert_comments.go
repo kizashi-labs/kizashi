@@ -71,10 +71,13 @@ func (s *AlertCommentStore) Add(ctx context.Context, alertID, authorID, authorNa
 }
 
 // Delete removes a comment by ID. Admins may delete any comment; others only their own.
-func (s *AlertCommentStore) Delete(ctx context.Context, commentID, requesterID string, isAdmin bool) error {
+//
+// コメントは alertID のものに限る（URL のアラートと違うコメントは not found）。
+// アラート自体が呼び出し元のテナントのものかは、呼び出し側が AlertInTenant で確かめる。
+func (s *AlertCommentStore) Delete(ctx context.Context, alertID, commentID, requesterID string, isAdmin bool) error {
 	var authorID string
 	err := s.pool.QueryRow(ctx,
-		`SELECT author_id FROM alert_comments WHERE id=$1`, commentID,
+		`SELECT COALESCE(author_id::text, '') FROM alert_comments WHERE id::text=$1 AND alert_id::text=$2`, commentID, alertID,
 	).Scan(&authorID)
 	if err != nil {
 		return fmt.Errorf("alert comment not found")
@@ -82,6 +85,6 @@ func (s *AlertCommentStore) Delete(ctx context.Context, commentID, requesterID s
 	if !isAdmin && authorID != requesterID {
 		return fmt.Errorf("forbidden: not the author")
 	}
-	_, err = s.pool.Exec(ctx, `DELETE FROM alert_comments WHERE id=$1`, commentID)
+	_, err = s.pool.Exec(ctx, `DELETE FROM alert_comments WHERE id::text=$1 AND alert_id::text=$2`, commentID, alertID)
 	return err
 }

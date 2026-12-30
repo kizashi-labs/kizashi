@@ -10,6 +10,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
+
+	"github.com/edr-platform/server/internal/notification"
 )
 
 // MDMCredentialExpiryChecker raises alerts when MDM integration credentials
@@ -23,6 +25,17 @@ import (
 type MDMCredentialExpiryChecker struct {
 	pool *pgxpool.Pool
 	nc   *nats.Conn
+	// notifier は通知チャンネル（台帳 P4-18）。nil なら通知しない。
+	notifier Notifier
+}
+
+// WithNotifier は作ったアラートの通知先を設定する（台帳 P4-18）。
+//
+// 期限切れ（深刻度 9）になると MDM 連携の同期が止まり、端末の姿勢が古いまま
+// 画面に残る。量は「統合ごと 24 時間に 1 件」（maybeCreateAlert の重複確認）。
+func (c *MDMCredentialExpiryChecker) WithNotifier(n Notifier) *MDMCredentialExpiryChecker {
+	c.notifier = n
+	return c
 }
 
 func NewMDMCredentialExpiryChecker(pool *pgxpool.Pool, nc *nats.Conn) *MDMCredentialExpiryChecker {
@@ -156,10 +169,15 @@ func (c *MDMCredentialExpiryChecker) maybeCreateAlert(
 	// the escape char matching the explicit ESCAPE clause below.
 	safeName := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(it.displayName)
 	var existing int
-	_ = c.pool.QueryRow(ctx, `
+	// 読めなかったときに 0 件（重複なし）と読むと、同じ通知をもう一度出す（P4-23）。
+	// 記録して今回は見送る。周期実行なので次の回で確かめ直す。
+	if err := c.pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM alerts
 		WHERE title LIKE $1 ESCAPE '\' AND created_at > NOW() - INTERVAL '24 hours'
-	`, fmt.Sprintf("%%%s%%", safeName)).Scan(&existing)
+	`, fmt.Sprintf("%%%s%%", safeName)).Scan(&existing); err != nil {
+		fail(ctx, err, "MDM 資格情報アラートの重複確認を読めません。今回は出さず、次の周期で確かめ直します", "integration", it.integType)
+		return
+	}
 
 	if existing > 0 {
 		slog.Debug("MDM資格情報アラートは重複のためスキップします", "integration", it.integType)
@@ -173,8 +191,8 @@ func (c *MDMCredentialExpiryChecker) maybeCreateAlert(
 
 	var alertID string
 	err := c.pool.QueryRow(ctx, `
-		INSERT INTO alerts (title, description, severity, status)
-		VALUES ($1, $2, $3, 'open')
+		INSERT INTO alerts (rule_key, title, description, severity, status, source)
+		VALUES ('detector:mdm_credential_expiry', $1, $2, $3, 'open', 'mdm_credential_expiry')
 		RETURNING id::text
 	`, title, description, severity).Scan(&alertID)
 	if err != nil {
@@ -188,6 +206,13 @@ func (c *MDMCredentialExpiryChecker) maybeCreateAlert(
 		"days_left", daysLeft,
 		"severity", severity,
 	)
+	sendAlertNotification(c.notifier, "MDMCredentialExpiryChecker", &notification.AlertNotification{
+		AlertID:  alertID,
+		Title:    title,
+		Severity: severity,
+		RuleName: "MDM 資格情報の有効期限",
+		Summary:  description,
+	})
 
 	if c.nc != nil {
 		payload, _ := json.Marshal(map[string]any{

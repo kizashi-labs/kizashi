@@ -1,0 +1,111 @@
+# EDRAgentVariantContentWeak の単体検査。
+#
+# **実データでは検証できません。** 2026-10-28 に実測した状態（`-ebpf` が
+# 2 か月、通常版とバイト単位で同一のまま配られていた）では、**系列そのものが
+# 存在しませんでした** —— 指標を足したのがこの変更だからです。実機に当てて
+# 「鳴らない」ことを確かめても、「正しく黙っている」と「材料が無くて
+# 黙っている」は同じ形をします。
+#
+# なので材料を合成して 4 つを固定します。1 つだけだと expr を `vector(1)` や
+# `vector(0)` に潰しても緑のままです:
+#
+#   1. ok なら鳴らない
+#   2. **absent では鳴らない**（配っていない変種があるのは普通）
+#   3. weak が 1 時間続いたら鳴る
+#   4. 置き直して直ったら止まる
+rule_files:
+  - ../rules/edr-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ── 強制版が載っている（健全） ──────────────────────────────────────
+  - interval: 1m
+    name: "ok なら鳴らない"
+    input_series:
+      - series: 'edr_agent_variant_content{job="edr-api",instance="api:8080",variant="ebpf",state="ok"}'
+        values: '1+0x180'
+      - series: 'edr_agent_variant_content{job="edr-api",instance="api:8080",variant="ebpf",state="weak"}'
+        values: '0+0x180'
+    alert_rule_test:
+      - eval_time: 120m
+        alertname: EDRAgentVariantContentWeak
+        exp_alerts: []
+
+  # ── その変種を配っていない ──────────────────────────────────────────
+  #
+  # **これは異常ではありません。** 一覧に無いものは端末も要求できません。
+  # ここで鳴ると、macOS ESF 版を配らない構成で鳴り続け、本物の名前負けが
+  # 埋もれます。
+  - interval: 1m
+    name: "absent では鳴らない"
+    input_series:
+      - series: 'edr_agent_variant_content{job="edr-api",instance="api:8080",variant="esf",state="absent"}'
+        values: '1+0x180'
+      - series: 'edr_agent_variant_content{job="edr-api",instance="api:8080",variant="esf",state="weak"}'
+        values: '0+0x180'
+    alert_rule_test:
+      - eval_time: 120m
+        alertname: EDRAgentVariantContentWeak
+        exp_alerts: []
+
+  # ── 配備の直後の窓では鳴らない（for: 1h） ───────────────────────────
+  - interval: 1m
+    name: "30 分の名前負けでは鳴らない"
+    input_series:
+      - series: 'edr_agent_variant_content{job="edr-api",instance="api:8080",variant="ebpf",state="weak"}'
+        values: '1+0x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: EDRAgentVariantContentWeak
+        exp_alerts: []
+
+  # ── これが 2026-10-28 に測った状態（2 か月続いていた） ───────────────
+  - interval: 1m
+    name: "1 時間を超えて名前負けのままなら鳴る"
+    input_series:
+      - series: 'edr_agent_variant_content{job="edr-api",instance="api:8080",variant="ebpf",state="weak"}'
+        values: '1+0x180'
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: EDRAgentVariantContentWeak
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: platform
+              job: edr-api
+              instance: api:8080
+              variant: ebpf
+              state: weak
+            exp_annotations:
+              summary: "配っている ebpf 版が、その変種の中身ではありません"
+              description: |-
+                `-ebpf` を名乗る配布物が、その変種の build タグを
+                持っていません。**名前だけが変種で、配っているのは別の build です。**
+                この変種を要求する端末は、名前どおりの防御を得られないまま動きます。
+                更新そのものは止まりません（だから他の警報は鳴りません）。
+                確かめ方（一覧と署名は当てになりません —— 整合しています）:
+                  * 実体のタグを読む: go version -m /srv/downloads/edr-agent-*-ebpf
+                    （go が無ければ strings -a <bin> | grep -aoE -- '-tags=[a-z,]+'）
+                  * 通常版と同一か: sha256sum /srv/downloads/edr-agent-linux-amd64*
+                  * api のログ: 「変種を名乗る配布物が、その変種の中身を持っていません」
+                直し方（どれも運用側で、順番があります）:
+                  * 変種を建てるワークフローを回す（agent-ebpf.yml ほか）
+                  * 成果物を配布ディレクトリへ**人が置く** —— イメージは同じ名前に
+                    通常版を複製するので、ここを飛ばすと元に戻ります
+                  * 配布ディレクトリで再署名する（オフラインの鍵）
+              runbook_url: "https://github.com/kizashi-labs/kizashi/blob/main/docs/ops/%E7%9B%A3%E8%A6%96%E3%83%A9%E3%83%B3%E3%83%96%E3%83%83%E3%82%AF.md#edragentvariantcontentweak"
+
+  # ── 置き直して再署名したら止まる ────────────────────────────────────
+  #
+  # **直ったら止まることまで固定します。** 鳴る側だけを見ると、expr を
+  # 「weak の系列が在る」に書き換えても（0 でも在る）緑のままです。
+  - interval: 1m
+    name: "直ったら止まる"
+    input_series:
+      - series: 'edr_agent_variant_content{job="edr-api",instance="api:8080",variant="ebpf",state="weak"}'
+        values: '1+0x90 0+0x90'
+    alert_rule_test:
+      - eval_time: 150m
+        alertname: EDRAgentVariantContentWeak
+        exp_alerts: []

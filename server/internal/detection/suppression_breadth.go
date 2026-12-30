@@ -109,6 +109,8 @@ func ClassifySuppression(r SuppressionRule) (SuppressionBreadth, string) {
 	agentID := strings.TrimSpace(r.AgentID)
 	cmdline := strings.TrimSpace(r.CommandLine)
 	parent := strings.TrimSpace(r.ParentProcess)
+	dnsq := strings.TrimSuffix(strings.TrimSpace(r.DNSQuery), ".")
+	fileHash := strings.TrimSpace(r.FileHash)
 
 	var populated, degenerate []string
 
@@ -169,6 +171,30 @@ func ClassifySuppression(r SuppressionRule) (SuppressionBreadth, string) {
 				fmt.Sprintf("parent_process=%q は後方一致として絞り込みにならない", parent))
 		}
 	}
+	if dnsq != "" {
+		populated = append(populated, "dns_query_suffix")
+		// ラベル境界つき後方一致。**ラベルが 1 つだけの条件は、その名前空間
+		// ごと当たる** —— `com` は `.com` の全ドメインに、`local` は mDNS の
+		// 全名前に当たる。長さでは測れない（`io` は 2 文字で広く、
+		// `edr.10-0-0-1.nip.io` は長くて狭い）ので、**ドットの有無で測る**。
+		//
+		// 平坦な内部名（`dc01` など）を 1 ラベルで書いた運用はこれで警告に
+		// 当たるが、**外れる方向が「警告が 1 行増える」側**になっている ——
+		// 逆（TLD 全体の抑制を narrow と呼ぶ）はアラートが消える。
+		if !strings.Contains(dnsq, ".") {
+			degenerate = append(degenerate,
+				fmt.Sprintf("dns_query_suffix=%q はラベルが 1 つだけで、その名前空間の全ドメインに当たる", dnsq))
+		}
+	}
+	if fileHash != "" {
+		populated = append(populated, "file_hash")
+		// 完全一致。ただし md5 / sha1 / sha256 の長さの 16 進でなければ、
+		// どの事象のハッシュとも一致しない（何も抑制しない）。条件としては数えない。
+		if !isHexHash(fileHash) {
+			degenerate = append(degenerate,
+				fmt.Sprintf("file_hash=%q は md5 / sha1 / sha256 の形ではない（このルールは何も抑制しない）", fileHash))
+		}
+	}
 	if r.SeverityMax > 0 {
 		populated = append(populated, "severity_max")
 		if r.SeverityMax >= maxAlertSeverity {
@@ -191,7 +217,12 @@ func ClassifySuppression(r SuppressionRule) (SuppressionBreadth, string) {
 	}
 
 	// 具体的な条件がひとつでもあれば narrow。無ければ wide。
-	if specific := specificConditions(ruleName, hostname, hostRe, tech, agentID, r.SeverityMax); len(specific) > 0 {
+	specific := specificConditions(ruleName, hostname, hostRe, tech, agentID, r.SeverityMax)
+	if isHexHash(fileHash) {
+		// ファイルの中身 1 つに閉じる。agent_id が 1 台に閉じるのと同じ強さ。
+		specific = append(specific, "file_hash（ファイルの中身 1 つに限定）")
+	}
+	if len(specific) > 0 {
 		return SuppressionNarrow, "絞り込み: " + strings.Join(specific, " / ")
 	}
 
@@ -237,6 +268,21 @@ func specificConditions(ruleName, hostname, hostRe, tech, agentID string, severi
 		out = append(out, fmt.Sprintf("severity_max=%d（低ノイズ帯のみ）", severityMax))
 	}
 	return out
+}
+
+// isHexHash は md5 / sha1 / sha256 の長さの 16 進文字列か。
+func isHexHash(s string) bool {
+	switch len(s) {
+	case 32, 40, 64:
+	default:
+		return false
+	}
+	for _, c := range s {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 // matchesAllProbes reports whether re matches every probe hostname, i.e. it

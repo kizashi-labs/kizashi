@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/edr-platform/agent/internal/collector"
-	"github.com/edr-platform/agent/internal/scanner"
 )
 
 // memoryScanEnabled reports whether the periodic memory/injection scanner should
@@ -37,81 +36,6 @@ func memoryScanEnabled() bool {
 	}
 	return true
 }
-
-// memoryYARARules is a small, memory-SPECIFIC ruleset for scanning RWX regions.
-// Signatures are distinctive implant/loader strings that do not appear in ordinary
-// JIT/executable memory, so they do not over-match (unlike the file-scanning HKTL
-// set). Extend with vetted in-memory rules; keep conditions specific.
-const memoryYARARules = `
-rule InMemory_Test_Implant {
-    meta: description = "test marker for the in-memory YARA path"
-    strings:
-        $s = "in_memory_implant_test"
-    condition: any of them
-}
-rule InMemory_CobaltStrike_Beacon {
-    meta: description = "Cobalt Strike beacon in-memory markers"
-    strings:
-        $a = "ReflectiveLoader"
-        $b = "%s as %s\\%s: %d"
-        $c = "beacon.x64.dll"
-        $d = "beacon.dll"
-    condition: any of them
-}
-rule InMemory_Meterpreter {
-    meta: description = "Meterpreter in-memory markers"
-    strings:
-        $a = "metsrv.dll"
-        $b = "stdapi_"
-        $c = "ReflectiveLoader@"
-        $d = "stdapi_railgun_api"
-        $e = "core_channel_open"
-        $f = "priv_passwd_get_sam_hashes"
-    condition: any of them
-}
-rule InMemory_Mimikatz {
-    meta: description = "Mimikatz credential-dumping tool in-memory markers"
-    strings:
-        $a = "sekurlsa::logonpasswords"
-        $b = "kuhl_m_sekurlsa"
-        $c = "lsadump::sam"
-        $d = "kerberos::ptt"
-        $e = "gentilkiwi"
-    condition: any of them
-}
-rule InMemory_AMSI_Bypass {
-    meta: description = "In-memory AMSI bypass (PowerShell) markers"
-    strings:
-        $a = "amsiInitFailed"
-        $b = "System.Management.Automation.AmsiUtils"
-    condition: any of them
-}
-rule InMemory_Kerberos_Abuse {
-    meta: description = "Rubeus / Kerberoasting toolkit markers"
-    strings:
-        $a = "asreproast"
-        $b = "kerberoast"
-        $c = "Rubeus.Domain"
-        $d = "createnetonly"
-    condition: any of them
-}
-rule InMemory_SharpHound {
-    meta: description = "SharpHound / BloodHound AD recon markers"
-    strings:
-        $a = "SharpHound"
-        $b = "BloodHound"
-        $c = "Sharphound.Client"
-    condition: any of them
-}
-rule InMemory_Havoc_Demon {
-    meta: description = "Havoc C2 Demon agent markers"
-    strings:
-        $a = "Demon.x64.dll"
-        $b = "Demon.x86.dll"
-        $c = "KaynLdr"
-    condition: any of them
-}
-`
 
 // memFindingKey identifies one suspicious region across scan cycles. The address
 // range, size, perms and YARA verdict are all part of the identity: if a region
@@ -203,15 +127,8 @@ func runMemscanBench(cycles int, interval time.Duration, seDebug bool, verbose b
 		}
 	}
 
-	ys := scanner.NewYARAScanner()
-	_ = ys.LoadRules(memoryYARARules)
-	yaraScan := func(data []byte) []string {
-		var names []string
-		for _, m := range ys.ScanBytes(data) {
-			names = append(names, m.RuleName)
-		}
-		return names
-	}
+	// 計測は組み込みのルールだけで走らせる（サーバに繋がず、バンドルも読まない）。
+	yaraScan := newMemoryRuleSet().scan
 
 	fmt.Printf("=== メモリスキャン負荷計測 (#511) ===\n")
 	fmt.Printf("os=%s/%s cycles=%d interval=%s SeDebugPrivilege=%s\n\n",
@@ -296,7 +213,7 @@ func runMemscanBench(cycles int, interval time.Duration, seDebug bool, verbose b
 // Defaults ON; opt out with EDR_MEMORY_SCAN=0/false/no/off (see
 // memoryScanEnabled). Blocks until ctx is cancelled. Unsupported OSes get the
 // no-op stub.
-func runMemoryScanService(ctx context.Context, sender collector.EventSender, agentID, serverURL string) {
+func runMemoryScanService(ctx context.Context, sender collector.EventSender, agentID string, rules *memoryRuleSet) {
 	if !memoryScanEnabled() {
 		return
 	}
@@ -309,17 +226,18 @@ func runMemoryScanService(ctx context.Context, sender collector.EventSender, age
 	// engine, flooding false positives on every JIT/RWX page (observed live:
 	// Node.js/networkd RWX pages matching dozens of APT rules). In-memory detection
 	// needs memory-specific signatures (implant configs / shellcode patterns).
-	ys := scanner.NewYARAScanner()
-	_ = ys.LoadRules(memoryYARARules)
-	_ = serverURL // reserved: a curated in-memory rule feed could be delivered here later
-	yaraScan := func(data []byte) []string {
-		var names []string
-		for _, m := range ys.ScanBytes(data) {
-			names = append(names, m.RuleName)
-		}
-		return names
+	//
+	// The operator's rules reach this scanner through the signed rule bundle
+	// (台帳 P4-21): only rules tagged `memory` are added on top of the curated
+	// set, and only after the bundle's signature verified (memoryRuleSet).
+	if rules == nil {
+		rules = newMemoryRuleSet()
 	}
-	slog.Info("[memscan] メモリスキャン(RWX/非バック実行領域 + メモリ内YARA)を起動しました", "interval", interval.String())
+	yaraScan := rules.scan
+	bundleVersion, bundleRules := rules.state()
+	slog.Info("[memscan] メモリスキャン(RWX/非バック実行領域 + メモリ内YARA)を起動しました",
+		"interval", interval.String(),
+		"bundle_version", bundleVersion, "bundle_memory_rules", bundleRules)
 
 	// Per-cycle cost line (duration, processes walked vs skipped, regions
 	// examined, slowest single process). Debug level deliberately: at the 60s

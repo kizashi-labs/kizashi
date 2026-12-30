@@ -57,6 +57,11 @@ func TestCheckProcessAnomaly(t *testing.T) {
 		},
 		TypicalDomains: make(map[string]float64),
 		TypicalPorts:   make(map[int]float64),
+		// 学習が済んでいる前提のベースライン。CheckProcessAnomaly は
+		// 信頼度が設定のしきい値に届かないと発火しません（画面の
+		// 「信頼度閾値」が効くようになったため）。ここで見たいのは
+		// 実行元パスのゲートなので、学習は足りている側に置きます。
+		Confidence: 100,
 	}
 	engine.mu.Lock()
 	engine.baselines["agent-1"] = baseline
@@ -121,6 +126,11 @@ func TestCheckProcessAnomalySkipsKernelThreads(t *testing.T) {
 		},
 		TypicalDomains: make(map[string]float64),
 		TypicalPorts:   make(map[int]float64),
+		// 学習が済んでいる前提のベースライン。CheckProcessAnomaly は
+		// 信頼度が設定のしきい値に届かないと発火しません（画面の
+		// 「信頼度閾値」が効くようになったため）。ここで見たいのは
+		// 実行元パスのゲートなので、学習は足りている側に置きます。
+		Confidence: 100,
 	}
 	engine.mu.Lock()
 	engine.baselines["agent-k"] = baseline
@@ -187,6 +197,11 @@ func TestCheckProcessAnomalyLocationGate(t *testing.T) {
 		},
 		TypicalDomains: make(map[string]float64),
 		TypicalPorts:   make(map[int]float64),
+		// 学習が済んでいる前提のベースライン。CheckProcessAnomaly は
+		// 信頼度が設定のしきい値に届かないと発火しません（画面の
+		// 「信頼度閾値」が効くようになったため）。ここで見たいのは
+		// 実行元パスのゲートなので、学習は足りている側に置きます。
+		Confidence: 100,
 	}
 	engine.mu.Lock()
 	engine.baselines["agent-l"] = baseline

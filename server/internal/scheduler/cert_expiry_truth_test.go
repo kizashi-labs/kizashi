@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/edr-platform/server/internal/store/dbtest"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -47,7 +48,7 @@ func certPool(t *testing.T) *pgxpool.Pool {
 	if dsn == "" {
 		t.Skip("TEST_DATABASE_URL not set - skipping DB integration tests")
 	}
-	pool, err := pgxpool.New(context.Background(), dsn)
+	pool, err := dbtest.NewSystemPool(context.Background(), dsn)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}

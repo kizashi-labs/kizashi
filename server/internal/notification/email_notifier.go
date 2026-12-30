@@ -3,18 +3,19 @@ package notification
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"github.com/edr-platform/server/internal/mailhdr"
 	"github.com/edr-platform/server/internal/metrics"
+	"github.com/edr-platform/server/internal/safego"
+	"github.com/edr-platform/server/internal/smtpx"
 	"log/slog"
-	"net"
-	"net/smtp"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/edr-platform/server/internal/email"
 	"github.com/edr-platform/server/internal/store"
 	"github.com/nats-io/nats.go"
 )
@@ -55,7 +56,7 @@ type EmailNotifier struct {
 
 // NewEmailNotifier reads SMTP config from environment variables and returns
 // an EmailNotifier. Variables: SMTP_HOST, SMTP_PORT (default 587),
-// SMTP_USERNAME, SMTP_PASSWORD, SMTP_FROM.
+// SMTP_USERNAME/SMTP_USER, SMTP_PASSWORD/SMTP_PASS, SMTP_FROM.
 func NewEmailNotifier(prefStore *store.NotificationPrefStore, nc *nats.Conn) *EmailNotifier {
 	port := 587
 	if p := os.Getenv("SMTP_PORT"); p != "" {
@@ -64,10 +65,11 @@ func NewEmailNotifier(prefStore *store.NotificationPrefStore, nc *nats.Conn) *Em
 		}
 	}
 	cfg := SMTPConfig{
-		Host:     os.Getenv("SMTP_HOST"),
-		Port:     port,
-		Username: os.Getenv("SMTP_USERNAME"),
-		Password: os.Getenv("SMTP_PASSWORD"),
+		Host: os.Getenv("SMTP_HOST"),
+		Port: port,
+		// 綴りは2組ある（SMTP_USER / SMTP_PASS も読む）。internal/email/env.go を参照。
+		Username: email.SMTPUsernameFromEnv(),
+		Password: email.SMTPPasswordFromEnv(),
 		From:     os.Getenv("SMTP_FROM"),
 	}
 	if cfg.From == "" && cfg.Username != "" {
@@ -95,7 +97,7 @@ func (n *EmailNotifier) Start(ctx context.Context) {
 	}
 
 	// Subscribe to all alerts
-	sub, err := n.nc.Subscribe("alerts.>", func(msg *nats.Msg) {
+	sub, err := n.nc.Subscribe("alerts.>", safego.Callback("notification.nats:alerts.>", func(msg *nats.Msg) {
 		var alert AlertPayload
 		if err := json.Unmarshal(msg.Data, &alert); err != nil {
 			slog.Debug("メール通知: アラートJSONのパースに失敗", "error", err)
@@ -104,14 +106,14 @@ func (n *EmailNotifier) Start(ctx context.Context) {
 		if !isCriticalOrHigh(alert.Severity) {
 			return
 		}
-		go func() {
+		safego.Go("notification.EmailNotifier.Start", func() {
 			sendCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			if err := n.sendAlert(sendCtx, alert); err != nil {
 				slog.Warn("アラートメール送信に失敗しました", "alert_id", alert.ID, "error", err)
 			}
-		}()
-	})
+		})
+	}))
 	if err != nil {
 		metrics.BackgroundFailed("email_notifier", err, "メール通知用NATSサブスクリプション失敗")
 		return
@@ -153,7 +155,7 @@ func (n *EmailNotifier) sendEmail(ctx context.Context, to, subject, body string)
 	addr := fmt.Sprintf("%s:%d", n.smtp.Host, n.smtp.Port)
 
 	var msg bytes.Buffer
-	msg.WriteString(fmt.Sprintf("From: EDR Platform <%s>\r\n", mailhdr.Sanitize(n.smtp.From)))
+	msg.WriteString("From: " + mailhdr.From("EDR Platform", n.smtp.From) + "\r\n")
 	msg.WriteString(fmt.Sprintf("To: %s\r\n", mailhdr.Sanitize(to)))
 	msg.WriteString(fmt.Sprintf("Subject: %s\r\n", mailhdr.Sanitize(subject)))
 	msg.WriteString("MIME-Version: 1.0\r\n")
@@ -162,10 +164,10 @@ func (n *EmailNotifier) sendEmail(ctx context.Context, to, subject, body string)
 	msg.WriteString(body)
 
 	done := make(chan error, 1)
-	go func() {
+	safego.Go("notification.EmailNotifier.sendEmail", func() {
 		done <- n.sendMail(addr, n.smtp.Host, n.smtp.Username, n.smtp.Password,
 			n.smtp.From, to, msg.Bytes())
-	}()
+	})
 
 	select {
 	case <-ctx.Done():
@@ -175,52 +177,24 @@ func (n *EmailNotifier) sendEmail(ctx context.Context, to, subject, body string)
 	}
 }
 
-// sendMailSTARTTLS dials SMTP and upgrades to TLS with STARTTLS before auth.
+// sendMailSTARTTLS は internal/smtpx への委譲。
+//
+// **シグネチャは変えない。** `EmailNotifier.sendMail` は差し替え可能な
+// フィールドで、検査がここに偽物を差し込んで「宛先・接続先・本文」の
+// 組み立てを見ている（email_send_test.go）。実装を寄せる作業で検査の
+// 差し込み方まで変えると、**寄せたことと検査が壊れたことが同じ形になる。**
+//
+// 安全側の既定はそのまま: 証明書を検証し、STARTTLS に失敗したら平文へ
+// 落とさない（この経路は元からそうだった）。
 func sendMailSTARTTLS(addr, host, username, password, from, to string, msg []byte) error {
-	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
-	if err != nil {
-		return fmt.Errorf("SMTP接続失敗: %w", err)
+	port := ""
+	if i := strings.LastIndex(addr, ":"); i >= 0 {
+		port = addr[i+1:]
 	}
-
-	c, err := smtp.NewClient(conn, host)
-	if err != nil {
-		return fmt.Errorf("SMTPクライアント作成失敗: %w", err)
-	}
-	defer c.Close()
-
-	// Attempt STARTTLS
-	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host}
-	if ok, _ := c.Extension("STARTTLS"); ok {
-		if err := c.StartTLS(tlsCfg); err != nil {
-			return fmt.Errorf("STARTTLS失敗: %w", err)
-		}
-	}
-
-	// Authenticate if credentials are set
-	if username != "" {
-		auth := smtp.PlainAuth("", username, password, host)
-		if err := c.Auth(auth); err != nil {
-			return fmt.Errorf("SMTP認証失敗: %w", err)
-		}
-	}
-
-	if err := c.Mail(from); err != nil {
-		return fmt.Errorf("MAIL FROM失敗: %w", err)
-	}
-	if err := c.Rcpt(to); err != nil {
-		return fmt.Errorf("RCPT TO失敗: %w", err)
-	}
-	w, err := c.Data()
-	if err != nil {
-		return fmt.Errorf("DATA失敗: %w", err)
-	}
-	if _, err := w.Write(msg); err != nil {
-		return fmt.Errorf("メッセージ書き込み失敗: %w", err)
-	}
-	if err := w.Close(); err != nil {
-		return fmt.Errorf("DATA終了失敗: %w", err)
-	}
-	return c.Quit()
+	return smtpx.Send(
+		smtpx.Config{Host: host, Port: port, User: username, Pass: password},
+		from, []string{to}, msg,
+	)
 }
 
 // isCriticalOrHigh returns true for severities that warrant email notification.
@@ -314,3 +288,30 @@ func buildAlertEmailBody(alert AlertPayload) string {
 		createdAt,
 	)
 }
+
+// SendTest sends a test email to one address.
+//
+// 画面（`app/profile/notifications`）の「テスト通知を送信」から呼ぶ。
+// **テスト通知は「通知が届くかどうか」を確かめるための機能なので、
+// 失敗を握りつぶしてはいけない。** 届かない設定を見つける手段がなくなる。
+//
+// SMTP が設定されていないことは失敗として返す。ここで nil を返すと、
+// **何も送っていないのに「送信しました」になる。**
+func (n *EmailNotifier) SendTest(ctx context.Context, to string) error {
+	if n.smtp.Host == "" {
+		return fmt.Errorf("SMTP_HOST が設定されていないため送信できません")
+	}
+	if to == "" {
+		return fmt.Errorf("宛先が設定されていません")
+	}
+	return n.sendEmail(ctx, to,
+		"[EDR Platform] テスト通知",
+		`<p>これは通知設定の確認用に送信されたテストメールです。</p>`+
+			`<p>このメールが届いていれば、アラート通知も同じ経路で届きます。</p>`)
+}
+
+// SMTPConfigured reports whether an SMTP host is set.
+//
+// 画面が「送れない理由」を先に出せるようにする。押してから失敗するより、
+// 押す前に分かるほうが親切。
+func (n *EmailNotifier) SMTPConfigured() bool { return n.smtp.Host != "" }

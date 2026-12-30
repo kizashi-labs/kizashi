@@ -28,20 +28,51 @@ func apiDelete(path string) error {
 }
 
 func apiRequest(method, path string, body interface{}, out interface{}) error {
-	url := baseURL() + path
-
-	var bodyReader io.Reader
+	var payload []byte
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
 			return fmt.Errorf("リクエストのシリアライズに失敗しました: %w", err)
 		}
-		bodyReader = bytes.NewReader(b)
+		payload = b
 	}
 
-	req, err := http.NewRequest(method, url, bodyReader)
+	respBody, err := apiSend(httpClient, method, path, payload)
 	if err != nil {
-		return fmt.Errorf("リクエストの作成に失敗しました: %w", err)
+		return err
+	}
+	if out != nil {
+		if err := json.Unmarshal(respBody, out); err != nil {
+			return fmt.Errorf("レスポンスのパースに失敗しました: %w", err)
+		}
+	}
+	return nil
+}
+
+// apiError は 4xx・5xx の応答。reason はサーバが返した理由で、手前のリバースプロキシが
+// 断ったとき（本文が JSON でない）は空。
+type apiError struct {
+	status int
+	reason string
+}
+
+func (e *apiError) Error() string {
+	reason := e.reason
+	if reason == "" {
+		reason = fmt.Sprintf("HTTP %d", e.status)
+	}
+	return fmt.Sprintf("APIエラー (%d): %s", e.status, reason)
+}
+
+// apiSend は payload（JSON。nil なら本文なし）をそのまま送り、応答の本文をそのまま返す。
+func apiSend(client *http.Client, method, path string, payload []byte) ([]byte, error) {
+	var bodyReader io.Reader
+	if payload != nil {
+		bodyReader = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequest(method, baseURL()+path, bodyReader)
+	if err != nil {
+		return nil, fmt.Errorf("リクエストの作成に失敗しました: %w", err)
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -49,15 +80,15 @@ func apiRequest(method, path string, body interface{}, out interface{}) error {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 
-	resp, err := httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("APIリクエストに失敗しました: %w", err)
+		return nil, fmt.Errorf("APIリクエストに失敗しました: %w", err)
 	}
 	defer resp.Body.Close()
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return fmt.Errorf("レスポンスの読み取りに失敗しました: %w", err)
+		return nil, fmt.Errorf("レスポンスの読み取りに失敗しました: %w", err)
 	}
 
 	if resp.StatusCode >= 400 {
@@ -65,17 +96,7 @@ func apiRequest(method, path string, body interface{}, out interface{}) error {
 			Error string `json:"error"`
 		}
 		_ = json.Unmarshal(respBody, &errResp)
-		msg := errResp.Error
-		if msg == "" {
-			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
-		}
-		return fmt.Errorf("APIエラー (%d): %s", resp.StatusCode, msg)
+		return nil, &apiError{status: resp.StatusCode, reason: errResp.Error}
 	}
-
-	if out != nil {
-		if err := json.Unmarshal(respBody, out); err != nil {
-			return fmt.Errorf("レスポンスのパースに失敗しました: %w", err)
-		}
-	}
-	return nil
+	return respBody, nil
 }

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -154,7 +155,7 @@ func TestRateLimiter_Allow_ConcurrentAccessDoesNotExceedLimit(t *testing.T) {
 // ─── TokenBlocklist concurrency ─────────────────────────────────────────────────
 
 func TestBlocklist_ConcurrentRevokeAndCheck_NoRace(t *testing.T) {
-	b := NewTokenBlocklist()
+	b := NewTokenBlocklist(nil)
 	var wg sync.WaitGroup
 
 	for i := 0; i < 50; i++ {
@@ -162,7 +163,7 @@ func TestBlocklist_ConcurrentRevokeAndCheck_NoRace(t *testing.T) {
 		jti := "concurrent-jti"
 		go func() {
 			defer wg.Done()
-			b.Revoke(jti, time.Now().Add(time.Hour))
+			_ = b.Revoke(context.Background(), jti, time.Now().Add(time.Hour))
 		}()
 		go func() {
 			defer wg.Done()

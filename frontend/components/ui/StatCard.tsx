@@ -38,7 +38,7 @@ export function StatCard({
   const inner = (
     <div className={`relative bg-[#111827] border ${c.border} rounded-md p-4 overflow-hidden
                      transition-all duration-150 hover:border-opacity-60 hover:bg-[#161f33]
-                     shadow-falcon-card group`}>
+                     shadow-kizashi-card group`}>
       {/* Top accent bar */}
       <div className="absolute top-0 left-0 right-0 h-[2px] rounded-t-md"
            style={{ background: `linear-gradient(90deg, ${c.accent}, transparent)` }} />

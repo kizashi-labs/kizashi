@@ -175,19 +175,6 @@ func TestLoadAndValidate_ValidConfig_ReturnsConfig(t *testing.T) {
 	}
 }
 
-func TestLoadAndValidate_DefaultPorts(t *testing.T) {
-	t.Setenv("DATABASE_URL", "postgres://localhost/edr")
-	t.Setenv("JWT_SECRET", "Str0ng!R@nd0m#Secr3t$Key%2026&Long")
-	t.Setenv("GRPC_PORT", "")
-	t.Setenv("HTTP_PORT", "")
-	cfg, err := LoadAndValidate()
-	if err != nil {
-		t.Fatalf("LoadAndValidate: %v", err)
-	}
-	if cfg.GRPCPort != "9090" {
-		t.Errorf("デフォルト GRPCPort: got %q, want 9090", cfg.GRPCPort)
-	}
-	if cfg.HTTPPort != "8080" {
-		t.Errorf("デフォルト HTTPPort: got %q, want 8080", cfg.HTTPPort)
-	}
-}
+// GRPC_PORT / HTTP_PORT の既定値を見ていた TestLoadAndValidate_DefaultPorts は、
+// その 2 フィールドごと消えた。既定値そのものは cmd/ingestion/main.go の
+// getEnv("GRPC_PORT", "9090") に残っていて、そちらが本物の読み手。

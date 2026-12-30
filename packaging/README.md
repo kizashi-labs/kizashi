@@ -39,18 +39,43 @@ Intune・SCCM/ConfigMgr・グループポリシー・Jamf・Ansible の apt/yum 
 ```sh
 # /etc/edr/enroll.env
 SERVER_URL=https://edr.example.com
-ENROLLMENT_TOKEN=<token>     # 任意
+ENROLLMENT_TOKEN=<token>
+EDR_CA_CERT_PATH=/path/to/ca.crt     # macOS pkg: 必須（既定が mTLS）
+EDR_CA_FINGERPRINT=<sha256>          # 任意。CA を使う前に照合する
+# EDR_INGESTION_TLS=0                # 取り込み口がまだ平文のサーバに限る
 ```
 
 **Windows** — msiexec のプロパティ:
 
 ```
-msiexec /i edr-agent-1.2.3-x64.msi /qn SERVERURL="https://edr.example.com"
+msiexec /i edr-agent-1.2.3-x64.msi /qn SERVERURL="https://edr.example.com" ENROLLMENTTOKENFILE="C:\path\enrollment.token" CACERTPATH="C:\path\ca.crt"
 ```
+
+MSI のトークンは**ファイルのパス**で渡す。`ConfigureAgent` が使う WixQuietExec は展開後の
+コマンド行を MSI のログに書くので、トークンそのものを載せると配布ログに残る。
+
+**取り込み口との接続は既定で mTLS（台帳 P1-13、MSI・pkg・deb・rpm）。** CA ファイル（配布基盤が
+パッケージと一緒に置く）と登録トークンが無ければ、`-write-config` は何も書かずに断る。
+平文のサーバに入れるときだけ `INGESTIONTLS=0` / `EDR_INGESTION_TLS=0`。
+deb / rpm のサービスは `User=edr`・`ProtectSystem=strict` で動くので、初回登録が鍵・証明書を置ける
+よう unit の `ReadWritePaths` に `/etc/edr` を入れ、postinstall が `/etc/edr` を `root:edr 0770` にする
+（以前は書けず、deb/rpm の端末は一度も登録できなかった）。
 
 URLが無い場合、**パッケージは入るがサービスは起動しない**。理由をログに出す。
 プレースホルダURLで起動させると「active だがどこにも接続していない」エージェントになり、
 これは正常な導入と外形が同じで最も気づかれにくい。
+
+## 更新は apt / yum で（自己更新はしない）
+
+deb / rpm で入れた端末は**エージェントの自己更新を行わない**（台帳 P1-13）。パッケージは
+`/usr/local/share/edr/package-managed` を置き、エージェントはそれを見て、サーバが新しい版を
+提示しても据えずに「パッケージ管理下の端末です」とサーバへ報告する（ウォッチドッグ更新の
+集計で `package_managed` に数えられる）。版を上げるには `apt install` / `yum update` で
+パッケージを更新する。
+
+理由: このパッケージのサービスは `User=edr`・`ProtectSystem=strict` で、ウォッチドッグが本体を
+入れ替える `/usr/local/bin` に書けない。2026-12-07 に systemd のコンテナで測ると、入れ替えは毎回
+`read-only file system` で落ち、端末は旧版のまま動き続けていた（WARN にしか出ない）。
 
 ## アップグレード時にエージェントIDを再生成しない
 

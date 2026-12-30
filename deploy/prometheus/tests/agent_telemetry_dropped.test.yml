@@ -1,0 +1,51 @@
+# EDRAgentTelemetryDropped の単体検査。
+#
+# 鳴らない側（増えない・系列が無い）・鳴る側・増えなくなれば止まる側を固定する。
+# 片側だけだと expr を `vector(0)` や `vector(1)` に潰しても緑のままになる。
+rule_files:
+  - ../rules/edr-infra-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    name: "欠落が増えていなければ鳴らない"
+    input_series:
+      - series: 'edr_agent_events_dropped_total{job="edr-ingestion",instance="ingestion:8082",reason="etw_events_lost"}'
+        values: '7+0x120'
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: EDRAgentTelemetryDropped
+        exp_alerts: []
+
+  - interval: 1m
+    name: "増えたら鳴り、1 時間増えなければ止まる"
+    input_series:
+      - series: 'edr_agent_events_dropped_total{job="edr-ingestion",instance="ingestion:8082",reason="spool_evicted_batches"}'
+        values: '0+0x10 40+0x200'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: EDRAgentTelemetryDropped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: edr-ingestion
+              reason: spool_evicted_batches
+            exp_annotations:
+              summary: "端末でテレメトリが失われています（spool_evicted_batches）"
+              description: >-
+                直近 1 時間で spool_evicted_batches が増えました（増分は系列で見る）。
+                端末の中で、サーバへ届く前に失われた分です。どの端末かは ingestion の
+                ログ「端末でテレメトリの欠落が増えました」の hostname を見てください。
+                etw_* は ETW の消費が追いついていない、spool_evicted_batches は切断が長く
+                退避バッファの古い分を捨てた、spool_unreadable_batches は退避バッファの
+                中で読めなくなった分を捨てた（端末のログ「退避バッファの」で場所が出る）、
+                file_queue_full はファイル操作のバースト、
+                ebpf_ringbuf_full は Linux の eBPF の読み出しが追いつかずリングバッファの
+                満杯で捨てた（端末のログ「[ebpf] リングバッファが満杯」でセンサーが出る）、
+                ebpf_record_malformed は eBPF の記録が短すぎるか解析できずに捨てた（.o と
+                agent の構造体の食い違い。端末のログ「[ebpf] 形の合わない記録」でセンサーが出る）、
+                send_failed_events は送信にも退避にも失敗した、を意味します。
+      - eval_time: 150m
+        alertname: EDRAgentTelemetryDropped
+        exp_alerts: []

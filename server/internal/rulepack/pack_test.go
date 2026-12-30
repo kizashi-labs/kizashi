@@ -156,3 +156,34 @@ func TestValidate_RejectsEmptyPack(t *testing.T) {
 		t.Fatal("a pack with no rules must be rejected")
 	}
 }
+
+// renamed_from is how a rule is renamed without leaving its old row firing. A
+// previous name that is another rule's current name would hand that rule's row
+// to this one; two rules claiming one previous name would fight over it.
+func TestValidate_RenamedFrom(t *testing.T) {
+	ok := `{"name":"core","version":"1","rules":[
+	  {"name":"new","renamed_from":["old"],"type":"behavioral","platform":["linux"],"severity":5,"content":"a"}]}`
+	p, err := parsePack(t, ok)
+	if err != nil {
+		t.Fatalf("a plain rename must be accepted: %v", err)
+	}
+	if got := p.Rules[0].RenamedFrom; len(got) != 1 || got[0] != "old" {
+		t.Errorf("renamed_from = %v", got)
+	}
+	for name, body := range map[string]string{
+		"self": `{"name":"core","version":"1","rules":[
+		  {"name":"a","renamed_from":["a"],"type":"sigma","platform":["linux"],"severity":5,"content":"x"}]}`,
+		"empty": `{"name":"core","version":"1","rules":[
+		  {"name":"a","renamed_from":[" "],"type":"sigma","platform":["linux"],"severity":5,"content":"x"}]}`,
+		"current name of another rule": `{"name":"core","version":"1","rules":[
+		  {"name":"a","renamed_from":["b"],"type":"sigma","platform":["linux"],"severity":5,"content":"x"},
+		  {"name":"b","type":"sigma","platform":["linux"],"severity":5,"content":"y"}]}`,
+		"claimed twice": `{"name":"core","version":"1","rules":[
+		  {"name":"a","renamed_from":["old"],"type":"sigma","platform":["linux"],"severity":5,"content":"x"},
+		  {"name":"b","renamed_from":["old"],"type":"sigma","platform":["linux"],"severity":5,"content":"y"}]}`,
+	} {
+		if _, err := parsePack(t, body); err == nil || !strings.Contains(err.Error(), "renamed_from") {
+			t.Errorf("%s: want a renamed_from error, got %v", name, err)
+		}
+	}
+}

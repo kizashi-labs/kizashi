@@ -8,15 +8,71 @@ name: Agent OS-Specific Tests
 # Trigger split by runner cost (hosted runners are billed at a multiplier on
 # top of linux: Windows 2x, macOS 10x):
 #   * Windows — runs PER-PR when agent/** changes, plus the weekly schedule.
-#     At ~1.5 min that is ~4 billed-minutes per agent PR, cheap enough to be a
-#     real gate. It guards the largest body of OS-specific code we ship (the
-#     collectors, isolation/WFP, ETW) and is where the class of bug this
-#     workflow exists to catch has actually appeared.
+#     実測 (2026-11-11、直近 12 走行): ジョブ全体 **124〜379 秒**（中位 ~250 秒
+#     ＝ 2 倍で約 8 分相当）、うち `Test` が **61〜214 秒**。同じ仕事で 3.5 倍
+#     振れるので、**所要を 1 つの数字で書かないこと**（以前ここには「~1.5 分
+#     ＝約 4 分相当」と書いてあったが、どの走行にも当たっていなかった）。
+#     それでも回す価値はある: 出荷する OS 固有コードの最大の塊
+#     （コレクタ・隔離/WFP・ETW・ファイル主体の引き当て）を守っており、この
+#     ワークフローが存在する理由の不具合が実際にここで出ている。
 #   * macOS — schedule + manual dispatch ONLY. Three variants at 10x would cost
 #     more per PR than the entire linux CI, and the darwin surface is smaller
 #     and slower-moving.
 # The linux agent-test job (unit tests + cross-vet) remains the universal
 # per-PR gate; this workflow adds native execution on top.
+#
+# ── ★ `-race` をどこに当てるか（2026-11-11 に決めた） ────────────────
+#
+# **2026-11-11 まで、`agent/internal/platform/windows` に `-race` が一度も
+# 当たっていなかった。** 「当たっていない」ことがどこにも書かれておらず、
+# 気づくにはワークフロー 3 本を読み比べる必要があった。経路はこうなっていた:
+#
+#   このジョブ                `go test`（**`-race` 無し**）
+#   ci.yml の Agent Tests     `-race` 付きだが `//go:build windows` を建てられない
+#   ci.yml の cross-vet       `GOOS=windows go vet`。**建てるだけで走らせない**
+#
+# 当てて測った（手元の Windows 11、go1.27.4。詳細は
+# `docs/results/live-20261008-windows-file-actor-shelf-overflow.md` 26 節）:
+#
+#   指摘       **0 件**。無タグ・`-tags prevention` の両方、計 7 走行で 0
+#   検出器     **武装している**ことを確かめた（意図的な競合を仕込むと鳴る。
+#              `0 件` を「見ていない」と読み違えないため。★`_ = x` の読みは
+#              最適化で消えるので、プローブは観測可能な読みで書くこと）
+#   所要       windows パッケージ単体のテスト時間 **17.9/18.1s → 30.7/36.7s**
+#              （約 1.8 倍）。13 パッケージ全部を逐次で **121s → 163s**（1.35 倍）
+#
+# ★**手元の壁時計で CI の費用を見積もらないこと。** 同じ測定が機械の負荷で
+# 4〜8 倍振れた（並列・既定で 65s / 476s、冷キャッシュで 525s / 478s と逆転も
+# 起きた）。translate できる数字ではない。**per-PR の増分は下の
+# `Race detector` ステップの所要として CI のログに出る**（別ステップにして
+# あるのはそのため）。
+#
+# ★**CI での実測 (2026-11-11、#1876 の走行 42987417568)**:
+#
+#   `Race detector`（per-PR）   **81 秒** ＝ 2 倍課金で約 2.7 分相当
+#   `Test`（従来ぶん）           242 秒。★**この走行だけで従来の範囲
+#                                （61〜214s）を超えている**
+#   ジョブ全体                   379 秒
+#
+# ★**ジョブが伸びた分を丸ごと `-race` に帰さないこと。** 同じ仕事での
+# ジョブ所要はもともと 124〜379 秒に散っており、**その振れ幅の方が
+# 競合検査の 81 秒より大きい**。
+#
+# ★**`-race` は windows-latest で建った**（cgo を要求するが、ランナーに C
+# コンパイラが在る）。これはこの走行が緑になって初めて分かったことなので、
+# 「建つはず」ではなく「建った」として書いておく。
+#
+# 決めたこと:
+#   * **per-PR は `internal/platform/windows` だけに当てる。** 可変グローバルを
+#     検査から書き換える作法（`fileActorTTL` ほか 5 つ）がここに集まっており、
+#     守りたいのはここである。いまが指摘 0 件なので、入れるのに最も安い時機。
+#   * **全パッケージ＋`prevention` タグは週次（`schedule:`）だけ。** 2 倍課金の
+#     ランナーで毎 PR に全部当てるのは、この repo が macOS を PR から外した
+#     のと同じ理由で割に合わない。
+#   * `-race` は **cgo を要求する**（windows でも）。ランナーに C コンパイラが
+#     無ければこのステップが落ちる。**windows-latest には在る**ことを #1876 の
+#     走行で確かめたが、ランナー画像が変われば消えうる ——
+#     **赤が出たら「競合の指摘」ではなく「cgo が無い」を先に疑う**。
 
 on:
   workflow_dispatch:
@@ -27,6 +83,9 @@ on:
     paths:
       - 'agent/**'
       - '.github/workflows/agent-os-tests.yml'
+      # 初回インストーラの真正性検証は Windows でしか動かせない。ここが唯一の
+      # Windows ランナーなので、インストーラの変更でもこのジョブを回す。
+      - 'deploy/install/**'
 
 permissions:
   contents: read
@@ -47,7 +106,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: agent/go.mod
           cache-dependency-path: agent/go.sum
@@ -97,6 +156,105 @@ jobs:
           # メッセージが出ないまま赤くなるため、余裕を持たせる。
           go test -v -timeout 300s $PKG
 
+          # ── prevention タグ付きの windows テスト ──────────────────────
+          #
+          # 上の実行にはタグが無い。`//go:build windows && prevention` の
+          # テストファイルは**パッケージとしては discovery に引っかかるのに、
+          # コンパイル時に除外されて1件も走らない**——外形は緑のままである。
+          # 実際 internal/platform/windows/pathalias_windows_test.go（W2 の
+          # NT→DOS パス正規化。防御版のブロックリスト照合の正しさそのもの）は
+          # これまでどの CI でも実行されていなかった。
+          #
+          # 防御版バイナリは agent-windows-prevention.yml が配布するので、
+          # その中身を検証するテストが一度も走らないままにはしない。
+          # 同じランナーでの追加実行なので、追加コストはほぼ無い。
+          PREV_PKG=$(
+            grep -rl --include='*_test.go' -E '^//go:build .*windows.*prevention|^//go:build .*prevention.*windows' .               | xargs -r -n1 dirname | sort -u
+          )
+          if [ -z "$PREV_PKG" ]; then
+            echo "::error::prevention タグ付きの windows テストが1件も見つかりません。検出条件が壊れているか、テストが消えています。"
+            exit 1
+          fi
+          echo "Discovered windows+prevention test packages:"; echo "$PREV_PKG"
+          go test -v -tags prevention -timeout 300s $PREV_PKG
+
+      # ── ★ 競合検査（per-PR はこの 1 パッケージだけ） ──────────────
+      #
+      # 冒頭の「`-race` をどこに当てるか」が理由。ここを**別のステップに
+      # しているのは、per-PR の増分を step の所要としてログに残すため**である
+      # （上の `Test` に混ぜると、増えたのが競合検査なのかテスト本体なのかを
+      # 後から分けられない）。
+      #
+      # `-v` は付けない。competing goroutine の報告は失敗時に必ず出るので、
+      # 成功時のログを倍にする意味が無い。
+      #
+      # `-count=1` は要る。setup-go がビルドキャッシュを go.sum で鍵付けして
+      # 持ち越すので、**テストの結果キャッシュが効くと 1 件も走らないまま緑に
+      # なる**（ci.yml の server ジョブが同じ注意を書いている）。
+      #
+      # timeout は 600s。競合検査を挟むと同じテストが 1.8 倍かかる（実測）ので、
+      # 上の 300s では打ち切られる余地がある。打ち切られると、何が起きたかを
+      # 説明する assertion も競合の報告も出ないまま赤くなる。
+      - name: Race detector (internal/platform/windows)
+        working-directory: agent
+        shell: bash
+        run: go test -race -count=1 -timeout 600s ./internal/platform/windows/ ./internal/platform/windows/etw/
+
+      # ── ★ 競合検査（全パッケージ。週次・手動だけ） ────────────────
+      #
+      # 2 倍課金のランナーなので、per-PR には置かない。発見が最大 1 週間遅れる
+      # 代わりに、**当たっている範囲は per-PR より広い**（上の discovery が拾う
+      # 13 パッケージ全部と、`prevention` タグ付きの 2 段目）。
+      #
+      # `prevention` タグを週次に回しているのは、**タグが違えば別のビルド構成
+      # ＝ 競合検査の再コンパイルがもう 1 回要る**から。#1863 の赤はこちら側で
+      # 出ているので、覆わないままにはしない。
+      - name: Race detector (all windows packages + prevention tag)
+        if: github.event_name != 'pull_request'
+        working-directory: agent
+        shell: bash
+        run: |
+          PKG=$(
+            {
+              grep -rl --include='*_test.go' -E '^//go:build .*windows' . || true
+              find . -name '*_windows_test.go' || true
+            } | xargs -r -n1 dirname | sort -u
+          )
+          if [ -z "$PKG" ]; then
+            echo "::error::No windows-only test packages found — the discovery glob is broken."
+            exit 1
+          fi
+          go test -race -count=1 -timeout 900s $PKG
+
+          PREV_PKG=$(
+            grep -rl --include='*_test.go' -E '^//go:build .*windows.*prevention|^//go:build .*prevention.*windows' . \
+              | xargs -r -n1 dirname | sort -u
+          )
+          if [ -z "$PREV_PKG" ]; then
+            echo "::error::prevention タグ付きの windows テストが1件も見つかりません。検出条件が壊れています。"
+            exit 1
+          fi
+          go test -race -count=1 -tags prevention -timeout 900s $PREV_PKG
+
+      # ── install.ps1 の真正性検証 ──────────────────────────────────
+      #
+      # Go のテストではないが、**Windows でしか確かめられない**ものなので、唯一の
+      # Windows ランナーであるここに置く。初回インストーラは署名済みマニフェストを
+      # 検証してからバイナリを入れる（台帳 P1-9 残2）。その検証は .NET の ECDsa を
+      # 直に叩いており、**Linux では 1 行も実行できない。**
+      #
+      # 2 つの PowerShell で走らせる。Windows PowerShell 5.1 には
+      # ImportSubjectPublicKeyInfo が無いため SPKI から P-256 の点を自前で取り出して
+      # いる。**5.1 で動くことは 5.1 で動かさないと分からない**（既定の PowerShell が
+      # 5.1 の現場は今も多い）。同じランナーでの追加実行なので、追加コストはほぼ無い。
+      - name: install.ps1 の真正性検証 (PowerShell 7)
+        shell: pwsh
+        run: ./deploy/install/tests/Verify-InstallPs1.ps1
+
+      - name: install.ps1 の真正性検証 (Windows PowerShell 5.1)
+        shell: powershell
+        run: ./deploy/install/tests/Verify-InstallPs1.ps1
+
   # ── macOS (schedule / manual only) ────────────────────────────
   macos-tests:
     timeout-minutes: 20
@@ -122,7 +280,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: agent/go.mod
           cache-dependency-path: agent/go.sum

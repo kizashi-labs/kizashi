@@ -4,20 +4,24 @@ package scheduler
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/edr-platform/server/internal/mailhdr"
+	"html"
 	"log/slog"
-	"net"
-	"net/smtp"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/edr-platform/server/internal/agentstatus"
+	"github.com/edr-platform/server/internal/alertstatus"
+	"github.com/edr-platform/server/internal/mailhdr"
+	"github.com/edr-platform/server/internal/safego"
+	"github.com/edr-platform/server/internal/smtpx"
 	"github.com/edr-platform/server/internal/store"
 )
 
@@ -93,47 +97,51 @@ func (s *ReportScheduler) processDue(ctx context.Context) {
 		return
 	}
 	for _, sched := range due {
-		if err := s.deliver(ctx, sched); err != nil {
+		sent, err := s.deliver(ctx, sched)
+		if err != nil {
 			fail(ctx, err, "レポートメール送信に失敗しました", "id", sched.ID, "name", sched.Name)
 		}
 		// Always advance next_run_at so the record is not re-processed in a
 		// tight loop even when delivery failed.
 		next := store.ComputeNextRun(sched, time.Now().UTC())
-		if err := s.scheduleStore.MarkRun(ctx, sched.ID, next); err != nil {
+		if err := s.scheduleStore.MarkRun(ctx, sched.ID, next, sent > 0); err != nil {
 			fail(ctx, err, "MarkRunに失敗しました", "id", sched.ID)
 		}
 	}
 }
 
-// deliver generates a report body and sends it to all recipients.
-func (s *ReportScheduler) deliver(ctx context.Context, sched *store.ReportSchedule) error {
+// deliver はレポートを作って全宛先へ送り、届けられた宛先の数を返す。
+// 0 のときは「前回送信」を進めない（送っていないものを送ったと見せない）。
+func (s *ReportScheduler) deliver(ctx context.Context, sched *store.ReportSchedule) (int, error) {
 	if s.smtp.host == "" {
 		slog.Warn("SMTP_HOSTが未設定のためレポートメール送信をスキップしました", "id", sched.ID)
-		return nil
+		return 0, nil
 	}
 	if len(sched.Recipients) == 0 {
 		slog.Debug("受信者なしのためレポートをスキップしました", "id", sched.ID)
-		return nil
+		return 0, nil
 	}
 
 	body, err := s.generateReport(ctx, sched)
 	if err != nil {
-		return fmt.Errorf("レポート生成失敗: %w", err)
+		return 0, fmt.Errorf("レポート生成失敗: %w", err)
 	}
 
 	subject := fmt.Sprintf("[EDR Report] %s - %s", sched.Name, time.Now().UTC().Format("2006-01-02"))
-	html := buildReportEmail(sched, body)
+	htmlBody := buildReportEmail(sched, body)
 
+	sent := 0
 	var lastErr error
 	for _, recipient := range sched.Recipients {
-		if err := s.sendEmail(ctx, recipient, subject, html); err != nil {
+		if err := s.sendEmail(ctx, recipient, subject, htmlBody); err != nil {
 			fail(ctx, err, "レポートメール送信失敗", "to", recipient)
 			lastErr = err
 		} else {
+			sent++
 			slog.Info("レポートメールを送信しました", "to", recipient, "schedule", sched.Name)
 		}
 	}
-	return lastErr
+	return sent, lastErr
 }
 
 // generateReport builds a plain-text report body for the given schedule.
@@ -145,12 +153,20 @@ func (s *ReportScheduler) generateReport(ctx context.Context, sched *store.Repor
 	sb.WriteString(fmt.Sprintf("生成日時: %s\n", time.Now().UTC().Format(time.RFC3339)))
 	sb.WriteString("─────────────────────────────────\n\n")
 
+	// ★集計は予定を作ったテナントの行だけで作ります（migration 545）。以前は
+	// どの集計にもテナントの条件が無く、全社のアラート・端末・インシデントを
+	// 予定の宛先へ送っていました。テナントの分からない予定からは作りません。
+	tid := sched.TenantID
+	if tid == "" {
+		return "", fmt.Errorf("予定 %s にテナントがありません", sched.ID)
+	}
+
 	switch sched.ReportType {
 	case "alert_summary":
 		rows, err := s.pool.Query(ctx,
 			`SELECT severity, COUNT(*) FROM alerts
-			 WHERE created_at >= NOW() - INTERVAL '24 hours'
-			 GROUP BY severity ORDER BY severity`)
+			 WHERE created_at >= NOW() - INTERVAL '24 hours' AND tenant_id = $1::uuid
+			 GROUP BY severity ORDER BY severity`, tid)
 		if err != nil {
 			return "", fmt.Errorf("アラートクエリ失敗: %w", err)
 		}
@@ -175,7 +191,7 @@ func (s *ReportScheduler) generateReport(ctx context.Context, sched *store.Repor
 
 	case "agent_status":
 		rows, err := s.pool.Query(ctx,
-			`SELECT status, COUNT(*) FROM agents GROUP BY status ORDER BY status`)
+			`SELECT status, COUNT(*) FROM agents WHERE tenant_id = $1::uuid AND `+agentstatus.NotGoneSQL+` GROUP BY status ORDER BY status`, tid)
 		if err != nil {
 			return "", fmt.Errorf("エージェントクエリ失敗: %w", err)
 		}
@@ -200,7 +216,7 @@ func (s *ReportScheduler) generateReport(ctx context.Context, sched *store.Repor
 
 	case "threat_report":
 		rows, err := s.pool.Query(ctx,
-			`SELECT status, COUNT(*) FROM incidents GROUP BY status ORDER BY status`)
+			`SELECT status, COUNT(*) FROM incidents WHERE tenant_id = $1::uuid GROUP BY status ORDER BY status`, tid)
 		if err != nil {
 			return "", fmt.Errorf("インシデントクエリ失敗: %w", err)
 		}
@@ -227,7 +243,7 @@ func (s *ReportScheduler) generateReport(ctx context.Context, sched *store.Repor
 		// Open incident count
 		var openCount int
 		err := s.pool.QueryRow(ctx,
-			`SELECT COUNT(*) FROM incidents WHERE status NOT IN ('closed', 'resolved')`).
+			`SELECT COUNT(*) FROM incidents WHERE tenant_id = $1::uuid AND status NOT IN (`+alertstatus.IncidentClosedSQL+`)`, tid).
 			Scan(&openCount)
 		if err != nil {
 			return "", fmt.Errorf("オープンインシデントクエリ失敗: %w", err)
@@ -236,7 +252,7 @@ func (s *ReportScheduler) generateReport(ctx context.Context, sched *store.Repor
 
 		// Agent health
 		agentRows, err := s.pool.Query(ctx,
-			`SELECT status, COUNT(*) FROM agents GROUP BY status ORDER BY status`)
+			`SELECT status, COUNT(*) FROM agents WHERE tenant_id = $1::uuid AND `+agentstatus.NotGoneSQL+` GROUP BY status ORDER BY status`, tid)
 		if err != nil {
 			return "", fmt.Errorf("エージェント状態クエリ失敗: %w", err)
 		}
@@ -268,8 +284,8 @@ func (s *ReportScheduler) generateReport(ctx context.Context, sched *store.Repor
 			`SELECT COALESCE(NULLIF(r.name,''), al.title) AS rule_name, COUNT(*) cnt
 			 FROM alerts al
 			 LEFT JOIN rules r ON r.id = al.rule_id
-			 WHERE al.created_at >= NOW() - INTERVAL '24 hours'
-			 GROUP BY 1 ORDER BY cnt DESC LIMIT 5`)
+			 WHERE al.created_at >= NOW() - INTERVAL '24 hours' AND al.tenant_id = $1::uuid
+			 GROUP BY 1 ORDER BY cnt DESC LIMIT 5`, tid)
 		if err != nil {
 			return "", fmt.Errorf("トップアラートクエリ失敗: %w", err)
 		}
@@ -302,15 +318,18 @@ func (s *ReportScheduler) generateReport(ctx context.Context, sched *store.Repor
 		err := s.pool.QueryRow(ctx,
 			`SELECT value FROM system_settings WHERE key = $1`, complianceStatusSettingKey).
 			Scan(&raw)
-		if err != nil {
-			fail(ctx, err, "report: コンプライアンス状況の取得に失敗しました")
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
 			sb.WriteString("コンプライアンス状況:\n  コンプライアンスデータなし\n")
-		} else {
+		case err != nil:
+			// 読めなかったことを「データなし」と書いて送らない。
+			return "", fmt.Errorf("コンプライアンス状況の取得に失敗しました: %w", err)
+		default:
 			sb.WriteString(summarizeComplianceStatus(ctx, raw))
 		}
 
 	default:
-		sb.WriteString("このレポート種別のデータは現在準備中です。\n")
+		return "", fmt.Errorf("レポートの種別 %q は作れません", sched.ReportType)
 	}
 
 	sb.WriteString("\n\nEDR Platform 自動レポートシステム\n")
@@ -425,7 +444,7 @@ func buildReportEmail(sched *store.ReportSchedule, textBody string) string {
                   <td style="width:44px;vertical-align:middle">
                     <div style="width:40px;height:40px;background:#e8002d;border-radius:6px;
                                 text-align:center;line-height:40px;font-size:22px;
-                                font-weight:900;color:#ffffff;letter-spacing:-1px">V</div>
+                                font-weight:900;color:#ffffff;letter-spacing:-1px">N</div>
                   </td>
                   <td style="padding-left:14px;vertical-align:middle">
                     <span style="color:#ffffff;font-size:18px;font-weight:700;
@@ -442,10 +461,10 @@ func buildReportEmail(sched *store.ReportSchedule, textBody string) string {
             <td style="background:#111827;padding:12px 28px;border-left:4px solid #e8002d">
               <span style="color:#e8002d;font-size:13px;font-weight:600;
                            text-transform:uppercase;letter-spacing:0.8px">`)
-	buf.WriteString(sched.ReportType)
+	buf.WriteString(html.EscapeString(sched.ReportType))
 	buf.WriteString(`</span>
               <span style="color:#d1d5db;font-size:15px;font-weight:600;margin-left:10px">`)
-	buf.WriteString(sched.Name)
+	buf.WriteString(html.EscapeString(sched.Name))
 	buf.WriteString(`</span>
             </td>
           </tr>
@@ -464,7 +483,8 @@ func buildReportEmail(sched *store.ReportSchedule, textBody string) string {
                           font-family:'Courier New',Courier,monospace;
                           background:#f9fafb;border:1px solid #e5e7eb;
                           border-radius:6px;padding:16px">`)
-	buf.WriteString(textBody)
+	// アラートの題名など、端末から来た文字列が入る。
+	buf.WriteString(html.EscapeString(textBody))
 	buf.WriteString(`</pre>
             </td>
           </tr>
@@ -510,7 +530,7 @@ func (s *ReportScheduler) sendEmail(ctx context.Context, to, subject, htmlBody s
 	addr := fmt.Sprintf("%s:%d", s.smtp.host, s.smtp.port)
 
 	var msg bytes.Buffer
-	msg.WriteString(fmt.Sprintf("From: EDR Platform <%s>\r\n", mailhdr.Sanitize(s.smtp.from)))
+	msg.WriteString("From: " + mailhdr.From("EDR Platform", s.smtp.from) + "\r\n")
 	msg.WriteString(fmt.Sprintf("To: %s\r\n", mailhdr.Sanitize(to)))
 	msg.WriteString(fmt.Sprintf("Subject: %s\r\n", mailhdr.Sanitize(subject)))
 	msg.WriteString("MIME-Version: 1.0\r\n")
@@ -519,10 +539,10 @@ func (s *ReportScheduler) sendEmail(ctx context.Context, to, subject, htmlBody s
 	msg.WriteString(htmlBody)
 
 	done := make(chan error, 1)
-	go func() {
+	safego.Go("scheduler.ReportScheduler.sendEmail", func() {
 		done <- sendSTARTTLS(addr, s.smtp.host, s.smtp.username, s.smtp.password,
 			s.smtp.from, to, msg.Bytes())
-	}()
+	})
 
 	select {
 	case <-ctx.Done():
@@ -532,49 +552,20 @@ func (s *ReportScheduler) sendEmail(ctx context.Context, to, subject, htmlBody s
 	}
 }
 
-// sendSTARTTLS dials SMTP and upgrades to TLS before authentication, mirroring
-// the implementation in internal/notification/email_notifier.go.
+// sendSTARTTLS は internal/smtpx への委譲。
+//
+// 元のコメントは「internal/notification/email_notifier.go の実装を写した」と
+// 書いてあった —— **写しは揃わなくなる。** 実際 9 個に増えていた（#1027）。
+// 安全側の既定は変えていない: 証明書は検証し、STARTTLS 失敗時に平文へは
+// 落とさない（この経路は元からそうだった）。
 func sendSTARTTLS(addr, host, username, password, from, to string, msg []byte) error {
-	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
-	if err != nil {
-		return fmt.Errorf("SMTP接続失敗: %w", err)
+	_ = addr // ホストとポートは Config から組み立てる
+	port := ""
+	if i := strings.LastIndex(addr, ":"); i >= 0 {
+		port = addr[i+1:]
 	}
-
-	c, err := smtp.NewClient(conn, host)
-	if err != nil {
-		return fmt.Errorf("SMTPクライアント作成失敗: %w", err)
-	}
-	defer c.Close()
-
-	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host}
-	if ok, _ := c.Extension("STARTTLS"); ok {
-		if err := c.StartTLS(tlsCfg); err != nil {
-			return fmt.Errorf("STARTTLS失敗: %w", err)
-		}
-	}
-
-	if username != "" {
-		auth := smtp.PlainAuth("", username, password, host)
-		if err := c.Auth(auth); err != nil {
-			return fmt.Errorf("SMTP認証失敗: %w", err)
-		}
-	}
-
-	if err := c.Mail(from); err != nil {
-		return fmt.Errorf("MAIL FROM失敗: %w", err)
-	}
-	if err := c.Rcpt(to); err != nil {
-		return fmt.Errorf("RCPT TO失敗: %w", err)
-	}
-	w, err := c.Data()
-	if err != nil {
-		return fmt.Errorf("DATA失敗: %w", err)
-	}
-	if _, err := w.Write(msg); err != nil {
-		return fmt.Errorf("メッセージ書き込み失敗: %w", err)
-	}
-	if err := w.Close(); err != nil {
-		return fmt.Errorf("DATA終了失敗: %w", err)
-	}
-	return c.Quit()
+	return smtpx.Send(
+		smtpx.Config{Host: host, Port: port, User: username, Pass: password},
+		from, []string{to}, msg,
+	)
 }

@@ -458,61 +458,6 @@ func TestScanBytes_MatchFields(t *testing.T) {
 	}
 }
 
-// ─── parseCondition ───────────────────────────────────────────
-
-func TestParseCondition(t *testing.T) {
-	tests := []struct {
-		cond     string
-		wantType yaraConditionType
-		wantN    int
-	}{
-		{"any of them", condAnyOf, 0},
-		{"all of them", condAllOf, 0},
-		{"2 of them", condNOf, 2},
-		{"5 of them", condNOf, 5},
-		{"$a and $b", condBool, 0},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.cond, func(t *testing.T) {
-			c := parseCondition(tc.cond)
-			if c.condType != tc.wantType {
-				t.Errorf("condType = %v, want %v", c.condType, tc.wantType)
-			}
-			if tc.wantN != 0 && c.n != tc.wantN {
-				t.Errorf("n = %d, want %d", c.n, tc.wantN)
-			}
-		})
-	}
-}
-
-// ─── evalSimpleBool ───────────────────────────────────────────
-
-func TestEvalSimpleBool(t *testing.T) {
-	tests := []struct {
-		expr string
-		want bool
-	}{
-		{"true", true},
-		{"false", false},
-		{"true || false", true},
-		{"false || false", false},
-		{"true && true", true},
-		{"true && false", false},
-		{"!true", false},
-		{"!false", true},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.expr, func(t *testing.T) {
-			got := evalSimpleBool(tc.expr)
-			if got != tc.want {
-				t.Errorf("evalSimpleBool(%q) = %v, want %v", tc.expr, got, tc.want)
-			}
-		})
-	}
-}
-
 // ─── toUTF16LE ────────────────────────────────────────────────
 
 func TestToUTF16LE(t *testing.T) {
@@ -614,7 +559,7 @@ func TestFindStringMatches_NoPanic(t *testing.T) {
 		},
 		{
 			"empty hex pattern",
-			&yaraString{id: "$h", strType: yaraHex, hexPat: []byte{}},
+			&yaraString{id: "$h", strType: yaraHex},
 			[]byte("anything"),
 			0,
 		},

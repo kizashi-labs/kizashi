@@ -38,7 +38,41 @@ func New(serverURL, agentID, authToken string) *Collector {
 	}
 }
 
-// Execute runs a forensics job and submits the result to the server.
+// MaxResultBytes は結果の上限です。結果は CommandAck.result としてイベント送信に
+// 相乗りし、ingestion の受信上限は 1 通 8 MiB（server/internal/ingestion/handler.go）。
+// ほかのイベントと同じ通に載るので、半分に抑えます。
+const MaxResultBytes = 4 << 20
+
+// Collect runs a forensics job and returns the collected data. The agent sends
+// it back as a CommandAck whose command_id is the job ID (cmd/agent/main.go).
+func (c *Collector) Collect(_ context.Context, req *JobRequest) ([]byte, error) {
+	var data []byte
+	var err error
+
+	switch req.Type {
+	case "process_list":
+		data, err = c.collectProcessList()
+	case "memory_dump":
+		data, err = c.collectMemoryDump(req.ProcessID)
+	case "artifact_collect":
+		data, err = c.collectArtifacts()
+	default:
+		return nil, fmt.Errorf("unknown job type: %s", req.Type)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("collect %s: %w", req.Type, err)
+	}
+	if len(data) > MaxResultBytes {
+		return nil, fmt.Errorf("collect %s: result is %d bytes, over the %d-byte limit", req.Type, len(data), MaxResultBytes)
+	}
+	return data, nil
+}
+
+// Execute runs a forensics job and POSTs the result to the api.
+//
+// Deprecated: the api's /forensics/jobs/:id/result needs a user's JWT, which an
+// agent never has, so this path has never delivered a result. Use Collect and
+// return the data as a CommandAck.
 func (c *Collector) Execute(ctx context.Context, req *JobRequest) error {
 	var data []byte
 	var err error
@@ -168,8 +202,10 @@ func (c *Collector) collectArtifacts() ([]byte, error) {
 				artifacts[path] = string(data)
 			}
 		}
-		if data, err := os.ReadFile("/var/log/lastlog"); err == nil {
-			artifacts["lastlog_size"] = len(data)
+		// lastlog は（最大の UID + 1）× 292 バイトの疎なファイルで、AD・FreeIPA に
+		// 参加した端末では数百 GB になる。大きさだけが要るので読まない。
+		if fi, err := os.Stat("/var/log/lastlog"); err == nil {
+			artifacts["lastlog_size"] = fi.Size()
 		}
 	} else if runtime.GOOS == "windows" {
 		artifacts["note"] = "Windows artifact collection requires additional implementation"

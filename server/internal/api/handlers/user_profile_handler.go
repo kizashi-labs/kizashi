@@ -3,6 +3,7 @@ package handlers
 import (
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/edr-platform/server/internal/store"
 	"github.com/gin-gonic/gin"
@@ -100,8 +101,12 @@ func (h *UserProfileHandler) APIActivity(c *gin.Context) {
 
 	events := make([]apiCallEvent, 0, len(logs))
 	for _, l := range logs {
-		method := l.Action
-		path, _ := l.Details["path"].(string)
+		// 記録（middleware.AuditLogger）は action に "POST /api/v1/…" と 1 つの文字列で
+		// 入れる。分けないと、画面のメソッド欄に経路まで入り、経路欄は空になる。
+		method, path, _ := strings.Cut(l.Action, " ")
+		if p, _ := l.Details["path"].(string); p != "" {
+			path = p
+		}
 		if path == "" {
 			path = l.ResourceID
 		}

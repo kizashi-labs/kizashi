@@ -1,21 +1,17 @@
 // Package scanner provides local on-device file scanning.
-// yara_scanner.go implements a simplified YARA-compatible rule evaluator
-// using pure Go string matching and regexp. It handles a practical subset
-// of YARA syntax sufficient for most endpoint detection use cases.
+// yara_scanner.go implements a YARA-compatible rule evaluator using pure Go
+// string matching and regexp. It handles a subset of YARA (see yara_parse.go);
+// a rule using anything outside that subset is not loaded and is reported by
+// Skipped(), so an unsupported construct never becomes "matches every file".
 package scanner
 
 import (
-	"bufio"
 	"bytes"
-	"encoding/hex"
-	"fmt"
 	"io"
 	"os"
 	"regexp"
-	"strings"
 	"sync"
 	"time"
-	"unicode/utf16"
 )
 
 // ─── Types ────────────────────────────────────────────────────
@@ -45,17 +41,27 @@ const (
 	yaraRegex                       // /pattern/
 )
 
+// maxMatchesPerString caps how many matches of one string are kept per scan.
+// #a や @a[i] はこの範囲で数える（それより多い一致は数えない）。
+const maxMatchesPerString = 100
+
 // yaraString is a compiled YARA string definition.
 type yaraString struct {
-	id       string
-	strType  yaraStringType
-	text     []byte         // for yaraText
-	hexPat   []byte         // for yaraHex
-	regex    *regexp.Regexp // for yaraRegex
-	nocase   bool
-	wide     bool
-	fullword bool
+	id        string
+	anonymous bool // "$ = …"。them / $* からだけ参照される
+	strType   yaraStringType
+	text      []byte         // for yaraText
+	hex       *hexPattern    // for yaraHex
+	regex     *regexp.Regexp // for yaraRegex
+	reSrc     string
+	reFlags   string
+	ascii     bool // 明示の ascii。wide が無ければ ascii として扱う（YARA の既定）
+	nocase    bool
+	wide      bool
+	fullword  bool
 }
+
+func (ys *yaraString) matchASCII() bool { return ys.ascii || !ys.wide }
 
 // yaraRule is a compiled YARA rule.
 type yaraRule struct {
@@ -64,28 +70,17 @@ type yaraRule struct {
 	tags      []string
 	meta      map[string]string
 	strings   []*yaraString
-	condition yaraCondition
-}
-
-type yaraConditionType int
-
-const (
-	condAnyOf yaraConditionType = iota // any of them
-	condAllOf                          // all of them
-	condNOf                            // N of them
-	condBool                           // boolean expression
-)
-
-type yaraCondition struct {
-	condType yaraConditionType
-	n        int    // for condNOf
-	boolExpr string // for condBool
+	cond      boolNode
+	private   bool   // 他のルールから参照されるだけで、一致としては報告しない
+	fp        string // 字句の指紋（同じ本文の再定義を見分ける）
 }
 
 // YARAScanner holds compiled YARA rules and scans files/data.
 type YARAScanner struct {
-	mu    sync.RWMutex
-	rules []*yaraRule
+	mu      sync.RWMutex
+	rules   []*yaraRule
+	skipped []SkippedRule
+	filter  *prefilter // rules から作る。ルールが変わったら nil に戻し、次の走査で作り直す
 }
 
 // NewYARAScanner creates an empty scanner.
@@ -94,34 +89,48 @@ func NewYARAScanner() *YARAScanner {
 }
 
 // LoadRules parses and compiles YARA rule text, adding to the scanner.
+//
+// ★評価できないルールは読み込まず、Skipped() に名前と理由を残す（誤りは返さない）。
+// 1 本読めないだけでバンドル全体を捨てないため。以前は読めない条件を
+// 「一致」に倒していて、手動スキャンで全ファイルに 18 本が一致した（2026-12-06）。
 func (s *YARAScanner) LoadRules(rulesText string) error {
-	rules, err := parseYARAText(rulesText)
-	if err != nil {
-		return err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	known := make(map[string]string, len(s.rules))
+	for _, r := range s.rules {
+		known[r.name] = r.fp
+	}
+	rules, skipped := parseYARAText(rulesText, known)
 	s.rules = append(s.rules, rules...)
+	s.filter = nil
+	s.skipped = append(s.skipped, skipped...)
 	return nil
 }
 
 // ReplaceRules replaces all rules with the given text.
 func (s *YARAScanner) ReplaceRules(rulesText string) error {
-	rules, err := parseYARAText(rulesText)
-	if err != nil {
-		return err
-	}
+	rules, skipped := parseYARAText(rulesText, nil)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rules = rules
+	s.filter = nil
+	s.skipped = skipped
 	return nil
 }
 
-// RuleCount returns the number of loaded rules.
+// RuleCount returns the number of loaded rules (skipped rules are not counted).
 func (s *YARAScanner) RuleCount() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.rules)
+}
+
+// Skipped returns the rules that were not loaded because the scanner cannot
+// evaluate them faithfully, with the reason for each.
+func (s *YARAScanner) Skipped() []SkippedRule {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]SkippedRule(nil), s.skipped...)
 }
 
 // ScanFile scans a file and returns any matching rules.
@@ -138,383 +147,242 @@ func (s *YARAScanner) ScanFile(path string) ([]YARAMatch, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	return s.ScanBytes(data), nil
+	size := int64(len(data))
+	if st, err := f.Stat(); err == nil && st.Size() > size {
+		size = st.Size() // filesize は読んだ分ではなくファイルの大きさ
+	}
+	return s.scan(data, size), nil
 }
 
 // ScanBytes scans a byte slice and returns matching rules.
 func (s *YARAScanner) ScanBytes(data []byte) []YARAMatch {
-	s.mu.RLock()
-	rules := make([]*yaraRule, len(s.rules))
-	copy(rules, s.rules)
-	s.mu.RUnlock()
+	return s.scan(data, int64(len(data)))
+}
 
+func (s *YARAScanner) scan(data []byte, filesize int64) []YARAMatch {
+	rules, filter := s.snapshot()
+	sc := &scanData{data: data, filter: filter}
+	results := make(map[string]bool, len(rules))
 	var matches []YARAMatch
 	for _, rule := range rules {
-		if m := evaluateRule(rule, data); m != nil {
+		m, ok := evaluateRule(rule, sc, filesize, results)
+		results[rule.name] = ok
+		if ok && !rule.private {
 			matches = append(matches, *m)
 		}
 	}
 	return matches
 }
 
-// ─── Rule Parser ─────────────────────────────────────────────
-
-func parseYARAText(text string) ([]*yaraRule, error) {
-	var rules []*yaraRule
-	sc := bufio.NewScanner(strings.NewReader(text))
-
-	var currentRule *yaraRule
-	var section string
-	var ruleText strings.Builder
-
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-
-		// Skip comments
-		if strings.HasPrefix(line, "//") || strings.HasPrefix(line, "/*") {
-			continue
-		}
-
-		// New rule
-		if strings.HasPrefix(line, "rule ") || strings.HasPrefix(line, "private rule ") {
-			if currentRule != nil {
-				rules = append(rules, currentRule)
-			}
-			currentRule = &yaraRule{
-				meta: make(map[string]string),
-			}
-			ruleText.Reset()
-
-			// Parse: rule RuleName : tag1 tag2 {
-			parts := strings.Fields(line)
-			idx := 0
-			if parts[0] == "private" {
-				idx = 1
-			}
-			if idx+1 < len(parts) {
-				currentRule.name = parts[idx+1]
-			}
-			// Tags after ":"
-			colonIdx := strings.Index(line, ":")
-			if colonIdx > 0 {
-				afterColon := strings.TrimSpace(line[colonIdx+1:])
-				afterColon = strings.TrimSuffix(afterColon, "{")
-				currentRule.tags = append(currentRule.tags, strings.Fields(afterColon)...)
-			}
-			section = ""
-			continue
-		}
-
-		if currentRule == nil {
-			continue
-		}
-
-		if line == "meta:" {
-			section = "meta"
-			continue
-		}
-		if line == "strings:" {
-			section = "strings"
-			continue
-		}
-		if line == "condition:" {
-			section = "condition"
-			continue
-		}
-		if line == "}" {
-			if section == "condition" {
-				// Condition is in ruleText
-				condStr := strings.TrimSpace(ruleText.String())
-				currentRule.condition = parseCondition(condStr)
-				ruleText.Reset()
-			}
-			if currentRule.name != "" {
-				rules = append(rules, currentRule)
-			}
-			currentRule = nil
-			section = ""
-			continue
-		}
-
-		switch section {
-		case "meta":
-			if idx := strings.Index(line, "="); idx > 0 {
-				k := strings.TrimSpace(line[:idx])
-				v := strings.Trim(strings.TrimSpace(line[idx+1:]), "\"")
-				currentRule.meta[k] = v
-			}
-		case "strings":
-			ys, err := parseYARAString(line)
-			if err == nil && ys != nil {
-				currentRule.strings = append(currentRule.strings, ys)
-			}
-		case "condition":
-			ruleText.WriteString(line + " ")
-		}
+// snapshot returns the current rules and the prefilter built from them.
+func (s *YARAScanner) snapshot() ([]*yaraRule, *prefilter) {
+	s.mu.RLock()
+	rules, filter := append([]*yaraRule(nil), s.rules...), s.filter
+	s.mu.RUnlock()
+	if filter != nil {
+		return rules, filter
 	}
-
-	if currentRule != nil && currentRule.name != "" {
-		rules = append(rules, currentRule)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.filter == nil {
+		s.filter = newPrefilter(s.rules)
 	}
-
-	return rules, sc.Err()
+	return append([]*yaraRule(nil), s.rules...), s.filter
 }
 
-func parseYARAString(line string) (*yaraString, error) {
-	// $id = "text" [modifiers]
-	// $id = { hex }
-	// $id = /regex/ [modifiers]
-	if !strings.HasPrefix(line, "$") {
-		return nil, fmt.Errorf("not a string line")
-	}
+// scanData は 1 回の走査で使い回すもの（nocase 用の小文字化を 1 度だけ作る）。
+type scanData struct {
+	data  []byte
+	lower []byte
+	pe    *peInfo // pe モジュールの値（使うルールが来たときに 1 度だけ読む）
 
-	eqIdx := strings.Index(line, "=")
-	if eqIdx < 0 {
-		return nil, fmt.Errorf("no = in string definition")
-	}
-
-	ys := &yaraString{
-		id: strings.TrimSpace(line[:eqIdx]),
-	}
-	rest := strings.TrimSpace(line[eqIdx+1:])
-
-	if strings.HasPrefix(rest, "\"") {
-		// Text string
-		ys.strType = yaraText
-		endQuote := strings.Index(rest[1:], "\"")
-		if endQuote < 0 {
-			return nil, fmt.Errorf("unterminated string")
-		}
-		text := rest[1 : endQuote+1]
-		// Handle escape sequences
-		text = strings.ReplaceAll(text, "\\n", "\n")
-		text = strings.ReplaceAll(text, "\\t", "\t")
-		text = strings.ReplaceAll(text, "\\\\", "\\")
-		ys.text = []byte(text)
-
-		mods := strings.TrimSpace(rest[endQuote+2:])
-		applyModifiers(ys, mods)
-
-	} else if strings.HasPrefix(rest, "{") {
-		// Hex string
-		ys.strType = yaraHex
-		endBrace := strings.Index(rest, "}")
-		if endBrace < 0 {
-			return nil, fmt.Errorf("unterminated hex string")
-		}
-		hexStr := rest[1:endBrace]
-		// Remove spaces and comments
-		hexStr = regexp.MustCompile(`\s+`).ReplaceAllString(hexStr, "")
-		hexStr = regexp.MustCompile(`\[.*?\]`).ReplaceAllString(hexStr, "??") // wildcards
-		hexStr = strings.ReplaceAll(hexStr, "?", "0")
-		b, err := hex.DecodeString(hexStr)
-		if err != nil {
-			return nil, err
-		}
-		ys.hexPat = b
-
-	} else if strings.HasPrefix(rest, "/") {
-		// Regex
-		ys.strType = yaraRegex
-		endSlash := strings.LastIndex(rest[1:], "/")
-		if endSlash < 0 {
-			return nil, fmt.Errorf("unterminated regex")
-		}
-		pattern := rest[1 : endSlash+1]
-		mods := ""
-		if endSlash+2 < len(rest) {
-			mods = rest[endSlash+2:]
-		}
-		flags := ""
-		if strings.Contains(mods, "i") || strings.Contains(mods, "nocase") {
-			flags = "(?i)"
-		}
-		re, err := regexp.Compile(flags + pattern)
-		if err != nil {
-			return nil, err
-		}
-		ys.regex = re
-		applyModifiers(ys, mods)
-	}
-
-	return ys, nil
+	filter *prefilter // nil なら絞らない（全部を探す）
+	hinted []bool     // filter.scan の結果（最初に要ったときに 1 度だけ作る）
 }
 
-func applyModifiers(ys *yaraString, mods string) {
-	mods = strings.ToLower(mods)
-	ys.nocase = strings.Contains(mods, "nocase")
-	ys.wide = strings.Contains(mods, "wide")
-	ys.fullword = strings.Contains(mods, "fullword")
+// mayMatch reports whether ys can occur in the data (false means it cannot).
+func (d *scanData) mayMatch(ys *yaraString) bool {
+	if d.filter == nil {
+		return true
+	}
+	if d.hinted == nil {
+		d.hinted = d.filter.scan(d.folded())
+	}
+	return d.filter.mayMatch(ys, d.hinted)
 }
 
-func parseCondition(cond string) yaraCondition {
-	cond = strings.TrimSpace(strings.ToLower(cond))
-	if cond == "any of them" {
-		return yaraCondition{condType: condAnyOf}
+func (d *scanData) folded() []byte {
+	if d.lower == nil {
+		d.lower = asciiLower(d.data)
 	}
-	if cond == "all of them" {
-		return yaraCondition{condType: condAllOf}
+	return d.lower
+}
+
+// asciiLower lowercases A-Z only, so the result has the same length as b.
+// bytes.ToLower は非 ASCII で長さが変わり、オフセットがずれて落ちた（過去の panic）。
+// YARA の nocase も ASCII の大文字小文字だけを同一視する。
+func asciiLower(b []byte) []byte {
+	out := make([]byte, len(b))
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		out[i] = c
 	}
-	if strings.HasSuffix(cond, "of them") {
-		var n int
-		fmt.Sscanf(cond, "%d", &n)
-		return yaraCondition{condType: condNOf, n: n}
-	}
-	return yaraCondition{condType: condBool, boolExpr: cond}
+	return out
 }
 
 // ─── Rule Evaluator ───────────────────────────────────────────
 
-func evaluateRule(rule *yaraRule, data []byte) *YARAMatch {
-	// Find all matching strings
-	stringMatches := make(map[string][]YARAStringMatch)
-	for _, ys := range rule.strings {
-		matches := findStringMatches(ys, data)
-		if len(matches) > 0 {
-			stringMatches[ys.id] = matches
-		}
+func evaluateRule(rule *yaraRule, sc *scanData, filesize int64, results map[string]bool) (*YARAMatch, bool) {
+	ctx := &evalCtx{data: sc.data, filesize: filesize, matches: map[*yaraString]*strMatches{}, rules: results, sd: sc}
+	if rule.cond == nil || rule.cond.evalB(ctx) != triTrue {
+		return nil, false
 	}
-
-	// Evaluate condition
-	var matched bool
-	switch rule.condition.condType {
-	case condAnyOf:
-		matched = len(stringMatches) > 0
-	case condAllOf:
-		matched = len(stringMatches) == len(rule.strings)
-	case condNOf:
-		matched = len(stringMatches) >= rule.condition.n
-	case condBool:
-		matched = evalBoolCondition(rule.condition.boolExpr, stringMatches)
-	}
-
-	if !matched {
-		return nil
-	}
-
 	m := &YARAMatch{
 		RuleName:  rule.name,
 		Namespace: rule.namespace,
 		Tags:      rule.tags,
 		Meta:      rule.meta,
 	}
-	for _, matches := range stringMatches {
-		m.Strings = append(m.Strings, matches...)
+	for _, ys := range rule.strings {
+		// 条件が見なかった文字列も、報告のためにここで探す
+		m.Strings = append(m.Strings, ctx.sm(ys).list()...)
 	}
-	return m
+	return m, true
 }
 
-func evalBoolCondition(expr string, matches map[string][]YARAStringMatch) bool {
-	// Simple evaluator: replace $var with true/false and evaluate
-	expr = strings.TrimSpace(expr)
+// findStringMatches matches one string alone (used by tests).
+func findStringMatches(ys *yaraString, data []byte) []YARAStringMatch {
+	return findMatches(ys, &scanData{data: data}).list()
+}
 
-	// Replace $identifier with true/false
-	re := regexp.MustCompile(`\$\w+`)
-	result := re.ReplaceAllStringFunc(expr, func(id string) string {
-		if _, ok := matches[id]; ok {
-			return "true"
+func isAlnum(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// fullwordOK reports whether data[start:end] is delimited by non-alphanumeric
+// characters (for wide matches, by non-alphanumeric UTF-16LE characters).
+func fullwordOK(data []byte, start, end int, isWide bool) bool {
+	if isWide {
+		if start >= 2 && isAlnum(data[start-2]) && data[start-1] == 0 {
+			return false
 		}
-		return "false"
-	})
-
-	// Simple AND/OR evaluation (handles: $a and $b, $a or $b, not $a)
-	result = strings.ToLower(result)
-	result = strings.ReplaceAll(result, " and ", " && ")
-	result = strings.ReplaceAll(result, " or ", " || ")
-	result = strings.ReplaceAll(result, "not ", "!")
-
-	return evalSimpleBool(result)
-}
-
-func evalSimpleBool(expr string) bool {
-	expr = strings.TrimSpace(expr)
-	if expr == "true" {
+		if end+1 < len(data) && isAlnum(data[end]) && data[end+1] == 0 {
+			return false
+		}
 		return true
 	}
-	if expr == "false" {
+	if start > 0 && isAlnum(data[start-1]) {
 		return false
 	}
-	// Handle "x || y"
-	if idx := strings.Index(expr, "||"); idx > 0 {
-		return evalSimpleBool(expr[:idx]) || evalSimpleBool(expr[idx+2:])
+	if end < len(data) && isAlnum(data[end]) {
+		return false
 	}
-	// Handle "x && y"
-	if idx := strings.Index(expr, "&&"); idx > 0 {
-		return evalSimpleBool(expr[:idx]) && evalSimpleBool(expr[idx+2:])
-	}
-	// Handle "!x"
-	if strings.HasPrefix(expr, "!") {
-		return !evalSimpleBool(expr[1:])
-	}
-	return false
+	return true
 }
 
-func findStringMatches(ys *yaraString, data []byte) []YARAStringMatch {
-	var results []YARAStringMatch
-
+func findMatches(ys *yaraString, sc *scanData) *strMatches {
+	data := sc.data
 	switch ys.strType {
 	case yaraText:
-		pattern := ys.text
-		searchData := data
-		if ys.nocase {
-			pattern = bytes.ToLower(pattern)
-			searchData = bytes.ToLower(data)
+		// ascii と wide は別々に探し、位置の順に混ぜてから残す件数で切る
+		// （@a[i] は位置の順で引く）。個数は残さない分も数える。
+		search := func(pattern []byte, isWide bool) *strMatches {
+			out := &strMatches{exact: true}
+			// An empty pattern makes bytes.Index always return 0 — nothing to match.
+			if len(pattern) == 0 {
+				return out
+			}
+			hay := data
+			if ys.nocase {
+				pattern = asciiLower(pattern)
+				hay = sc.folded()
+			}
+			offset := 0
+			for offset <= len(hay) {
+				idx := bytes.Index(hay[offset:], pattern)
+				if idx < 0 {
+					break
+				}
+				abs := offset + idx
+				end := abs + len(pattern)
+				if !ys.fullword || fullwordOK(data, abs, end, isWide) {
+					out.total++
+					if len(out.items) < maxMatchesPerString {
+						out.items = append(out.items, YARAStringMatch{
+							Identifier: ys.id,
+							Offset:     int64(abs),
+							Data:       data[abs:end],
+						})
+					}
+				}
+				offset = abs + 1
+			}
+			return out
 		}
-		// An empty pattern makes bytes.Index always return 0, which would walk
-		// offset one past len(searchData) and panic (slice bounds out of range).
-		// A zero-length string never "matches" meaningfully — skip it.
-		if len(pattern) == 0 {
-			break
+		var a, w *strMatches
+		if ys.matchASCII() {
+			a = search(ys.text, false)
 		}
-		offset := 0
-		for {
-			idx := bytes.Index(searchData[offset:], pattern)
-			if idx < 0 {
-				break
-			}
-			abs := offset + idx
-			// Under nocase, searchData is bytes.ToLower(data), whose length can
-			// diverge from data for non-ASCII bytes; clamp so indices derived
-			// from searchData never slice data out of range.
-			ds, de := abs, abs+len(pattern)
-			if ds > len(data) {
-				ds = len(data)
-			}
-			if de > len(data) {
-				de = len(data)
-			}
-			results = append(results, YARAStringMatch{
-				Identifier: ys.id,
-				Offset:     int64(abs),
-				Data:       data[ds:de],
-			})
-			offset = abs + 1
-			if len(results) >= 100 { // cap matches per string
-				break
-			}
-		}
-		// Wide string matching (UTF-16LE)
 		if ys.wide {
-			wide := toUTF16LE(ys.text)
-			results = append(results, findBytesAll(ys.id, data, wide)...)
+			w = search(toUTF16LE(ys.text), true)
 		}
+		return mergeMatches(a, w)
 
 	case yaraHex:
-		results = findBytesAll(ys.id, data, ys.hexPat)
+		if ys.hex != nil {
+			return findHexMatches(ys.id, ys.hex, data)
+		}
 
 	case yaraRegex:
-		locs := ys.regex.FindAllIndex(data, 100)
+		if ys.regex == nil {
+			break
+		}
+		// 正規表現は全部を数えない（大きなファイルで位置の一覧が膨らむ）。
+		// 上限に届いたら個数は「数え切れていない」とする。
+		locs := ys.regex.FindAllIndex(data, maxMatchesPerString)
+		out := &strMatches{exact: len(locs) < maxMatchesPerString}
 		for _, loc := range locs {
-			results = append(results, YARAStringMatch{
+			if loc[1] == loc[0] {
+				continue // 空の一致は一致に数えない
+			}
+			if ys.fullword && !fullwordOK(data, loc[0], loc[1], false) {
+				continue
+			}
+			out.total++
+			out.items = append(out.items, YARAStringMatch{
 				Identifier: ys.id,
 				Offset:     int64(loc[0]),
 				Data:       data[loc[0]:loc[1]],
 			})
 		}
+		return out
 	}
+	return &strMatches{exact: true}
+}
 
-	return results
+// mergeMatches merges two offset-ordered match sets, keeping the first
+// maxMatchesPerString by file offset.
+func mergeMatches(a, b *strMatches) *strMatches {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	out := &strMatches{total: a.total + b.total, exact: a.exact && b.exact}
+	i, j := 0, 0
+	for len(out.items) < maxMatchesPerString && (i < len(a.items) || j < len(b.items)) {
+		if j >= len(b.items) || (i < len(a.items) && a.items[i].Offset <= b.items[j].Offset) {
+			out.items = append(out.items, a.items[i])
+			i++
+		} else {
+			out.items = append(out.items, b.items[j])
+			j++
+		}
+	}
+	return out
 }
 
 func findBytesAll(id string, data, pattern []byte) []YARAStringMatch {
@@ -537,21 +405,19 @@ func findBytesAll(id string, data, pattern []byte) []YARAStringMatch {
 			Data:       data[abs : abs+len(pattern)],
 		})
 		offset = abs + 1
-		if len(results) >= 100 {
+		if len(results) >= maxMatchesPerString {
 			break
 		}
 	}
 	return results
 }
 
+// toUTF16LE widens each byte to two (byte, 0x00), as YARA's "wide" does.
+// YARA は文字コードを解釈せず、1 バイトごとに 0 を挟むだけ。
 func toUTF16LE(b []byte) []byte {
-	runes := []rune(string(b))
-	buf := make([]byte, 0, len(runes)*2)
-	for _, r := range runes {
-		u := utf16.Encode([]rune{r})
-		for _, v := range u {
-			buf = append(buf, byte(v), byte(v>>8))
-		}
+	buf := make([]byte, 0, len(b)*2)
+	for _, c := range b {
+		buf = append(buf, c, 0)
 	}
 	return buf
 }

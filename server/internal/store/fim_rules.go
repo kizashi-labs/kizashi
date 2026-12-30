@@ -23,6 +23,8 @@ type FIMRule struct {
 }
 
 // FIMRuleStore handles fim_rules database operations.
+//
+// 規則はテナントのもの（migration 507）。どの操作もテナントを受け取って絞る。
 type FIMRuleStore struct {
 	pool *pgxpool.Pool
 }
@@ -53,6 +55,7 @@ func scanFIMRule(row pgx.Row) (*FIMRule, error) {
 
 // FIMRuleFilter holds optional filters for listing FIM rules.
 type FIMRuleFilter struct {
+	TenantID string // List では必須
 	Enabled  *bool
 	Severity string
 	Limit    int
@@ -93,11 +96,19 @@ func fimRuleListWhere(f FIMRuleFilter) (string, []interface{}) {
 		args = append(args, f.Severity)
 		idx++
 	}
+	if f.TenantID != "" {
+		where += fmt.Sprintf(" AND tenant_id = $%d::uuid", idx)
+		args = append(args, f.TenantID)
+		idx++
+	}
 	_ = idx
 	return where, args
 }
 
 func (s *FIMRuleStore) List(ctx context.Context, f FIMRuleFilter) ([]*FIMRule, int, error) {
+	if f.TenantID == "" {
+		return nil, 0, errTenantRequired
+	}
 	f.Limit = clampFIMRuleLimit(f.Limit)
 	where, args := fimRuleListWhere(f)
 	idx := len(args) + 1
@@ -136,10 +147,10 @@ func (s *FIMRuleStore) List(ctx context.Context, f FIMRuleFilter) ([]*FIMRule, i
 }
 
 // Get returns a single FIM rule by ID.
-func (s *FIMRuleStore) Get(ctx context.Context, id string) (*FIMRule, error) {
+func (s *FIMRuleStore) Get(ctx context.Context, tenantID, id string) (*FIMRule, error) {
 	row := s.pool.QueryRow(ctx, fmt.Sprintf(
-		"SELECT %s FROM fim_rules WHERE id = $1", fimSelectCols,
-	), id)
+		"SELECT %s FROM fim_rules WHERE id = $1 AND tenant_id = $2::uuid", fimSelectCols,
+	), id, tenantID)
 	r, err := scanFIMRule(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -152,6 +163,7 @@ func (s *FIMRuleStore) Get(ctx context.Context, id string) (*FIMRule, error) {
 
 // CreateFIMRuleInput holds fields for inserting a new FIM rule.
 type CreateFIMRuleInput struct {
+	TenantID        string // 必須
 	Name            string
 	Path            string
 	Recursive       bool
@@ -162,6 +174,9 @@ type CreateFIMRuleInput struct {
 
 // Create inserts a new FIM rule and returns the created record.
 func (s *FIMRuleStore) Create(ctx context.Context, in CreateFIMRuleInput) (*FIMRule, error) {
+	if in.TenantID == "" {
+		return nil, errTenantRequired
+	}
 	if in.ExcludePatterns == nil {
 		in.ExcludePatterns = []string{}
 	}
@@ -170,10 +185,10 @@ func (s *FIMRuleStore) Create(ctx context.Context, in CreateFIMRuleInput) (*FIMR
 	}
 
 	row := s.pool.QueryRow(ctx, fmt.Sprintf(`
-		INSERT INTO fim_rules (name, path, recursive, exclude_patterns, enabled, severity)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO fim_rules (name, path, recursive, exclude_patterns, enabled, severity, tenant_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7::uuid)
 		RETURNING %s`, fimSelectCols),
-		in.Name, in.Path, in.Recursive, in.ExcludePatterns, in.Enabled, in.Severity,
+		in.Name, in.Path, in.Recursive, in.ExcludePatterns, in.Enabled, in.Severity, in.TenantID,
 	)
 	r, err := scanFIMRule(row)
 	if err != nil {
@@ -193,7 +208,7 @@ type UpdateFIMRuleInput struct {
 }
 
 // Update modifies an existing FIM rule and returns the updated record.
-func (s *FIMRuleStore) Update(ctx context.Context, id string, in UpdateFIMRuleInput) (*FIMRule, error) {
+func (s *FIMRuleStore) Update(ctx context.Context, tenantID, id string, in UpdateFIMRuleInput) (*FIMRule, error) {
 	if in.ExcludePatterns == nil {
 		in.ExcludePatterns = []string{}
 	}
@@ -206,9 +221,9 @@ func (s *FIMRuleStore) Update(ctx context.Context, id string, in UpdateFIMRuleIn
 			exclude_patterns = $5,
 			enabled          = $6,
 			severity         = $7
-		WHERE id = $1
+		WHERE id = $1 AND tenant_id = $8::uuid
 		RETURNING %s`, fimSelectCols),
-		id, in.Name, in.Path, in.Recursive, in.ExcludePatterns, in.Enabled, in.Severity,
+		id, in.Name, in.Path, in.Recursive, in.ExcludePatterns, in.Enabled, in.Severity, tenantID,
 	)
 	r, err := scanFIMRule(row)
 	if err != nil {
@@ -221,8 +236,8 @@ func (s *FIMRuleStore) Update(ctx context.Context, id string, in UpdateFIMRuleIn
 }
 
 // Delete removes a FIM rule by ID.
-func (s *FIMRuleStore) Delete(ctx context.Context, id string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM fim_rules WHERE id = $1`, id)
+func (s *FIMRuleStore) Delete(ctx context.Context, tenantID, id string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM fim_rules WHERE id = $1 AND tenant_id = $2::uuid`, id, tenantID)
 	if err != nil {
 		return fmt.Errorf("fim_rules delete: %w", err)
 	}
@@ -233,11 +248,11 @@ func (s *FIMRuleStore) Delete(ctx context.Context, id string) error {
 }
 
 // Toggle flips the enabled state of a FIM rule and returns the updated record.
-func (s *FIMRuleStore) Toggle(ctx context.Context, id string) (*FIMRule, error) {
+func (s *FIMRuleStore) Toggle(ctx context.Context, tenantID, id string) (*FIMRule, error) {
 	row := s.pool.QueryRow(ctx, fmt.Sprintf(`
 		UPDATE fim_rules SET enabled = NOT enabled
-		WHERE id = $1
-		RETURNING %s`, fimSelectCols), id)
+		WHERE id = $1 AND tenant_id = $2::uuid
+		RETURNING %s`, fimSelectCols), id, tenantID)
 	r, err := scanFIMRule(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

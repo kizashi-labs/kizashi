@@ -101,7 +101,7 @@ set -e
 rm -f "/tmp/gotest.$$.json"
 
 # ── Alertmanager ────────────────────────────────────────────────────────────
-# **Go の検査だけでは足りません。** `deploy/alertmanager.yml` は Go から
+# **Go の検査だけでは足りません。** `deploy/alertmanager/alertmanager.yml` は Go から
 # 読まれないので、`go test ./...` は1行も触りません。フィールド名が
 # v0.27 のスキーマに合っているかは**起動して初めて分かります。**
 #

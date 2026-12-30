@@ -2,6 +2,7 @@
 
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiFetch } from '@/lib/api'
+import { inEdition } from '@/lib/edition'
 
 export interface FavoriteItem {
   href: string
@@ -31,6 +32,7 @@ export function useFavorites() {
     queryKey: QUERY_KEY,
     queryFn: fetchFavorites,
     staleTime: 60_000,
+    enabled: inEdition('favorites'),
   })
 
   const mutation = useMutation({

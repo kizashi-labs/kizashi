@@ -79,10 +79,10 @@ MTTR_NOW = """\tif !ReadOK(c, h.Pool.QueryRow(ctx, fmt.Sprintf(`
 \t\t\tJOIN (
 \t\t\t\tSELECT DISTINCT ON (alert_id) alert_id, changed_at
 \t\t\t\tFROM alert_status_changes
-\t\t\t\tWHERE to_status = 'resolved'
+\t\t\t\tWHERE to_status = 'resolved' AND from_status IS NOT NULL -- 015 が埋めた最初の記録は解決ではない
 \t\t\t\tORDER BY alert_id, changed_at ASC
 \t\t\t) asc2 ON asc2.alert_id = a.id
-\t\t\tWHERE a.created_at >= NOW() - INTERVAL '%d days'`, days)).Scan(&mttrHrs)) {
+\t\t\tWHERE a.created_at >= NOW() - INTERVAL '%d days' AND a.tenant_id = $1::uuid`, days), tenantID).Scan(&mttrHrs)) {
 \t\treturn
 \t}
 """
@@ -95,10 +95,10 @@ MTTR_WAS = """\t_ = h.Pool.QueryRow(ctx, fmt.Sprintf(`
 \t\t\tJOIN (
 \t\t\t\tSELECT DISTINCT ON (alert_id) alert_id, changed_at
 \t\t\t\tFROM alert_status_changes
-\t\t\t\tWHERE to_status = 'resolved'
+\t\t\t\tWHERE to_status = 'resolved' AND from_status IS NOT NULL -- 015 が埋めた最初の記録は解決ではない
 \t\t\t\tORDER BY alert_id, changed_at ASC
 \t\t\t) asc2 ON asc2.alert_id = a.id
-\t\t\tWHERE a.created_at >= NOW() - INTERVAL '%d days'`, days)).Scan(&mttrHrs)
+\t\t\tWHERE a.created_at >= NOW() - INTERVAL '%d days' AND a.tenant_id = $1::uuid`, days), tenantID).Scan(&mttrHrs)
 """
 
 # リスクスコアの脆弱性件数。**1文ではなくブロックごと戻します** ——
@@ -175,11 +175,11 @@ CASES = [
      '端末のリスクスコアが、読めなかった脆弱性 0 件で計算される'
      '（**危険な端末が安全に見えます**）'),
 
-    (T, 'const discardedHandlerReads = 9', 'const discardedHandlerReads = 400',
+    (T, 'const discardedHandlerReads = 0', 'const discardedHandlerReads = 400',
      '留めている数を実測から引き離す（増えても気づかなくなる）'),
     (T, 'const discardedHandlerReadsShown = 0', 'const discardedHandlerReadsShown = 400',
      '応答に入る数を留めなくなる'),
-    (T, 'const discardedHandlerReadsAggregate = 6', 'const discardedHandlerReadsAggregate = 400',
+    (T, 'const discardedHandlerReadsAggregate = 0', 'const discardedHandlerReadsAggregate = 400',
      '集計の数を留めなくなる'),
     (T, '\tcase got < want:\n\t\treturn pinShrank\n', '',
      '減っても留めている数を下げさせなくなる（**次に増えても'

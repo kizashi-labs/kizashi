@@ -1,4 +1,4 @@
-//go:build !(linux && ebpf && prevention) && !(darwin && esf && cgo)
+//go:build !(linux && ebpf && prevention) && !(darwin && esf && cgo) && !(windows && prevention)
 
 package buildvariant
 

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/edr-platform/server/internal/aiconsent"
 	"github.com/edr-platform/server/internal/isolation"
 )
 
@@ -110,6 +111,8 @@ type AIAgent struct {
 	store      AlertStore
 	commander  AgentCommander
 	isolator   Isolator
+	// consent は外部送信の同意（aiconsent）。nil なら送らない。
+	consent aiconsent.Gate
 }
 
 // AlertStore retrieves event history for context.
@@ -154,6 +157,10 @@ func NewAIAgent(apiKey string, store AlertStore, commander AgentCommander, isola
 	}
 }
 
+// SetConsent は外部送信の同意を読む口を渡す（起動時に 1 回）。nil のままなら
+// 送らない。cmd/detection は aiconsent.ForPool(pool).Allowed を渡す。
+func (a *AIAgent) SetConsent(g aiconsent.Gate) { a.consent = g }
+
 // SetModel overrides the default Claude model.
 func (a *AIAgent) SetModel(model string) {
 	a.model = model
@@ -162,6 +169,14 @@ func (a *AIAgent) SetModel(model string) {
 // AnalyzeThreat sends a suspicious alert to Claude for deep analysis
 // and executes auto-response actions based on the AI decision.
 func (a *AIAgent) AnalyzeThreat(ctx context.Context, alert *Alert) (*ThreatAnalysis, error) {
+	// ★**アラートと端末の直近イベントを Anthropic へ送るので、管理者の同意が要る。**
+	// 検知エンジンは別プロセスで HTTP を通らないので、RequireAIOptIn は効かない。
+	// 以前は CLAUDE_API_KEY と EDR_AI_ENABLED だけで送っていた。
+	// イベントを読む前に止める（送らないなら読む必要が無い）。
+	if err := aiconsent.Check(ctx, a.consent, aiconsent.PathDetectionAI); err != nil {
+		return nil, err
+	}
+
 	// Gather context: recent events from this endpoint
 	recentEvents, _ := a.store.GetRecentEvents(alert.AgentID, 20)
 	alertHistory, _ := a.store.GetAlertHistory(alert.AgentID, 7)

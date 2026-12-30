@@ -75,6 +75,32 @@ func dbSigmaRulesEnabled() bool {
 // a pgx dependency; the assertion happens here. A pool of the wrong type is not
 // an error to swallow — it means the caller wired something else — but it must
 // not take the api server down either, so it is logged and skipped.
+// dbSigmaRow is one row of the `rules` query above.
+//
+// **It exists so the mapping row → evaluator can be tested without a database.**
+// The previous shape passed the scanned locals straight into loadDBRule inside
+// the scan loop, and that call site is exactly where `id` went missing: a test
+// calling loadDBRule directly still passed while the real path dropped the id
+// (実測 2026-09-15 —— 変異を入れても検査が緑のままだった).
+type dbSigmaRow struct {
+	ID        string // rules.id → alerts.rule_id
+	Name      string
+	Content   string
+	MitreTags []string
+	Severity  int
+	Platform  []string
+	TenantID  string // rules.tenant_id。"" は共有（段階 2）
+}
+
+// loadDBRuleRow compiles one `rules` row into the evaluator.
+//
+// **id も必ず運ぶ。** これが欠けると alerts.rule_id が NULL になり、
+// alerts↔rules を結合する側（InertRules / MonitorFP）からは「一度も発火して
+// いないルール」と見分けがつかなくなる。
+func (e *SigmaEvaluator) loadDBRuleRow(r dbSigmaRow) error {
+	return e.loadDBRuleInTenant(r.Content, sigmaTagsFromColumn(r.MitreTags), r.Severity, r.Platform, r.ID, r.TenantID)
+}
+
 func loadSigmaRulesFromPoolTyped(e *SigmaEvaluator, pool interface{}) error {
 	if !dbSigmaRulesEnabled() {
 		slog.Warn("sigma_db: DB 由来の Sigma ルールは環境変数で無効化されています",
@@ -92,7 +118,11 @@ func loadSigmaRulesFromPoolTyped(e *SigmaEvaluator, pool interface{}) error {
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// **全テナントを名乗って読む**（migration 568）。rules には RLS があり、名乗らない
+	// 接続には共有のルールしか見えない —— テナントのルールが黙って評価から抜ける。
+	// 呼び手（起動時・rules.invalidate の読み直し）はどちらも本体の ctx を渡さないので、
+	// ここで張る。detachedSystemContext は WithSystemAccess(context.Background())。
+	ctx, cancel := context.WithTimeout(detachedSystemContext(), 30*time.Second)
 	defer cancel()
 
 	// `enabled = true` alone is the right predicate: migration 292 established
@@ -106,8 +136,8 @@ func loadSigmaRulesFromPoolTyped(e *SigmaEvaluator, pool interface{}) error {
 	// See LoadRuleWithFallbackTags for why dropping it would also break
 	// cross-engine deduplication, not just the alert's MITRE field.
 	rows, err := p.Query(ctx, `
-		SELECT name, content, COALESCE(mitre_tags, '{}'), COALESCE(severity, 0),
-		       COALESCE(platform, '{}')
+		SELECT id::text, name, content, COALESCE(mitre_tags, '{}'), COALESCE(severity, 0),
+		       COALESCE(platform, '{}'), COALESCE(tenant_id::text, '')
 		  FROM rules
 		 WHERE enabled = true
 		   AND type = 'sigma'
@@ -128,18 +158,23 @@ func loadSigmaRulesFromPoolTyped(e *SigmaEvaluator, pool interface{}) error {
 	var loaded, failed, skipped int
 	var failedNames []string
 	for rows.Next() {
-		var name, content string
-		var mitreTags, platform []string
-		var severity int
-		if err := rows.Scan(&name, &content, &mitreTags, &severity, &platform); err != nil {
+		var row dbSigmaRow
+		if err := rows.Scan(&row.ID, &row.Name, &row.Content, &row.MitreTags, &row.Severity, &row.Platform, &row.TenantID); err != nil {
 			failed++
 			continue
 		}
-		title := sigmaTitleOf(content)
+		title := sigmaTitleOf(row.Content)
 		if title == "" {
-			title = name
+			title = row.Name
 		}
-		if existing[title] {
+		// 題名の衝突は**同じ持ち主の中で**見る（段階 2）。テナントのルールが共有の
+		// ルールやビルトインと同じ題名でも、ほかのテナントには効かないので両方を残す。
+		// テナント同士の同名も互いに当たらない。
+		key := title
+		if row.TenantID != "" {
+			key = row.TenantID + "\x00" + title
+		}
+		if existing[key] {
 			skipped++
 			continue
 		}
@@ -148,16 +183,16 @@ func loadSigmaRulesFromPoolTyped(e *SigmaEvaluator, pool interface{}) error {
 		// the column would silently remove OS scoping — a macOS-only rule would
 		// start matching Linux telemetry, which is exactly what was measured on a
 		// benign fleet before this was wired.
-		if err := e.loadDBRule(content, sigmaTagsFromColumn(mitreTags), severity, platform); err != nil {
+		if err := e.loadDBRuleRow(row); err != nil {
 			failed++
 			if len(failedNames) < 20 {
-				failedNames = append(failedNames, name)
+				failedNames = append(failedNames, row.Name)
 			}
 			slog.Warn("sigma_db: DB ルールのコンパイルに失敗しました(未評価)",
-				"rule", name, "error", err)
+				"rule", row.Name, "error", err)
 			continue
 		}
-		existing[title] = true
+		existing[key] = true
 		loaded++
 	}
 	if err := rows.Err(); err != nil {

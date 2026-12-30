@@ -186,3 +186,105 @@ func TestEntropyDoesNotBypassSizeFloor(t *testing.T) {
 		t.Error("high entropy promoted a finding below the size floor")
 	}
 }
+
+// node is told apart by its executable, not its name: the names below are the
+// ones node gave itself on the verification EC2 (process.title), and none of
+// them is in the comm allowlist.
+func TestIsJITRuntimeImage(t *testing.T) {
+	for _, comm := range []string{"npm install", "npm install esl", "npm run build", "next-build (v16", "MainThread"} {
+		if isMemoryScanAllowlisted(comm) {
+			t.Errorf("%q is in the comm allowlist; the measured findings could not have reached the server", comm)
+		}
+	}
+	cases := []struct {
+		exe  string
+		want bool
+	}{
+		{"/usr/local/bin/node", true}, // the measured one (docker node image)
+		{"/usr/bin/node", true},
+		{"/usr/bin/nodejs", true},
+		{"/root/.nvm/versions/node/v22.11.0/bin/node", true},
+		// Not the runtime.
+		{"/usr/bin/python3", false},
+		{"/usr/local/bin/npm", false}, // a script; exe of its process is node
+		{"node", false},               // not a path
+		{"", false},                   // unreadable
+		{"/usr/local/bin/node (deleted)", false},
+		{"/usr/local/bin/node.bin", false},
+		// Anyone can drop a file here and call it node.
+		{"/tmp/node", false},
+		{"/tmp/x/node", false},
+		{"/var/tmp/node", false},
+		{"/dev/shm/node", false},
+	}
+	for _, tc := range cases {
+		if got := isJITRuntimeImage(tc.exe); got != tc.want {
+			t.Errorf("isJITRuntimeImage(%q) = %v, want %v", tc.exe, got, tc.want)
+		}
+	}
+}
+
+// A JIT-shaped region is dropped only when the content scan found nothing.
+func TestJITShapedRegionIsDroppedUnlessYARAMatched(t *testing.T) {
+	// The measured sizes: 0x3b000 and V8's ~509 MiB code range.
+	for _, size := range []uint64{241664, 534249472, 534511616} {
+		f := MemoryFinding{RWX: true, Unbacked: true, Perms: "rwxp", Size: size, jitShaped: true}
+		if shouldEmitMemoryFinding(f) {
+			t.Errorf("size %d: JIT-shaped region without a YARA hit was emitted", size)
+		}
+		f.YARAMatched = true
+		if !shouldEmitMemoryFinding(f) {
+			t.Errorf("size %d: JIT-shaped region WITH a YARA hit was dropped", size)
+		}
+		f.YARAMatched, f.jitShaped = false, false
+		if !shouldEmitMemoryFinding(f) {
+			t.Errorf("size %d: the same region outside node was dropped", size)
+		}
+	}
+}
+
+// The Linux allowlist is decided by the executable, which the kernel sets at
+// execve; the comm only narrows the candidates.
+func TestIsMemoryScanAllowlistedImage(t *testing.T) {
+	cases := []struct {
+		exe  string
+		want bool
+	}{
+		// The runtimes, where they install.
+		{"/usr/local/bin/node", true}, // also next-server: measured on the verification EC2
+		{"/usr/bin/nodejs", true},
+		{"/opt/google/chrome/chrome", true},
+		{"/snap/chromium/3000/usr/lib/chromium-browser/chrome", true},
+		{"/usr/lib/chromium/chromium", true},
+		{"/usr/lib/firefox/firefox-bin", true},
+		{"/usr/lib/jvm/java-17-openjdk-amd64/bin/java", true},
+		{"/usr/bin/mono-sgen", true},
+		{"/usr/share/code/code", true},
+		{"/usr/share/discord/Discord", true},
+		{"/usr/lib/slack/slack", true},
+		{"/usr/lib/dotnet/dotnet", true},
+		{"/usr/bin/wineserver", true},
+		// A package upgrade unlinks the binary under the running process.
+		{"/usr/lib/jvm/java-17-openjdk-amd64/bin/java (deleted)", true},
+		{"/opt/google/chrome/chrome (deleted)", true},
+		// Not a runtime: a process that only renamed itself lands here.
+		{"/usr/bin/python3", false},
+		{"/home/u/.cache/collector.test", false},
+		{"/usr/bin/next-server", false}, // a comm, never an executable
+		{"node", false},                 // not a path
+		{"", false},                     // unreadable
+		{"/usr/local/bin/node.bin", false},
+		// Anyone can drop a file here, or exec a memfd, and call it node.
+		{"/tmp/node", false},
+		{"/var/tmp/java", false},
+		{"/dev/shm/chrome", false},
+		{"/tmp/node (deleted)", false},
+		{"/memfd:node (deleted)", false},
+		{"/memfd:x/node (deleted)", false},
+	}
+	for _, tc := range cases {
+		if got := isMemoryScanAllowlistedImage(tc.exe); got != tc.want {
+			t.Errorf("isMemoryScanAllowlistedImage(%q) = %v, want %v", tc.exe, got, tc.want)
+		}
+	}
+}

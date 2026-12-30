@@ -56,7 +56,7 @@ func deadPool(t *testing.T) *pgxpool.Pool {
 
 func TestAnUnreadableExclusionListStopsAutoRemediation(t *testing.T) {
 	e := NewEngine(deadPool(t), nil)
-	e.AddRule(&RemediationRule{
+	e.addInMemory(&RemediationRule{
 		ID:      "isolate",
 		Name:    "Isolate on critical",
 		Enabled: true,
@@ -108,11 +108,11 @@ func TestAnUnknownHostnameIsAlsoWithheldWhenTheListIsUnreadable(t *testing.T) {
 // loader — trading a silent wrong answer for a silent no answer.
 func TestAnEngineThatNeverLoadedStillRemediates(t *testing.T) {
 	e := NewEngine(nil, nil)
-	e.AddRule(&RemediationRule{
+	e.addInMemory(&RemediationRule{
 		ID: "r1", Name: "Isolate", Enabled: true,
 		Trigger: RuleTrigger{MinSeverity: 1},
 	})
-	e.AddExclusion(RemediationExclusion{HostnamePattern: "dc-*"})
+	e.addExclusionInMemory(RemediationExclusion{HostnamePattern: "dc-*"})
 
 	if e.IsExcluded("web-01") {
 		t.Error("DBを持たないエンジンで除外対象でないホストが除外されています。" +

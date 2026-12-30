@@ -90,7 +90,22 @@ func TestSendEmail_BuildsRFC5322Message(t *testing.T) {
 
 	msg := string(got.msg)
 	for _, want := range []string{
-		"From: EDR Platform <" + cfg.From + ">\r\n",
+		// ★**表示名が引用符で囲まれるようになりました（2026-09-24）。**
+		//
+		// From ヘッダは `fmt.Sprintf("From: %s <%s>", 名前, 設定値)` で
+		// 組んでいましたが、設定値に表示名が入っていると入れ子になります:
+		//
+		//     SMTP_FROM = Kizashi <a@b>
+		//     → From: EDR Platform <Kizashi <a@b>>
+		//
+		// `mailhdr.From` に寄せ、内部で `net/mail` の Address.String() が
+		// 組み立てます。`"EDR Platform" <a@b>` は RFC 5322 の
+		// quoted-string 形式で、引用符の無い形と等価です。
+		//
+		// 併せて**非 ASCII の表示名が RFC 2047 で符号化される**ようになり
+		// ました。以前は日本語の組織名を生の UTF-8 でヘッダに入れており、
+		// そちらが非準拠でした。
+		`From: "EDR Platform" <` + cfg.From + ">\r\n",
 		"To: " + to + "\r\n",
 		"Subject: " + subject + "\r\n",
 		"MIME-Version: 1.0\r\n",

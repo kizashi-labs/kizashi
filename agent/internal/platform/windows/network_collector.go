@@ -9,12 +9,14 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
 
-	etw "github.com/0xrawsec/golang-etw/etw"
 	"github.com/edr-platform/agent/internal/collector"
+	etw "github.com/edr-platform/agent/internal/platform/windows/etw"
 	"github.com/google/uuid"
 	"golang.org/x/sys/windows"
 )
@@ -28,19 +30,43 @@ const (
 	etwNetSessionName = "EDR-Agent-KernelNetwork"
 	etwTCPConnectV4ID = 12 // KERNEL_NETWORK_TASK_TCP connect, IPv4 (outbound)
 	etwTCPConnectV6ID = 28 // connect, IPv6
-	etwTCPAcceptV4ID  = 17 // accept, IPv4 (inbound)
-	etwTCPAcceptV6ID  = 31 // accept, IPv6
+	// accept, IPv4 (inbound)。**17 ではない** —— 17 は「接続の失敗」（項目は Proto /
+	// FailureCode だけ）で、17 を見ていた間は IPv4 の受信が 1 件も出ていなかった。
+	etwTCPAcceptV4ID = 15
+	etwTCPAcceptV6ID = 31 // accept, IPv6
+
+	// 接続ごとの送受信量と切断（tcp_flow.go）。TCPCOPY (18 / 34) は受信と同じ
+	// データをもう一度数えるので使わない。
+	etwTCPSendV4ID       = 10
+	etwTCPRecvV4ID       = 11
+	etwTCPDisconnectV4ID = 13
+	etwTCPSendV6ID       = 26
+	etwTCPRecvV6ID       = 27
+	etwTCPDisconnectV6ID = 29
+
+	// UDP。**キーワードは IPv4 / IPv6 の 2 つだけで TCP と UDP を分ける鍵が
+	// 無い**ので、これらは購読を変えなくても既に配送されていた —— ハンドラが
+	// EventID で捨てていただけである（実機の manifest で確認、負債 P4-13）。
+	//
+	//	wevtutil gp Microsoft-Windows-Kernel-Network /ge /gm:true /f:xml
+	//	  EventID=42 UDPv4: %2 bytes transmitted from %4:%6 to %3:%5.
+	//	  EventID=43 UDPv4: %2 bytes received    from %4:%6 to %3:%5.
+	//	  EventID=58 UDPv6: 送信 / EventID=59 UDPv6: 受信
+	etwUDPSendV4ID = 42
+	etwUDPRecvV4ID = 43
+	etwUDPSendV6ID = 58
+	etwUDPRecvV6ID = 59
 )
 
 // Windows IP Helper API constants
 //
-// **UDP は列挙していません。** GetExtendedUdpTable の proc と
-// udpTableOwnerPID の定数は宣言だけされていて、呼び出す側が一度も書かれて
-// いませんでした（staticcheck U1000）。実装が別へ移ったのではなく、
-// 作られなかったものです。宣言だけ残すと「対応済み」に見えるので外します。
+// **ポーリング経路は TCP だけです。UDP は ETW で拾います**（P4-13）。
 //
-// Linux 側は /proc/net/udp と /proc/net/udp6 を読んでいるため、network イベントの
-// UDP 被覆は **OS で非対称**です。追跡は docs/debt/P4.md の P4-13。
+// GetExtendedUdpTable を足せば UDP も列挙できそうに見えますが、**あの API は
+// リモート端点を一切返しません**（返すのはローカル束縛と PID だけ）。一方
+// Linux が出しているのは `/proc/net/udp` の `state == 01`（connect 済み）の行で、
+// これには相手がいます。**ポーリングでは同じ意味のイベントを作れない**ので、
+// 両端点を持つ ETW の UdpIp イベントを畳んで使います（udp_flow.go）。
 var (
 	modiphlpapi             = windows.NewLazySystemDLL("iphlpapi.dll")
 	procGetExtendedTcpTable = modiphlpapi.NewProc("GetExtendedTcpTable")
@@ -74,20 +100,21 @@ type WindowsNetworkCollector struct {
 	out         chan<- collector.NetworkEvent
 	etwSession  *etw.RealTimeSession
 	etwConsumer *etw.Consumer
+	flows       *tcpFlowTable
 }
 
 // NewWindowsNetworkCollector creates a new Windows network collector.
 func NewWindowsNetworkCollector() *WindowsNetworkCollector {
-	return &WindowsNetworkCollector{}
+	return &WindowsNetworkCollector{flows: newTCPFlowTable(tcpFlowMax)}
 }
 
 // Start begins observing network connections. Real-time ETW
 // (Microsoft-Windows-Kernel-Network) captures every TCP connect/accept with no
-// polling gaps, but requires Administrator and is OPT-IN via EDR_AGENT_ETW (the
-// same flag as the process collector). The proven TCP-table polling remains the
-// default and the automatic fallback on any failure.
+// polling gaps. It is tried by DEFAULT (etwNetworkEnabled; opt-out via
+// EDR_AGENT_ETW_NETWORK=0) and the TCP-table polling remains the automatic
+// fallback on any failure (non-admin, session error).
 func (c *WindowsNetworkCollector) Start(ctx context.Context, out chan<- collector.NetworkEvent) error {
-	if etwEnabled() {
+	if etwNetworkEnabled() {
 		if err := c.startETW(ctx, out); err != nil {
 			slog.Warn("ETWネットワーク監視を開始できませんでした。ポーリングにフォールバックします", "error", err)
 		} else {
@@ -110,6 +137,8 @@ func (c *WindowsNetworkCollector) startETW(ctx context.Context, out chan<- colle
 		return err
 	}
 	goSuperviseETWSession(ctx, etwNetSessionName, cons, c.establishETW, c.teardownETW)
+	// 届いた件数を見張る（etw_liveness.go の etwLivenessWatched）。
+	registerETWLiveness(ctx, etwNetSessionName, sensorETWNetwork, etwSilentAlwaysFlowing, networkETWDelivered.Load)
 	return nil
 }
 
@@ -128,6 +157,7 @@ func (c *WindowsNetworkCollector) establishETW(ctx context.Context) (*etw.Consum
 
 	consumer := etw.NewRealTimeConsumer(ctx).FromSessions(session)
 	consumer.EventCallback = func(e *etw.Event) error {
+		networkETWDelivered.Add(1) // 捨てる前に数える
 		c.handleETWEvent(e, c.out)
 		return nil
 	}
@@ -153,7 +183,8 @@ func (c *WindowsNetworkCollector) teardownETW() {
 }
 
 // handleETWEvent converts a Kernel-Network TCP connect/accept event into a
-// NetworkEvent. It stays lightweight (no OpenProcess / name resolution) so the
+// NetworkEvent, and the disconnect of a connection it reported into a second,
+// Closed one carrying the byte totals (tcp_flow.go). It stays lightweight (no OpenProcess / name resolution) so the
 // ETW trace callback never blocks and drops buffers; PID is carried and process
 // name resolution is left to consumers.
 func (c *WindowsNetworkCollector) handleETWEvent(e *etw.Event, out chan<- collector.NetworkEvent) {
@@ -163,17 +194,35 @@ func (c *WindowsNetworkCollector) handleETWEvent(e *etw.Event, out chan<- collec
 		}
 	}()
 
-	var direction string
+	var direction, proto string
 	switch e.System.EventID {
+	case etwTCPSendV4ID, etwTCPSendV6ID:
+		c.flows.add(etwTCPFlowKey(e), etwSize(e), 0)
+		return
+	case etwTCPRecvV4ID, etwTCPRecvV6ID:
+		c.flows.add(etwTCPFlowKey(e), 0, etwSize(e))
+		return
+	case etwTCPDisconnectV4ID, etwTCPDisconnectV6ID:
+		if f, ok := c.flows.close(etwTCPFlowKey(e)); ok {
+			evt := f.closeEvent(e.System.TimeCreated.SystemTime)
+			evt.ID, evt.Timestamp = uuid.New().String(), time.Now()
+			offerETWNetEvent(out, evt)
+		}
+		return
 	case etwTCPConnectV4ID, etwTCPConnectV6ID:
-		direction = "outbound"
+		direction, proto = "outbound", "tcp"
 	case etwTCPAcceptV4ID, etwTCPAcceptV6ID:
-		direction = "inbound"
+		direction, proto = "inbound", "tcp"
+	case etwUDPSendV4ID, etwUDPSendV6ID:
+		direction, proto = "outbound", "udp"
+	case etwUDPRecvV4ID, etwUDPRecvV6ID:
+		direction, proto = "inbound", "udp"
 	default:
 		return
 	}
 
-	// Manifest fields: saddr/sport = source (initiator), daddr/dport = destination.
+	// Manifest fields: for TCP saddr/sport is always the local side and daddr/dport
+	// the peer; for UDP they are the datagram's own source and destination.
 	dstIP, _ := e.GetPropertyString("daddr")
 	if dstIP == "" {
 		return
@@ -182,21 +231,127 @@ func (c *WindowsNetworkCollector) handleETWEvent(e *etw.Event, out chan<- collec
 		return
 	}
 	srcIP, _ := e.GetPropertyString("saddr")
+	srcPort, dstPort := etwPort(e, "sport"), etwPort(e, "dport")
+
+	// accept の saddr / sport は「繋いできた側」ではなく自分の側。イベントは
+	// 相手 → 自分（dst_port = 待ち受けているポート）で送る。UDP の受信は最初から
+	// この向きで届くので触らない。
+	//
+	// 入れ替えないと、src_ip でまとめるサーバの規則が逆に読む: RDP の総当たりは
+	// dst_port=3389 に当たらず、ポートスキャンは自分発・相手の一時ポート宛てに
+	// 見えて、10 秒に 15 接続を受けるだけのサーバで鳴る。
+	if proto == "tcp" && direction == "inbound" {
+		srcIP, dstIP = dstIP, srcIP
+		srcPort, dstPort = dstPort, srcPort
+	}
+
+	// UDP は send / recv しか無いので、そのまま流すとデータグラム 1 個ごとに
+	// 1 件になる。同じ端点どうしの往来をフローに畳んで、TCP の「接続 1 回 =
+	// 1 件」と粒度を揃える（udp_flow.go / 負債 P4-13）。
+	if proto == "udp" && !shouldEmitUDPFlow(srcIP, srcPort, dstIP, dstPort, time.Now()) {
+		return
+	}
 
 	evt := collector.NetworkEvent{
 		ID:        uuid.New().String(),
 		Timestamp: time.Now(),
 		SrcIP:     srcIP,
-		SrcPort:   etwPort(e, "sport"),
+		SrcPort:   srcPort,
 		DstIP:     dstIP,
-		DstPort:   etwPort(e, "dport"),
-		Protocol:  "tcp",
+		DstPort:   dstPort,
+		Protocol:  proto,
 		Direction: direction,
 		PID:       etwPID(e, "PID"),
 	}
+	// 利用者名。空のまま送るとサーバの UEBA が入口で捨てる。
+	// 引けないとき (権限不足・プロセス終了済み) は埋めない = 「不明」。
+	if name, err := usernameForPID(evt.PID); err == nil {
+		evt.Username = name
+	}
+	sent := offerETWNetEvent(out, evt)
+	if proto != "tcp" || direction != "outbound" {
+		return
+	}
+	// 始まりを送れた外向きの接続だけ、通信量を数え始める。始まりには通信量を
+	// 載せない（サーバの持ち出し検知は両方を足すので、二重になる）。
+	key := tcpFlowKey{src: srcIP, dst: dstIP, sport: srcPort, dport: dstPort}
+	if !sent {
+		// 切断を取りこぼした前の接続が同じ 5 組で残っていると、この接続の量が
+		// 前の接続に足され、前の持ち主と長さで報告される。消しておく。
+		c.flows.close(key)
+		return
+	}
+	c.flows.open(tcpFlow{
+		key:      key,
+		start:    e.System.TimeCreated.SystemTime,
+		pid:      evt.PID,
+		username: evt.Username,
+	})
+}
+
+// offerETWNetEvent hands evt to the sender and reports whether it was accepted.
+//
+// Unlike the polling path this must not block: this runs on the ETW trace
+// callback, and stalling it makes the kernel drop whole trace buffers —
+// losing far more than the single event we would be saving. The drop is
+// counted instead so the loss is visible rather than silent.
+func offerETWNetEvent(out chan<- collector.NetworkEvent, evt collector.NetworkEvent) bool {
 	select {
 	case out <- evt:
+		return true
 	default:
+		recordNetDrop("etw")
+		return false
+	}
+}
+
+// etwTCPFlowKey は TCP イベントの 5 組。saddr は送信でも受信でも自分の側。
+func etwTCPFlowKey(e *etw.Event) tcpFlowKey {
+	src, _ := e.GetPropertyString("saddr")
+	dst, _ := e.GetPropertyString("daddr")
+	return tcpFlowKey{src: src, dst: dst, sport: etwPort(e, "sport"), dport: etwPort(e, "dport")}
+}
+
+// etwSize は送受信イベントのバイト数。
+func etwSize(e *etw.Event) uint64 {
+	if s, ok := e.GetPropertyString("size"); ok {
+		if n, err := strconv.ParseUint(s, 0, 32); err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
+// netEventsDropped counts network events discarded because the downstream
+// sender was full. Exposed as a counter, and logged at a decreasing rate, so a
+// sustained overflow is measurable rather than an invisible hole in coverage.
+var netEventsDropped atomic.Uint64
+
+// recordNetDrop increments the drop counter and logs the first drop and every
+// 1000th afterwards, so a persistent backlog is visible without flooding.
+func recordNetDrop(source string) {
+	n := netEventsDropped.Add(1)
+	if n == 1 || n%1000 == 0 {
+		slog.Warn("ネットワークイベントを破棄しました（送信キューが満杯）",
+			"source", source, "dropped_total", n)
+	}
+}
+
+// sendNetEvent delivers a network event with backpressure instead of silently
+// dropping it. The previous non-blocking `select { case out <- conn: default: }`
+// discarded events whenever the downstream sender was momentarily behind. That
+// loss was unmetered and total under sustained load: on a Windows host where
+// file events made up ~89% of the stream, network telemetry went from ~5.3
+// events/min to exactly zero for 1h45m while every other event type kept
+// flowing. Blocking here matches sendProcEvent on the Linux side and yields to
+// ctx cancellation so shutdown is never blocked. Returns false when ctx is
+// done, signalling the caller to stop.
+func sendNetEvent(ctx context.Context, out chan<- collector.NetworkEvent, evt collector.NetworkEvent) bool {
+	select {
+	case out <- evt:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -238,11 +393,8 @@ func (c *WindowsNetworkCollector) poll(ctx context.Context, out chan<- collector
 				current[key] = true
 
 				if !known[key] {
-					select {
-					case out <- conn:
-					case <-ctx.Done():
+					if !sendNetEvent(ctx, out, conn) {
 						return
-					default:
 					}
 				}
 			}
@@ -322,13 +474,37 @@ func (c *WindowsNetworkCollector) getTCPConnections() []collector.NetworkEvent {
 			PID:       row.OwningPID,
 		}
 
-		// Try to resolve process name from PID
-		evt.ProcessName = pidToName(row.OwningPID)
+		fillPolledOwner(&evt, pidToName(row.OwningPID), usernameForPID)
 
 		events = append(events, evt)
 	}
 
 	return events
+}
+
+// fillPolledOwner は、ポーリング経路の接続に持ち主（実体のパス・名前・利用者）を
+// **ETW 経路と同じ形で**付けます。image は pidToName の結果（引けなければ空）。
+//
+// ★ETW を有効にしていない端末（既定。EDR_AGENT_ETW は opt-in）はこの経路だけを
+// 通ります。以前は ProcessName にフルパスを入れ、利用者名を引いていませんでした。
+// 実測 (2026-11-09、6 時間): ETW 経路の WIN-ENDPOINT-01 は network の利用者名が
+// 91.9%、ポーリング経路の WIN-ENDPOINT-02 は **0.0%**。サーバの UEBA は利用者名の
+// 無いイベントを入口で捨てるので（usernameForPID）、ENDPOINT-02 の通信は UEBA に
+// 1 件も届いていませんでした。名前にパスが入っていると、process_name で
+// 書いた除外・規則（`svchost.exe` など）も ETW 経路の端末とだけ噛み合います。
+func fillPolledOwner(evt *collector.NetworkEvent, image string, user func(uint32) (string, error)) {
+	if image != "" {
+		// pidToName は PID 0 に "System Idle Process" を返す。パスではないので
+		// ImagePath には入れない（EnrichNetwork も ImagePath を正として扱う）。
+		if strings.ContainsAny(image, `\/`) {
+			evt.ImagePath = image
+		}
+		evt.ProcessName = filepath_base(image)
+	}
+	// 引けないとき（権限不足・終了済み・PID 0）は埋めない = 「不明」。
+	if name, err := user(evt.PID); err == nil {
+		evt.Username = name
+	}
 }
 
 // Stop cancels the collector's context, which the ETW supervisor observes to tear
@@ -371,3 +547,6 @@ func pidToName(pid uint32) string {
 	}
 	return syscall.UTF16ToString(buf[:size])
 }
+
+// networkETWDelivered はこのセッションに届いた ETW イベントの累計（絞り込みの前）。
+var networkETWDelivered atomic.Uint64

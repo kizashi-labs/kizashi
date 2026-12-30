@@ -45,7 +45,7 @@ if docker compose \
     info "Reloading nginx to apply renewed certificate..."
     docker compose \
         -f "${DEPLOY_DIR}/docker-compose.prod.yml" \
-        exec nginx nginx -s reload
+        exec nginx nginx -c /etc/nginx/edr/nginx.conf -s reload
     info "nginx reloaded successfully."
 else
     warn "nginx container is not running — skipping reload."

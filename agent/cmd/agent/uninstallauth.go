@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/edr-platform/agent/internal/agentauth"
 	"github.com/edr-platform/agent/internal/config"
 	"github.com/edr-platform/agent/internal/heartbeat"
 	"github.com/edr-platform/agent/internal/uninstallguard"
@@ -180,6 +181,9 @@ func reportUninstallAttempt(configPath string, authorised bool) {
 		return
 	}
 
+	// -verify-uninstall は常駐プロセスとは別に起動されるので、ここで読みます。
+	_ = agentauth.Init(configPath)
+
 	host, _ := os.Hostname()
 	body, err := json.Marshal(uninstallAttemptReport{
 		AgentID:    cfg.Agent.ID,
@@ -201,6 +205,7 @@ func reportUninstallAttempt(configPath string, authorised bool) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	agentauth.Apply(req)
 
 	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
 	if err != nil {

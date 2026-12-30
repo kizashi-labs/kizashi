@@ -240,25 +240,50 @@ func TestIncidentNote_UserIDPointerBehavior(t *testing.T) {
 // **`"active"` の分岐がありませんでした** —— 一覧の既定の絞り込みが、
 // 写しには存在しないまま「確かめた」ことになっていました。
 func buildIncidentWhere(status string) (string, []interface{}) {
-	return incidentListWhere(status)
+	return incidentListWhere(status, "")
 }
 
 // **写しに無かった分岐。** "active" は「対応が必要」を意味し、
 // 解決済み・クローズ済みを外します。値を取らない条件なので、引数は
 // 増えません —— ここで引数を1つ足すと、LIMIT のプレースホルダがずれて
 // 一覧が丸ごと落ちます。
+//
+// **許可リストから拒否リストに変えました (2026-09-05)。**
+//
+//	以前  IN ('open','investigating','contained')
+//	いま  NOT IN ('resolved','closed')      ← alertstatus.IncidentClosedSQL
+//
+// いまの CHECK では同じ集合ですが、**同じではありません**。status が
+// 1つ増えたとき:
+//
+//	許可リスト  新しい状態は "active" に入らない  → 一覧から静かに消える
+//	拒否リスト  新しい状態は "active" に入る      → 見える
+//
+// トリアージの一覧なので、**見える方向に倒します** —— 余計に出た行は
+// 読み飛ばせますが、出なかった行は気づけません。だからこの検査も
+// 「3つが並んでいること」ではなく「終わったものだけが外れること」を
+// 見ます。
 func TestIncidentActiveExpandsToSeveralStatuses(t *testing.T) {
-	where, args := incidentListWhere("active")
-	for _, want := range []string{"open", "investigating", "contained"} {
+	where, args := incidentListWhere("active", "")
+
+	// 終わっているものは外れる。
+	for _, want := range []string{"resolved", "closed"} {
 		if !strings.Contains(where, "'"+want+"'") {
-			t.Errorf("active に %q が含まれていません: %q", want, where)
+			t.Errorf("active が %q を外していません: %q", want, where)
 		}
 	}
-	for _, notWant := range []string{"resolved", "closed"} {
+	if !strings.Contains(where, "NOT IN") {
+		t.Errorf("active が拒否リストになっていません: %q。"+
+			"**許可リストに戻すと、新しい status が一覧から静かに消えます**", where)
+	}
+	// 終わっていないものは名指ししない（名指しすると、増えた分が漏れる）。
+	for _, notWant := range []string{"open", "investigating", "contained"} {
 		if strings.Contains(where, "'"+notWant+"'") {
-			t.Errorf("active に %q が含まれています: %q", notWant, where)
+			t.Errorf("active が %q を名指ししています: %q。"+
+				"**名指しすると、status が増えたときに漏れます**", notWant, where)
 		}
 	}
+
 	if len(args) != 0 {
 		t.Errorf("args = %v, want 空。**値を取らない条件です** —— "+
 			"引数を足すと LIMIT のプレースホルダがずれます", args)

@@ -43,7 +43,7 @@ export function RealtimeAlertBanner() {
   }
 
   return (
-    <div className="fixed top-4 right-4 z-50 flex flex-col gap-2 w-80">
+    <div className="fixed top-4 right-4 z-50 print:hidden flex flex-col gap-2 w-80">
       {/* Connection status indicator */}
       <div className="flex items-center gap-2 justify-end">
         <div className={`w-2 h-2 rounded-full ${wsConnected ? 'bg-green-400 animate-pulse' : 'bg-gray-500'}`} />

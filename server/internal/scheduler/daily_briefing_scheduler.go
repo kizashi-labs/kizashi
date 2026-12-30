@@ -5,21 +5,26 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/edr-platform/server/internal/smtpx"
 	"log/slog"
 	"mime"
 	"net/http"
-	"net/smtp"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/edr-platform/server/internal/agentstatus"
+	"github.com/edr-platform/server/internal/alertstatus"
+	"github.com/edr-platform/server/internal/businesstz"
+	"github.com/edr-platform/server/internal/urlredact"
 )
 
 // DailyBriefingScheduler generates a SOC briefing at a configured hour each day
 // and publishes it via NATS or writes to the notification system.
 type DailyBriefingScheduler struct {
 	pool       *pgxpool.Pool
-	hour       int                                     // 送信する時刻（24h表記、デフォルト8）
+	hour       int                                     // 送信する時刻（業務の時間帯の 24h 表記、デフォルト8）
 	slackURL   string                                  // Slack Incoming Webhook URL (空なら送信しない)
 	webhookURL string                                  // 汎用Webhook URL (空なら送信しない)
 	publish    func(subject string, data []byte) error // NATS publish 関数
@@ -83,7 +88,6 @@ func (s *DailyBriefingScheduler) WithEmail(host, port, user, pass, from, to stri
 	return s
 }
 
-// Run starts the daily briefing loop. Fires once at the configured hour each day.
 // collectAndDeliver は1回分の送信。tick の中身を関数にしてあるのは、
 // trackRun に渡すためと、「起きたが送れなかった」も1回の実行として
 // 数えるためです。
@@ -96,17 +100,18 @@ func (s *DailyBriefingScheduler) collectAndDeliver(ctx context.Context) {
 	s.deliver(ctx, summary)
 }
 
+// Run starts the daily briefing loop. Fires once at the configured hour each day,
+// in the business time zone (EDR_BUSINESS_TZ, default Asia/Tokyo).
 func (s *DailyBriefingScheduler) Run(ctx context.Context) {
-	slog.Info("DailyBriefingScheduler: 開始", "hour", s.hour)
+	loc := businesstz.Location()
+	register("daily_briefing_scheduler", 24*time.Hour)
+	slog.Info("DailyBriefingScheduler: 開始", "hour", s.hour, "business_tz", loc.String())
 	for {
 		// 次の送信時刻を計算
 		now := time.Now()
-		next := time.Date(now.Year(), now.Month(), now.Day(), s.hour, 0, 0, 0, now.Location())
-		if !next.After(now) {
-			next = next.Add(24 * time.Hour)
-		}
+		next := businesstz.NextDaily(now, s.hour, loc)
 		wait := next.Sub(now)
-		slog.Info("DailyBriefingScheduler: 次回送信", "at", next.Format("2006-01-02 15:04"), "wait", wait.Round(time.Minute))
+		slog.Info("DailyBriefingScheduler: 次回送信", "at", next.Format("2006-01-02 15:04 MST"), "wait", wait.Round(time.Minute))
 
 		select {
 		case <-ctx.Done():
@@ -119,7 +124,12 @@ func (s *DailyBriefingScheduler) Run(ctx context.Context) {
 
 // collect gathers all metrics needed for the daily briefing.
 func (s *DailyBriefingScheduler) collect(ctx context.Context) (*BriefingSummary, error) {
-	summary := &BriefingSummary{GeneratedAt: time.Now()}
+	// 「本日」も見出しの日付も業務の時間帯で決める。DB の CURRENT_DATE（UTC）で
+	// 区切ると、日本では朝 9 時まで前日の朝からの件数が「本日」になる。
+	loc := businesstz.Location()
+	now := time.Now().In(loc)
+	today := businesstz.StartOfDay(now, loc)
+	summary := &BriefingSummary{GeneratedAt: now}
 
 	// **数えられなかった 0 を、そのまま朝のメールに書いていました。**
 	// 「緊急アラート 0件」は読んだ人にとって最も安心できる行で、
@@ -127,20 +137,21 @@ func (s *DailyBriefingScheduler) collect(ctx context.Context) (*BriefingSummary,
 	for _, c := range []struct {
 		what string
 		sql  string
+		args []any
 		into *int
 	}{
-		{"緊急アラート", `SELECT COUNT(*) FROM alerts WHERE severity >= 7 AND status = 'open'`,
+		{"緊急アラート", `SELECT COUNT(*) FROM alerts al WHERE ` + agentstatus.AlertNotOfGoneAgentSQL + ` AND severity >= 7 AND status = 'open'`, nil,
 			&summary.UrgentAlerts},
-		{"未処理インシデント", `SELECT COUNT(*) FROM incidents WHERE status IN ('open','investigating','contained')`,
+		{"未処理インシデント", `SELECT COUNT(*) FROM incidents WHERE status NOT IN (` + alertstatus.IncidentClosedSQL + `)`, nil,
 			&summary.OpenIncidents},
-		{"本日の新規アラート", `SELECT COUNT(*) FROM alerts WHERE created_at >= CURRENT_DATE`,
+		{"本日の新規アラート", `SELECT COUNT(*) FROM alerts WHERE created_at >= $1`, []any{today},
 			&summary.NewAlertsToday},
-		{"本日の自動クローズ", `SELECT COUNT(*) FROM alerts WHERE status = 'false_positive' AND updated_at >= CURRENT_DATE`,
+		{"本日の自動クローズ", `SELECT COUNT(*) FROM alerts WHERE status = 'false_positive' AND updated_at >= $1`, []any{today},
 			&summary.AutoClosedToday},
-		{"オフラインエンドポイント", `SELECT COUNT(*) FROM agents WHERE status = 'offline' AND last_seen >= NOW() - INTERVAL '7 days'`,
+		{"オフラインエンドポイント", `SELECT COUNT(*) FROM agents WHERE status = 'offline' AND last_seen >= NOW() - INTERVAL '7 days'`, nil,
 			&summary.OfflineEndpoints},
 	} {
-		if err := s.pool.QueryRow(ctx, c.sql).Scan(c.into); err != nil {
+		if err := s.pool.QueryRow(ctx, c.sql, c.args...).Scan(c.into); err != nil {
 			return nil, fmt.Errorf("%sを数えられません: %w", c.what, err)
 		}
 	}
@@ -264,7 +275,7 @@ func (s *DailyBriefingScheduler) sendSlack(ctx context.Context, b *BriefingSumma
 
 	resp, err := http.Post(s.slackURL, "application/json", bytes.NewReader(body)) //nolint:noctx
 	if err != nil {
-		fail(ctx, err, "DailyBriefingScheduler: Slack送信に失敗しました")
+		fail(ctx, urlredact.Err(err), "DailyBriefingScheduler: Slack送信に失敗しました")
 		return
 	}
 	defer resp.Body.Close()
@@ -280,7 +291,7 @@ func (s *DailyBriefingScheduler) sendWebhook(ctx context.Context, b *BriefingSum
 	body, _ := json.Marshal(b)
 	resp, err := http.Post(s.webhookURL, "application/json", bytes.NewReader(body)) //nolint:noctx
 	if err != nil {
-		fail(ctx, err, "DailyBriefingScheduler: Webhook送信に失敗しました")
+		fail(ctx, urlredact.Err(err), "DailyBriefingScheduler: Webhook送信に失敗しました")
 		return
 	}
 	defer resp.Body.Close()
@@ -309,12 +320,12 @@ func SendEmailViaSMTP(cfg *EmailConfig, subject, body string) error {
 		cfg.From, strings.Join(recipients, ", "),
 		mime.QEncoding.Encode("UTF-8", subject),
 	)
-	var auth smtp.Auth
-	if cfg.User != "" {
-		auth = smtp.PlainAuth("", cfg.User, cfg.Pass, cfg.Host)
-	}
-	addr := cfg.Host + ":" + cfg.Port
-	return smtp.SendMail(addr, auth, cfg.From, recipients, []byte(header+body))
+	// SMTP 送信は internal/smtpx に寄せた。安全側の既定はそのまま
+	// （証明書を検証し、STARTTLS 失敗時に平文へ落とさない）。
+	return smtpx.Send(
+		smtpx.Config{Host: cfg.Host, Port: cfg.Port, User: cfg.User, Pass: cfg.Pass},
+		cfg.From, recipients, []byte(header+body),
+	)
 }
 
 // sendEmail sends the daily briefing via SMTP.
@@ -336,13 +347,10 @@ func (s *DailyBriefingScheduler) sendEmail(ctx context.Context, b *BriefingSumma
 	)
 	body := header + plainText
 
-	var auth smtp.Auth
-	if cfg.User != "" {
-		auth = smtp.PlainAuth("", cfg.User, cfg.Pass, cfg.Host)
-	}
-
-	addr := cfg.Host + ":" + cfg.Port
-	if err := smtp.SendMail(addr, auth, cfg.From, recipients, []byte(body)); err != nil {
+	if err := smtpx.Send(
+		smtpx.Config{Host: cfg.Host, Port: cfg.Port, User: cfg.User, Pass: cfg.Pass},
+		cfg.From, recipients, []byte(body),
+	); err != nil {
 		fail(ctx, err, "DailyBriefingScheduler: メール送信に失敗しました")
 		return
 	}

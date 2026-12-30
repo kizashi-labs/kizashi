@@ -99,3 +99,18 @@ func TestSendEventsAttachesPendingAcks(t *testing.T) {
 		t.Errorf("載った ACK = %q", batch.GetAcks()[0].GetCommandId())
 	}
 }
+
+// 大きな結果はイベントと同じ通に載せない（サーバの 1 通 8 MiB を超えると、
+// 結果も他の ack もイベントも黙って失われる）。
+func TestLargeAcksAreSentOnTheirOwn(t *testing.T) {
+	small := &v1.CommandAck{CommandId: "a", Result: make([]byte, 10)}
+	big := &v1.CommandAck{CommandId: "fj-1", Result: make([]byte, largeAckBytes+1)}
+	edge := &v1.CommandAck{CommandId: "b", Result: make([]byte, largeAckBytes)}
+	s, l := splitLargeAcks([]*v1.CommandAck{small, big, edge})
+	if len(s) != 2 || s[0] != small || s[1] != edge {
+		t.Fatalf("相乗りさせる ack = %v", s)
+	}
+	if len(l) != 1 || l[0] != big {
+		t.Fatalf("単独で送る ack = %v", l)
+	}
+}
