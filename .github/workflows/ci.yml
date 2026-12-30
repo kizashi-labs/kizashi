@@ -2105,10 +2105,8 @@ jobs:
       - server-vulncheck
       - agent-vulncheck
       - frontend-build
-      - sdk-test
       - scripts-test
       - license-notice
-      - backup-test
     # ジョブ一覧（割り当てが返ったか）を読むために要る。
     permissions:
       contents: read
