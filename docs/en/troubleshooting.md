@@ -120,7 +120,7 @@ independent:
 
 Editing a database rule does nothing to its built-in namesake, and vice versa.
 This is the single most common "my rule doesn't fire" cause.
-[`検知ルールの二重管理とデプロイ.md`](../検知ルールの二重管理とデプロイ.md) has the
+「検知ルールの二重管理とデプロイ」 (not in this edition) has the
 detail.
 
 **Duplicate alerts across engines are merged by MITRE technique**, so a rule
@@ -161,8 +161,8 @@ removed that condition, put it back.
 
 ## Dark-web monitoring screen is empty
 
-It is **off by default** — it is opt-in because it reaches out to ransomwatch
-and ransomware.live. Enable it with the overlay:
+It is **off by default** — it is opt-in because it reaches out to ransomware.live
+and ransomwatch. Enable it with the overlay:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.darkweb.yml up -d
@@ -171,6 +171,13 @@ docker compose -f docker-compose.yml -f docker-compose.darkweb.yml up -d
 With it on, `docker compose logs api | grep DarkWebScheduler` shows
 `DarkWebScheduler: 開始`. Without it, you get
 `DarkWebScheduler: 無効です`.
+
+Your keywords are matched against **ransomware.live only** (victims listed in the
+last 30 days). ransomwatch is no longer updated and its victim lists are empty;
+it only fills the list of leak sites. `ransomware.live 同期完了 … matched=0` means
+the check ran and found nothing. ransomware.live rate-limits repeated downloads
+for about 30 minutes, and every `api` start downloads the list again, so avoid
+restarting `api` in a loop.
 
 ## A rule/screen references an endpoint that 404s
 

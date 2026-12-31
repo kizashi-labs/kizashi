@@ -9,6 +9,7 @@ import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
 import type { Agent, PaginatedResponse } from '@/types/api'
 import { apiFetch } from '@/lib/api'
+import { NOT_FETCHED } from '@/components/FetchFailedNotice'
 import { DataUnavailable } from '@/components/DataUnavailable'
 import { AgentStatusBadge, OSIcon } from '@/components/ui/badges'
 import { usePlan } from '@/lib/usePlan'
@@ -492,6 +493,30 @@ function VirtualAgentTable({
   )
 }
 
+/** 状態別の台数。 */
+interface EndpointCounts { total: number; online: number; offline: number; isolated: number; inactive: number }
+
+/**
+ * 状態別の台数を、一覧の行ではなくサーバの総数から出す。
+ *
+ * 以前は取得した行（最大 200 台）を数えていたので、201 台目から内訳が総数に足りず、
+ * 検索や状態で絞ると内訳だけが減っていた。グループと OS の絞り込みは台数にも効かせ、
+ * 状態の絞り込みと検索は一覧だけに効かせる（状態別の内訳は状態で絞ると意味を失う）。
+ */
+async function fetchEndpointCounts(scope: Record<string, string>): Promise<EndpointCounts> {
+  const count = async (status?: string) => {
+    const q = new URLSearchParams({ ...scope, ...(status && { status }), per_page: '1' })
+    const res = await apiFetch<{ total?: number }>(`/api/v1/agents?${q}`)
+    // 欄が無ければ失敗にする。0 で埋めると、読めなかったことが「0 台」に見える。
+    if (typeof res?.total !== 'number') throw new Error('応答に total がありません')
+    return res.total
+  }
+  const [total, online, offline, isolated, inactive] = await Promise.all([
+    count(), count('online'), count('offline'), count('isolated'), count('inactive'),
+  ])
+  return { total, online, offline, isolated, inactive }
+}
+
 function EndpointsInner() {
   const canWrite = useCanWrite()
   const qc = useQueryClient()
@@ -533,6 +558,16 @@ function EndpointsInner() {
     queryFn: () => apiFetch<PaginatedResponse<Agent>>(`/api/v1/agents?${apiParams}`),
     refetchInterval: 15_000,
     placeholderData: keepPreviousData,
+  })
+
+  // 鍵を ['agents'] で始めるので、隔離・削除・「更新」の後に一覧と一緒に取り直す。
+  const { data: countsData, isError: countsFailed, error: countsError, refetch: refetchCounts } = useQuery<EndpointCounts>({
+    queryKey: ['agents', 'counts', osFilter, groupFilter],
+    queryFn: () => fetchEndpointCounts({
+      ...(osFilter    && { os: osFilter }),
+      ...(groupFilter && { group_id: groupFilter }),
+    }),
+    refetchInterval: 30_000,
   })
 
   const isolate = useMutation({
@@ -585,22 +620,19 @@ function EndpointsInner() {
 
   // inactive（30日以上未確認）を独立して数える。省くと total だけが増えて
   // online+offline+isolated と一致せず、退役済みホストがどの内訳にも現れない。
-  const counts = {
-    total:    data?.total ?? 0,
-    online:   agents.filter(a => a.status === 'online').length,
-    offline:  agents.filter(a => a.status === 'offline').length,
-    isolated: agents.filter(a => a.status === 'isolated').length,
-    inactive: agents.filter(a => a.status === 'inactive').length,
-  }
+  // 読み込み中と取得の失敗では台数を出さない（以前は 0 台と出ていた）。
+  const counts: Record<keyof EndpointCounts, number | string> = countsData && !countsFailed
+    ? countsData
+    : { total: NOT_FETCHED, online: NOT_FETCHED, offline: NOT_FETCHED, isolated: NOT_FETCHED, inactive: NOT_FETCHED }
+  const hiddenRows = (data?.total ?? 0) - agentsRaw.length
 
   const { plan, agentUsed, agentLimit, isNearFreeLimit, isAtFreeLimit } = usePlan()
 
   return (
     <div className="p-6">
       <PageSaveFailed className="mb-4" />
-      {/* 下の集計は取得に失敗すると 0台 を表示します。
-          その 0 が事実かどうかをここで言う。 */}
       <DataUnavailable error={error} what="エンドポイント" onRetry={refetch} className="mb-4" />
+      <DataUnavailable error={error ? null : countsError} what="エンドポイントの台数" onRetry={refetchCounts} className="mb-4" />
 
       {/* Freeプラン エージェント上限インライン警告 */}
       {isAtFreeLimit && (
@@ -782,6 +814,12 @@ function EndpointsInner() {
           </button>
         )}
       </div>
+
+      {hiddenRows > 0 && !isError && (
+        <p className="text-xs text-[#8899aa] mb-3">
+          {data?.total}台のうち{agentsRaw.length}台を一覧に出しています。検索と CSV 出力の対象もこの範囲です。グループ・OS・ステータスで絞り込んでください
+        </p>
+      )}
 
       {/* Agent table */}
       {isLoading ? (

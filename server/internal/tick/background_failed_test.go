@@ -95,6 +95,7 @@ var backgroundFailedSites = map[string]string{
 	// ── イベントごと（呼び出し側は次のイベントです） ─────────────────
 	"detection/alert_pipeline.go:handleEvent":               catPerEvent,
 	"detection/alert_pipeline.go:createAlertFromCustomRule": catPerEvent,
+	"correlation/engine.go:dropFalsePositives":              catPerEvent,
 	"correlation/engine.go:findOpenIncident":                catPerEvent,
 	"detection/engine.go:runAIAnalysis":                     catPerEvent,
 	"detection/engine.go:monitorConsumerLag":                catPerEvent,
@@ -237,9 +238,12 @@ var backgroundFailedSites = map[string]string{
 // 無いまま main に入っていた。どちらにも「回」は無い（理由は表の中）。
 // → **スキャン結果で指示の行を閉じられないこと（#2621）を分類して 103 / 75**
 // （2026-12-24）。これも分類の無いまま main に入っていた。
+// → **相関の窓にあるアラートの判定（誤検知か）を読めないことを分類して 102 / 76**
+// （2026-12-31）。アラート 1 件ごとに聞くので「イベントごと」。読めない間は
+// 誤検知を除かずに束ねる。
 const (
-	backgroundFailedCount = 47
-	backgroundFailedFuncs = 37
+	backgroundFailedCount = 48
+	backgroundFailedFuncs = 38
 )
 
 func TestEveryBackgroundFailedSiteIsClassified(t *testing.T) {

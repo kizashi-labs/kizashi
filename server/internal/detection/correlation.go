@@ -197,6 +197,28 @@ func (ce *CorrelationEngine) runOnce(ctx context.Context) {
 	// and drops non-technique tags that leak into mitre_technique (tactic IDs like
 	// TA0000, framework tags like "attack.execution"), so a correlated case lists
 	// only genuine techniques.
+	//
+	// ★**人が片付けたアラートだけから、インシデントを作り直さない。**
+	//
+	// 以前は状態を見ていなかったので、人がインシデントと構成アラートを閉じても、
+	// 窓に残っている間は 5 分後の走行が同じアラートから次を立てていた（実測
+	// 2026-12-31、検証 EC2: 02:22Z に閉じ、02:27Z に同じ端末で再作成。その時点の
+	// 構成アラートは全部 false_positive か resolved）。状態ごとの扱い:
+	//
+	//	false_positive      数えない・紐付けない。人が「起きていない」と判定した
+	//	                    ものなので、件数・技術・重大度のどれの根拠にもならない
+	//	resolved            数えるが、**それだけでは立てない**。本物だったものを
+	//	                    片付けた印なので、その後に続きが来たら鎖の前段として要る
+	//	                    （外すと、段ごとに解決した多段攻撃が閾値に届かない）
+	//	auto_resolved       従来どおり。仕組みが閉じただけで人は見ていないので、
+	//	                    これだけの活動でも人に見せる
+	//
+	// つまり「誤検知を除いて閾値以上」かつ「人がまだ片付けていないものが 1 件以上」。
+	//
+	// 重複排除の写し（merged_into）は作られてすぐ resolved になるので、写し自身の
+	// 状態では判断せず、**統合先の状態に従う**。従わないと、代表を誤検知にしても
+	// 写しが件数に残り、逆に代表が未対応でも写しは「解決済み」に見える。写しを
+	// 人が開き直した場合（Active）は、その行自身の状態を使う。
 	rows, err := ce.pool.Query(ctx, `
 		SELECT a.agent_id::text,
 		       array_agg(DISTINCT a.mitre_technique) AS techniques,
@@ -206,7 +228,12 @@ func (ce *CorrelationEngine) runOnce(ctx context.Context) {
 		       -- 行数は「技術 × 重大度の種類」で、アラートの件数に比例しない。
 		       array_agg(DISTINCT a.mitre_technique || ':' || COALESCE(a.severity, 0)::text) AS tech_sev
 		FROM alerts a
+		LEFT JOIN alerts root
+		       ON root.id = a.merged_into
+		      AND a.status NOT IN (`+alertstatus.ActiveSQL+`)
 		WHERE a.created_at > NOW() - $1::interval
+		  AND a.status <> `+alertstatus.FalsePositiveSQL+`
+		  AND root.status IS DISTINCT FROM `+alertstatus.FalsePositiveSQL+`
 		  AND a.mitre_technique ~ '^T[0-9]'
 		  -- 端末のテナントのアラートだけを束ねる（段階 0）。インシデントは端末の
 		  -- テナントに作る（CreateCorrelationIncident）ので、段階 0 より前に既定
@@ -215,6 +242,8 @@ func (ce *CorrelationEngine) runOnce(ctx context.Context) {
 		  AND a.tenant_id = `+store.AlertTenantFromAgentSQL("a.agent_id")+`
 		GROUP BY a.agent_id
 		HAVING COUNT(*) >= $2
+		   AND COUNT(*) FILTER (
+		         WHERE COALESCE(root.status, a.status) IN (`+alertstatus.AwaitingHumanSQL+`)) > 0
 	`, ce.window.String(), ce.threshold)
 	if err != nil {
 		tick.FailComponent(ctx, "correlation", err, "CorrelationEngine: クエリエラー (無視します)")

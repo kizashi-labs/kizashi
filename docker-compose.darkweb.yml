@@ -7,8 +7,10 @@
 # 既定構成では一切発生しません。
 #
 #   1. https://raw.githubusercontent.com/joshhighet/ransomwatch/main/groups.json
-#      … ランサムウェアリークサイトの .onion URL と被害者リスト（起動直後 + 毎日 3:00）
-#   2. https://api.ransomware.live/… … 被害者リスト（起動直後 + 6 時間ごと）
+#      … ランサムウェアリークサイトの .onion URL の一覧（起動直後 + 毎日 3:00）。
+#        更新は終了していて被害者リストは空なので、照合の役には立ちません
+#   2. https://data.ransomware.live/victims.json
+#      … 被害者リスト（起動直後 + 6 時間ごと + 毎日 3:00）。キーワードの照合先
 #   3. Tor SOCKS5 経由での .onion 到達性チェック（毎日 3:00、TOR_PROXY_URL 設定時のみ）
 #
 # 送信するのは取得要求だけで、自組織のテレメトリは送りません。ただし

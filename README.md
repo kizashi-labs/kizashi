@@ -132,6 +132,7 @@ The server only opens connections outwards that you configure yourself. The main
 | Ubuntu / RHEL fix status | `ubuntu.com`, `access.redhat.com` (sends CVE IDs) | `DISTRO_FIX_CHECK_ENABLED=true` |
 | Dark-web monitoring | see `.env.example` | `DARKWEB_MONITOR_ENABLED=true` |
 | Mail (password reset, email MFA) | your SMTP server | `SMTP_HOST` |
+| Server alerts (database down, disk full, …) | your SMTP server or Slack | `ALERT_EMAIL_TO` or `ALERT_SLACK_WEBHOOK_URL`, then `docker compose --profile alerting up -d` |
 | Tracing | your OTLP collector | `OTEL_EXPORTER_OTLP_ENDPOINT` |
 
 Threat-intel feed subscriptions, the vulnerability console, file-reputation services and
@@ -308,6 +309,7 @@ docker compose up -d
 | Ubuntu・RHEL の修正状況 | `ubuntu.com`・`access.redhat.com`（CVE ID を送る） | `DISTRO_FIX_CHECK_ENABLED=true` |
 | ダークウェブ監視 | `.env.example` を参照 | `DARKWEB_MONITOR_ENABLED=true` |
 | メール（パスワードリセット・メール MFA） | 自組織の SMTP | `SMTP_HOST` |
+| サーバの警報（DB の停止・ディスク不足など） | 自組織の SMTP か Slack | `ALERT_EMAIL_TO` か `ALERT_SLACK_WEBHOOK_URL` を設定して `docker compose --profile alerting up -d` |
 | トレーシング | 自組織の OTLP コレクタ | `OTEL_EXPORTER_OTLP_ENDPOINT` |
 
 脅威インテリジェンスフィードの購読、脆弱性の管理画面、ファイル評価サービスなどの外部

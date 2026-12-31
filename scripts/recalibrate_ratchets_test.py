@@ -9,10 +9,13 @@
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -129,6 +132,43 @@ class TestItRefusesToRaise(unittest.TestCase):
             else:
                 got = 'lower'
             self.assertEqual(got, want, f'cur={cur} new={new}')
+
+
+class TestTheSecondRun(unittest.TestCase):
+    """下げたあとの確かめで、機械の都合と試験の失敗を取り違えないこと。"""
+
+    LOWER = (1, 'X を 3 に下げてください')
+    BROKE = (1, '[vitest-pool-runner]: Timeout waiting for worker to respond')
+    FAILED = (1, '\x1b[31m FAIL \x1b[39m tests/lib/a.test.ts > 名前')
+
+    def _main(self, *runs):
+        out = io.StringIO()
+        with mock.patch.object(R, 'SUITES', [('vitest', 'frontend', ['x'])]), \
+                mock.patch.object(R, 'run', side_effect=list(runs)) as run, \
+                mock.patch.object(R, 'find_decl', return_value=(os.path.join(R.ROOT, 'a.ts'), 9)), \
+                mock.patch.object(R, 'lower', return_value=True), \
+                mock.patch.object(sys, 'argv', ['x', '--apply']), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = R.main()
+        self.assertEqual(run.call_count, len(runs))
+        return rc, out.getvalue()
+
+    def test_a_broken_runner_is_tried_once_more(self):
+        broke, _ = self._main(self.LOWER, self.BROKE, (0, ''))
+        clean, _ = self._main(self.LOWER, (0, ''))
+        self.assertEqual(broke, clean)
+
+    def test_a_runner_broken_twice_is_not_green(self):
+        rc, out = self._main(self.LOWER, self.BROKE, self.BROKE)
+        self.assertNotEqual(rc, 0)
+        self.assertIn('測れていません', out)
+        self.assertNotIn('下げたあとも落ちています', out)
+
+    def test_a_real_failure_is_named(self):
+        rc, out = self._main(self.LOWER, self.FAILED)
+        self.assertNotEqual(rc, 0)
+        self.assertIn('下げたあとも落ちています', out)
+        self.assertIn('FAIL  tests/lib/a.test.ts', out.replace('FAIL   ', 'FAIL  '))
 
 
 if __name__ == '__main__':

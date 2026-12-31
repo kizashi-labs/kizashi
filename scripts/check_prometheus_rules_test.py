@@ -553,7 +553,8 @@ class TestTheRealRunbook(unittest.TestCase):
         alerts, sections = collect_runbook()
         self.assertGreater(len(alerts), 25)
         self.assertIn('EDRAgentsOffline', sections)
-        self.assertIn('EDRBackupStale', sections)
+        # 公開版にもある警報を使う（バックアップの警報は公開版に無い）。
+        self.assertIn('EDRDetectionDown', sections)
 
 
 class TestScrapeTargetsAreWatched(unittest.TestCase):

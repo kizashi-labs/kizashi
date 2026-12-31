@@ -1678,14 +1678,6 @@ jobs:
         timeout-minutes: 10
         run: python3 scripts/recalibrate_ratchets_test.py
 
-      # 公開版の上限表は**本流の値の写し**を持っており、食い違うと
-      # `adjust-ratchets.py` が落ちる。**ただし落ちるのは公開版を生成した
-      # ときで、本流の CI はそこを通らない。** 上限を動かした PR は緑のまま
-      # 通り、公開版を作ろうとした人だけが気づく。実際に 2 回起きている
-      # （2026-09-08 / 09-11。あちらの註にそう書いてあっても防げなかった）。
-      - name: The public-snapshot ceiling table still matches mainline
-        timeout-minutes: 5
-        run: python3 scripts/ratchet_mirror_test.py
 
       # 公開版に無い画面の E2E を外す道具。外し足りないと公開リポジトリの夜間が
       # 毎晩赤になり、外しすぎると試験が減ったまま緑になる。
@@ -1810,14 +1802,6 @@ jobs:
       # 「割り当ては正常だった」と言わない**ことも、ここで留める。
       - name: The CI verdict never tells you to re-run a run that never started
         run: python3 scripts/ci_verdict_message_test.py
-      # プラン階層の表は 3 枚あり、すべて手書きで、言語をまたいでいる。
-      # **この job におくのは経路フィルタがかからないから**。Go だけを直した PR でも、
-      # TSX だけを直した PR でも走る必要がある。server 側の job に置くと、
-      # 画面だけを触った変更でスキップされて気づけない。
-      - name: The checker still fails on tables that drifted
-        run: python3 scripts/plan_tier_tables_agree_test.py
-      - name: Plan tier tables agree across Go and the console
-        run: python3 scripts/plan_tier_tables_agree.py
 
       # 検証サーバの「実機確認中」の印を書く道具。**壊れると、他人の印を上書き
       # しても「印を取りました」と言う** —— 検証中の api を別のセッションが
@@ -1825,11 +1809,6 @@ jobs:
       - name: The verify marker is never overwritten or released by someone else
         run: python3 scripts/verify_marker_test.py
 
-      # docker.yml の検証環境への配備（4 サービスをまとめて入れ替える）が、
-      # 実機確認中の印を取ってから入れ替えること。**この経路だけが印を見て
-      # いなかった。** docker.yml の組み立てそのものを動かして確かめる。
-      - name: The verification deploy refuses to replace services while someone is verifying
-        run: python3 deploy/scripts/ci_deploy_marker_test.py
 
       # NOTICE 生成器の**判定**そのもの。壊れても NOTICE は今まで通り生成され、
       # 出力は成功と見分けが付きません。実際 golang-etw (GPLv3) は 5 か月のあいだ

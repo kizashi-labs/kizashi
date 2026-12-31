@@ -57,10 +57,12 @@ type DarkWebScheduler struct {
 	// 取得先 URL。既定は defaultRansomwatchURL で、テストが httptest サーバへ
 	// 向けるためだけに差し替える。
 	ransomwatchURL string
-	enabled        bool
-	slackURL       string // DARKWEB_ALERT_SLACK_WEBHOOK_URL（空なら送信しない）
-	webhookURL     string // DARKWEB_ALERT_WEBHOOK_URL（空なら送信しない）
-	emailCfg       *emailConfig
+	// 同じく、既定は defaultRansomwareLiveURL。
+	ransomwareLiveURL string
+	enabled           bool
+	slackURL          string // DARKWEB_ALERT_SLACK_WEBHOOK_URL（空なら送信しない）
+	webhookURL        string // DARKWEB_ALERT_WEBHOOK_URL（空なら送信しない）
+	emailCfg          *emailConfig
 }
 
 // ransomwatch の被害者リスト取得先。テストから差し替えられるよう、
@@ -82,10 +84,11 @@ func DarkWebEnabled(v string) bool {
 // torProxy が空の場合はヘルスチェックをスキップ（GitHub同期のみ実行）。
 func NewDarkWebScheduler(pool *pgxpool.Pool, torProxy string, enabled bool) *DarkWebScheduler {
 	return &DarkWebScheduler{
-		pool:           pool,
-		torProxy:       torProxy,
-		enabled:        enabled,
-		ransomwatchURL: defaultRansomwatchURL,
+		pool:              pool,
+		torProxy:          torProxy,
+		enabled:           enabled,
+		ransomwatchURL:    defaultRansomwatchURL,
+		ransomwareLiveURL: defaultRansomwareLiveURL,
 	}
 }
 
@@ -499,7 +502,7 @@ func (s *DarkWebScheduler) createAlert(ctx context.Context, title, description s
 
 // ── ransomware.live 統合 ───────────────────────────────────────────────────
 
-const ransomwareLiveURL = "https://data.ransomware.live/victims.json"
+const defaultRansomwareLiveURL = "https://data.ransomware.live/victims.json"
 
 // syncRansomwareLive は ransomware.live の被害者リストを取得し、
 // 監視キーワードと照合して検知結果を生成する。
@@ -508,7 +511,7 @@ func (s *DarkWebScheduler) syncRansomwareLive(ctx context.Context) {
 	slog.Info("DarkWebScheduler: ransomware.live 同期開始")
 
 	client := &http.Client{Timeout: 180 * time.Second} // victims.json は数MB超のため余裕を持たせる
-	resp, err := client.Get(ransomwareLiveURL)
+	resp, err := client.Get(s.ransomwareLiveURL)
 	if err != nil {
 		fail(ctx, err, "DarkWebScheduler: ransomware.live 取得に失敗しました")
 		return
@@ -596,7 +599,17 @@ func (s *DarkWebScheduler) syncRansomwareLive(ctx context.Context) {
 				continue
 			}
 
-			// 重複チェック。読めなかったら「まだ無い」と読まずに、この回を
+			// 国情報を付加した題名と説明文
+			country := v.Country
+			if country == "" {
+				country = "不明"
+			}
+			rlTitle := fmt.Sprintf("[ransomware.live 被害確認] %s — %s (%s)", v.GroupName, v.PostTitle, country)
+
+			// 重複チェック。**保存する題名（rlTitle）と比べること。**
+			// 以前は飾りの付かない v.PostTitle と比べていて永久に一致せず、
+			// 同じ被害について同期のたびに検知行・アラート・緊急通知が
+			// 増え続けた。読めなかったら「まだ無い」と読まずに、この回を
 			// 打ち切って記録する（P4-23。上の checkPostMatches と同じ）。
 			var exists bool
 			if err := s.pool.QueryRow(ctx,
@@ -606,7 +619,7 @@ func (s *DarkWebScheduler) syncRansomwareLive(ctx context.Context) {
 					  AND group_name = $1
 					  AND monitor_value = $2
 					  AND title = $3
-				)`, v.GroupName, m.value, v.PostTitle,
+				)`, v.GroupName, m.value, rlTitle,
 			).Scan(&exists); err != nil {
 				fail(ctx, err, "darkweb: ransomware.live の重複確認を読めません。この回の同期を打ち切り、次の周期で見直します",
 					"group", v.GroupName)
@@ -616,23 +629,13 @@ func (s *DarkWebScheduler) syncRansomwareLive(ctx context.Context) {
 				continue
 			}
 
-			// 国情報を付加した説明文
-			country := v.Country
-			if country == "" {
-				country = "不明"
-			}
 			desc := fmt.Sprintf(
 				"[ransomware.live] ランサムウェアグループ「%s」の被害者リストに「%s」(%s)が掲載されています。"+
 					"キーワード「%s」が一致しました。",
 				v.GroupName, v.PostTitle, country, m.value,
 			)
 			if v.Description != "" && len(v.Description) > 20 {
-				maxLen := 200
-				d := v.Description
-				if len(d) > maxLen {
-					d = d[:maxLen] + "..."
-				}
-				desc += "\n概要: " + d
+				desc += "\n概要: " + truncateRunes(v.Description, 200)
 			}
 
 			rawData, _ := json.Marshal(map[string]any{
@@ -641,7 +644,6 @@ func (s *DarkWebScheduler) syncRansomwareLive(ctx context.Context) {
 				"activity": v.Activity,
 				"website":  v.Website,
 			})
-			rlTitle := fmt.Sprintf("[ransomware.live 被害確認] %s — %s (%s)", v.GroupName, v.PostTitle, country)
 			// 同上（ransomware.live 側）。
 			if _, err := s.pool.Exec(ctx, `
 				INSERT INTO darkweb_findings
@@ -666,4 +668,17 @@ func (s *DarkWebScheduler) syncRansomwareLive(ctx context.Context) {
 	slog.Info("DarkWebScheduler: ransomware.live 同期完了",
 		"total_victims", len(victims), "checked_30d", checked, "matched", matched,
 	)
+}
+
+// truncateRunes は s を先頭から max 文字に切り詰める。
+//
+// バイト数で切ると、日本語などの文字の途中で切れることがある。PostgreSQL は
+// 不正な UTF-8 を断るので、検知行もアラートも保存できず、次の同期でも
+// 「まだ無い」と判定されて緊急通知だけが毎回出る。
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "..."
 }

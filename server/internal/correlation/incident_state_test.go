@@ -159,3 +159,70 @@ func TestAdoptedIncidentReceivesTheWholeWindow(t *testing.T) {
 		t.Errorf("足したアラート = %v, want 4 件（重複なし）", adopted.AlertIDs)
 	}
 }
+
+// 誤検知と判定されたアラートが窓に残っていても、次の 1 件で立て直さないこと。
+//
+// 窓はメモリにあるので、後から付いた判定を知らない。以前は、人がインシデントを
+// 誤検知として閉じても、次に来た 1 件が閉じ済みのアラートごと新しい
+// インシデントを立てていた。
+func TestFalsePositivesInTheWindowDoNotReopenAnIncident(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     string
+		mergedInto bool // 判定を統合先に付け、窓のアラートは統合の写しにする
+		wantNew    bool
+	}{
+		{"誤検知", "false_positive", false, false},
+		{"誤検知の代表に統合された写し", "false_positive", true, false},
+		{"解決済みは鎖の前段として残す", "resolved", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, agent, _, first, inc := stateFixture(t)
+			ctx := context.Background()
+			t.Cleanup(func() {
+				_, _ = pool.Exec(context.Background(), `DELETE FROM alerts WHERE agent_id = $1::uuid`, agent)
+			})
+			insert := func(id, status string, into *string) {
+				t.Helper()
+				if _, err := pool.Exec(ctx, `
+					INSERT INTO alerts (id, agent_id, severity, status, title, merged_into)
+					VALUES ($1::uuid, $2::uuid, 8, $3, 'corr-fp', $4::uuid)`, id, agent, status, into); err != nil {
+					t.Fatalf("アラートを置けません: %v", err)
+				}
+			}
+			status, into := tc.status, (*string)(nil)
+			if tc.mergedInto {
+				root := uuid.NewString()
+				insert(root, tc.status, nil)
+				status, into = "resolved", &root
+			}
+			for _, id := range inc.AlertIDs {
+				insert(id, status, into)
+			}
+			if _, err := pool.Exec(ctx, `UPDATE incidents SET status = 'closed' WHERE id = $1::uuid`, inc.ID); err != nil {
+				t.Fatalf("インシデントを閉じられません: %v", err)
+			}
+			inc.CreatedAt = time.Now().Add(-2 * persistGrace) // 書きかけの猶予を過ぎた形にする
+
+			fresh := uuid.NewString()
+			insert(fresh, "open", nil)
+			again := first.ProcessAlert(ctx, fresh, agent, "process", "", 8, nil)
+			if (again != nil) != tc.wantNew {
+				t.Fatalf("新しいインシデント = %+v, 作るはず = %v", again, tc.wantNew)
+			}
+			if tc.wantNew {
+				return
+			}
+			// 新しいアラートは窓に残り、次の本物と合わせて閾値に届けば立つ。
+			next := uuid.NewString()
+			insert(next, "open", nil)
+			got := first.ProcessAlert(ctx, next, agent, "process", "", 8, nil)
+			if got == nil {
+				t.Fatal("未対応のアラートが閾値に届いたのにインシデントができません")
+			}
+			if len(got.AlertIDs) != 2 || got.AlertIDs[0] != fresh || got.AlertIDs[1] != next {
+				t.Errorf("紐付けたアラート = %v, want [%s %s]（誤検知を含めない）", got.AlertIDs, fresh, next)
+			}
+		})
+	}
+}

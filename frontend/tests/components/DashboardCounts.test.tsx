@@ -22,6 +22,7 @@ interface Row { id: string; status: string; severity?: number; title?: string }
 let agents: Row[] = []
 let incidents: Row[] = []
 let failing: string[] = []
+let complianceScores: { framework: string; score: number }[] = []
 
 const rows = (n: number, status: string, extra: Partial<Row> = {}): Row[] =>
   Array.from({ length: n }, (_, i) => ({ id: `${status}-${extra.severity ?? ''}-${i}`, title: `${status} ${i}`, status, ...extra }))
@@ -78,7 +79,10 @@ function serve(path: string): unknown {
     case '/api/v1/dashboard/preferences':
       return { widgets: [] }
     case '/api/v1/compliance/scores':
-      return { data: [] }
+      return { data: complianceScores }
+    // 一覧は 200 件で切れ、件数は counts が言う（soc_queue_handler.go の WorkQueue）。
+    case '/api/v1/soc/work-queue':
+      return { urgent: Array(200).fill({}), today: [], week: [], counts: { urgent: 230, today: 126, week: 49 }, total: 405 }
   }
   throw new Error('HTTP 404')
 }
@@ -131,6 +135,7 @@ async function tile(label: string) {
 beforeEach(() => {
   localStorage.clear()
   failing = []
+  complianceScores = []
   // 生きている端末は 7 + 3 + 1 + 1 = 12 台。30 日以上未確認と削除済みは母数に入れない。
   agents = [
     ...rows(7, 'online'), ...rows(3, 'offline'), ...rows(1, 'isolated'), ...rows(1, 'error'),
@@ -204,6 +209,30 @@ describe('ダッシュボードの件数', () => {
     const inc = await tile('オープンインシデント')
     expect(inc.getByText('253')).toBeTruthy()
     expect(inc.getByText('うち Critical 3件以上')).toBeTruthy()
+  })
+})
+
+describe('SOC ワークキューとセキュリティスコア', () => {
+  it('ワークキューは、一覧に載る 200 件ではなく総数を出す', async () => {
+    renderDashboard(['soc_queue_summary'])
+    expect((await screen.findByText('緊急')).previousElementSibling?.textContent).toBe('230')
+    expect(screen.getByText('今日中').previousElementSibling?.textContent).toBe('126')
+    expect(screen.getByText('今週中').previousElementSibling?.textContent).toBe('49')
+  })
+
+  const score = () => screen.getAllByText('セキュリティスコア').find(e => e.tagName === 'P' && e.previousElementSibling)?.previousElementSibling?.textContent
+  it('スコアが 1 件も無いときは「0・危険」ではなく「未計測」', async () => {
+    renderDashboard(['security_score'])
+    expect(await screen.findByText('未計測')).toBeTruthy()
+    expect(score()).toBe('—')
+    expect(screen.queryByText('危険')).toBeNull()
+  })
+
+  it('本当に 0 点なら「0・危険」のまま', async () => {
+    complianceScores = [{ framework: 'nist', score: 0 }]
+    renderDashboard(['security_score'])
+    expect(await screen.findByText('危険')).toBeTruthy()
+    expect(score()).toBe('0')
   })
 })
 

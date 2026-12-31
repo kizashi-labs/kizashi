@@ -31,20 +31,12 @@ decide whether machine translation is worth it.
 | [`管理者運用ガイド.md`](../管理者運用ガイド.md) | Day-to-day administration: users, tenants, retention, backups |
 | [`製品取扱説明書.md`](../製品取扱説明書.md) | Full product manual |
 | [`運用ランブック.md`](../運用ランブック.md) | On-call runbook: what to do when a component fails |
-| [`インシデント対応SOP.md`](../インシデント対応SOP.md) | Incident response standard operating procedure |
-| [`SOC規模別運用ガイド.md`](../SOC規模別運用ガイド.md) | Staffing and process by SOC size |
-| [`自動隔離・SOAR設定ガイド.md`](../自動隔離・SOAR設定ガイド.md) | Automatic isolation and playbook tuning — **read before enabling auto-isolation** |
-| [`状況別画面確認ガイド.md`](../状況別画面確認ガイド.md) | "Something happened — which screen do I open?" |
 
 ### Detection engineering
 
 | Document | What it covers |
 |---|---|
-| [`検知ルールの二重管理とデプロイ.md`](../検知ルールの二重管理とデプロイ.md) | **Important.** Built-in Sigma rules and database Sigma rules are two separate engines. Read this when a rule you edited does not fire |
-| [`ATT&CK検知カバレッジ監査.md`](../ATT&CK検知カバレッジ監査.md) | Which ATT&CK techniques are covered |
-| [`ATT&CK検知率測定計画.md`](../ATT&CK検知率測定計画.md) | How detection rate is measured |
 | `検知率向上_*.md` (30+ files) | Per-investigation write-ups of detection gaps and their fixes |
-| [`マルウェア対応シナリオ.md`](../マルウェア対応シナリオ.md) | Worked malware response scenarios |
 
 ### Platform and security
 
@@ -55,8 +47,6 @@ decide whether machine translation is worth it.
 | [`security/RLS-fail-closed設計.md`](../security/RLS-fail-closed設計.md) | Why RLS fails closed and what that costs |
 | [`エージェントコード署名.md`](../エージェントコード署名.md) | Signing agent binaries |
 | [`アンインストール保護.md`](../アンインストール保護.md) | Tamper protection |
-| [`CI・デプロイ運用とコスト最適化.md`](../CI・デプロイ運用とコスト最適化.md) | CI and deployment |
-| [`SDK開発者ガイド.md`](../SDK開発者ガイド.md) | Python and TypeScript client SDKs |
 
 Design documents live under [`docs/design/`](../design/), and are Japanese-only.
 

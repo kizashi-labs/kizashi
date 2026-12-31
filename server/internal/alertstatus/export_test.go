@@ -21,6 +21,11 @@ func HumanResolvedSQLForTest() string {
 	return alertstatus.HumanResolvedSQL
 }
 
+// 人がまだ片付けていない集合の橋。
+func AwaitingHumanForTest() []string  { return alertstatus.AwaitingHuman }
+func AwaitingHumanSQLForTest() string { return alertstatus.AwaitingHumanSQL }
+func FalsePositiveSQLForTest() string { return alertstatus.FalsePositiveSQL }
+
 // Active の橋。
 func ActiveForTest() []string       { return alertstatus.Active }
 func ActiveSQLForTest() string      { return alertstatus.ActiveSQL }

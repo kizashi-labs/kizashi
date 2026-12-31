@@ -225,6 +225,17 @@ func (e *Engine) processAlert(
 			continue
 		}
 
+		// 誤検知と判定されたアラートを窓から外し、残りで閾値を測り直す。
+		// 窓はメモリにあり、後から付いた判定を知らない。外さないと、人が誤検知として
+		// 閉じたインシデントが、次の無関係な 1 件で同じアラートごと立て直される。
+		if e.pool != nil {
+			buf = e.dropFalsePositives(ctx, buf)
+			e.eventBuffer[key] = buf
+			if len(buf) < rule.MinEvents {
+				continue
+			}
+		}
+
 		// Create a new incident
 		incident := e.createIncident(rule, buf)
 		incident.TenantID = tenant
@@ -494,6 +505,60 @@ func (e *Engine) openIncidentIDFromDB(ctx context.Context, tenant, ruleID string
 		return "", nil
 	}
 	return id, err
+}
+
+// dropFalsePositives は、人が誤検知と判定したアラートを除いた窓を返す。
+//
+// 重複排除の写しは統合先の判定に従う（写し自身は統合された時点で resolved になる。
+// detection.CorrelationEngine.runOnce と同じ扱い）。解決済み（resolved）は外さない ——
+// 本物だった段なので、続きが来たときに鎖の一部として要る。ここへ来るのは必ず
+// 新しいアラートが着いたときなので、解決済みだけから立つことは無い。
+//
+// 読めなかったときは窓をそのまま返す（DB の一時的な失敗で攻撃の鎖を見落とさない）。
+// 行がまだ無いアラートも残す。e.mu を持ったまま聞くので待ち時間は短くする。
+func (e *Engine) dropFalsePositives(ctx context.Context, buf []alertEvent) []alertEvent {
+	ids := make([]string, 0, len(buf))
+	for _, ev := range buf {
+		if ev.AlertID != "" {
+			ids = append(ids, ev.AlertID)
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, openIncidentLookupTimeout)
+	defer cancel()
+	fps, err := e.falsePositiveIDs(ctx, ids)
+	if err != nil {
+		metrics.BackgroundFailed("correlation_false_positive_lookup", err,
+			"correlation: アラートの判定を DB から読めません。誤検知を除かずに束ねます")
+		return buf
+	}
+	if len(fps) == 0 {
+		return buf
+	}
+	drop := toSet(fps)
+	kept := make([]alertEvent, 0, len(buf))
+	for _, ev := range buf {
+		if _, fp := drop[ev.AlertID]; !fp {
+			kept = append(kept, ev)
+		}
+	}
+	return kept
+}
+
+func (e *Engine) falsePositiveIDs(ctx context.Context, ids []string) ([]string, error) {
+	rows, err := e.pool.Query(ctx,
+		`SELECT a.id::text
+		 FROM alerts a
+		 LEFT JOIN alerts root
+		        ON root.id = a.merged_into
+		       AND a.status NOT IN (`+alertstatus.ActiveSQL+`)
+		 WHERE a.id = ANY($1::uuid[])
+		   AND (a.status = `+alertstatus.FalsePositiveSQL+`
+		     OR root.status = `+alertstatus.FalsePositiveSQL+`)`,
+		ids)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 func (e *Engine) createIncident(rule *CorrelationRule, events []alertEvent) *Incident {

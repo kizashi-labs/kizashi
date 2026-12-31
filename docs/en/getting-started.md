@@ -154,12 +154,12 @@ two. If it doesn't, start at
 ## 7. Before you rely on it
 
 - **Auto-isolation is gated behind `AUTO_ISOLATE_MIN_SEVERITY` (default `9`).**
-  Read [`自動隔離・SOAR設定ガイド.md`](../自動隔離・SOAR設定ガイド.md) before
+  Read 「自動隔離・SOAR設定ガイド」 (not in this edition) before
   lowering it. An over-eager threshold isolates hosts on false positives, and
   recovering an isolated host takes longer than you expect.
 - **Two Sigma engines exist** — built-in rules compiled into the API service,
   and database rules you can edit at runtime. Editing one does not change the
-  other. [`検知ルールの二重管理とデプロイ.md`](../検知ルールの二重管理とデプロイ.md)
+  other. 「検知ルールの二重管理とデプロイ」 (not in this edition)
   explains which is which; you will need it the first time an edited rule
   doesn't fire.
 - **Kernel-level prevention is an unvalidated proof of concept.** Detection and

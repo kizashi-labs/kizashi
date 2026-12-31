@@ -76,7 +76,7 @@ Everything below is off until you configure it:
 
 | Variable | Default | Enables |
 |---|---|---|
-| `DARKWEB_MONITOR_ENABLED` | `false` | Ransomware leak-site monitoring (ransomwatch, ransomware.live) |
+| `DARKWEB_MONITOR_ENABLED` | `false` | Ransomware leak-site monitoring. Keywords are matched against ransomware.live; ransomwatch (no longer updated) only supplies the list of leak sites |
 | `TOR_PROXY_URL` | empty | SOCKS5 proxy for `.onion` reachability checks. Empty skips them |
 | `DARKWEB_ALERT_SLACK_WEBHOOK_URL`, `DARKWEB_ALERT_WEBHOOK_URL`, `DARKWEB_ALERT_EMAIL_TO` | empty | Immediate notification on a dark-web hit |
 | `VIRUSTOTAL_API_KEY` | empty | File/hash reputation lookups |

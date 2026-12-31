@@ -323,6 +323,7 @@ services:
       ALERT_RETAIN_DAYS: ${ALERT_RETAIN_DAYS:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       AUDIT_RETAIN_DAYS: ${AUDIT_RETAIN_DAYS:-}
+      EDR_BUSINESS_TZ: ${EDR_BUSINESS_TZ:-}
       BRIEFING_EMAIL_FROM: ${BRIEFING_EMAIL_FROM:-}
       BRIEFING_EMAIL_TO: ${BRIEFING_EMAIL_TO:-}
       BRIEFING_SLACK_WEBHOOK_URL: ${BRIEFING_SLACK_WEBHOOK_URL:-}
@@ -606,6 +607,57 @@ services:
 
   # ── Observability ────────────────────────────
 
+  # Prometheus の警報の材料を出す 3 つ。無いと「DB が落ちた」「NATS が詰まった」
+  # 「ディスクが足りない」の警報が、評価されても永久に鳴らない。
+  node-exporter:
+    logging: *capped-logging
+    image: prom/node-exporter:v1.7.0
+    # root 以外で動かす。ホストの / を読み取り専用で載せるので、root で動くと CA の
+    # 秘密鍵（0600）まで読める。
+    user: "65534:65534"
+    container_name: edr-node-exporter
+    restart: unless-stopped
+    command:
+      - '--path.rootfs=/host'
+      - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
+      - '--collector.textfile.directory=/host/var/lib/edr-drift'
+    pid: host
+    volumes:
+      # rslave は付けない。Docker Desktop では / が共有マウントでなく、コンテナが
+      # 起動しない（2026-12-31 実測）。
+      - /:/host:ro
+    networks:
+      - kizashi-internal
+
+  nats-exporter:
+    logging: *capped-logging
+    image: natsio/prometheus-nats-exporter:0.15.0
+    container_name: edr-nats-exporter
+    restart: unless-stopped
+    command: ["-varz", "-connz", "-jsz=all", "-port", "7777", "http://nats-1:8222"]
+    depends_on:
+      nats-1:
+        condition: service_healthy
+    networks:
+      - kizashi-internal
+
+  postgres-exporter:
+    logging: *capped-logging
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.15.0
+    container_name: edr-postgres-exporter
+    restart: unless-stopped
+    environment:
+      # パスワードを DSN に埋めない。記号を含むと URL として読めず、pg_up が 0 になる
+      # （DB が落ちたのと区別がつかない）。
+      DATA_SOURCE_URI: "postgres:5432/edrplatform?sslmode=disable"
+      DATA_SOURCE_USER: edr
+      DATA_SOURCE_PASS: ${POSTGRES_PASSWORD:-edr_dev_password}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - kizashi-internal
+
   prometheus:
     logging: *capped-logging
     image: prom/prometheus:v2.52.0
@@ -634,6 +686,84 @@ services:
       - api
     networks:
       - kizashi-internal
+
+  # 警報を届ける係。**宛先（ALERT_EMAIL_TO と SMTP_*、または ALERT_SLACK_WEBHOOK_URL）が
+  # 無いと起動しない**ので、既定では動かさない。宛先を .env に書いてから:
+  #
+  #   docker compose --profile alerting up -d
+  #
+  # 動かさない間も警報は評価され、Prometheus の画面（127.0.0.1:9095）で見られる。
+  alertmanager:
+    profiles: ["alerting"]
+    logging: *capped-logging
+    image: prom/alertmanager:v0.27.0
+    container_name: edr-alertmanager
+    restart: unless-stopped
+    # 秘密を tmpfs に書いてから起動します。イメージのディスクには残りません。
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        # 秘密を書き出し、雛形（alertmanager.yml）から起動に使う写しを描き出す。
+        # 宛先の有無の判定と起動ログの警告は render.sh が持つ（台帳 P1-20、
+        # 2026-12-04）。**メールも Slack も未設定なら exit 1** —— warning 以下が
+        # どこにも届かないまま起動するより、落ちて見える方がよい。
+        # Slack だけが空なら、Slack の受け手を外して起動する（ログで言う）。
+        sh /etc/alertmanager/config/render.sh \
+          /etc/alertmanager/config/alertmanager.yml \
+          /etc/alertmanager/secrets \
+          /etc/alertmanager/secrets/alertmanager.yml
+        # ★読むのは写し。雛形を変えたら restart、.env を変えたら作り直し（up -d）。
+        exec /bin/alertmanager \
+          --config.file=/etc/alertmanager/secrets/alertmanager.yml \
+          --storage.path=/alertmanager \
+          --web.external-url=$${ALERT_EXTERNAL_URL:-http://localhost:9093}
+    environment:
+      # 警報メール（既定の受け手）。SMTP_* は api と同じ値を使う。
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-}
+      ALERT_EMAIL_FROM: ${ALERT_EMAIL_FROM:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      # 任意。空なら Slack の受け手を外して起動する。
+      ALERT_SLACK_WEBHOOK_URL: ${ALERT_SLACK_WEBHOOK_URL:-}
+      ALERT_WATCHDOG_URL: ${ALERT_WATCHDOG_URL:-}
+      ALERT_PUSHOVER_USER_KEY: ${ALERT_PUSHOVER_USER_KEY:-}
+      ALERT_PUSHOVER_TOKEN: ${ALERT_PUSHOVER_TOKEN:-}
+      ALERT_EXTERNAL_URL: ${ALERT_EXTERNAL_URL:-http://localhost:9093}
+    ports:
+      - "127.0.0.1:${ALERTMANAGER_PORT:-9093}:9093"
+    volumes:
+      # 設定は**ディレクトリごと**配る。秘密は別の /etc/alertmanager/secrets（tmpfs）に書く。
+      - ./deploy/alertmanager:/etc/alertmanager/config:ro
+      - alertmanager_data:/alertmanager
+    tmpfs:
+      # uid を指定する。イメージは nobody (65534) で動き、root 所有の tmpfs には書けない。
+      - /etc/alertmanager/secrets:mode=700,uid=65534,gid=65534
+    depends_on:
+      - prometheus
+    networks:
+      # 両方要る。internal は prometheus から名前で引くため、external は宛先へ出るため。
+      - kizashi-internal
+      - kizashi-external
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:9093/-/healthy || exit 1"]
+      interval: 30s
+      timeout: 10s
+      start_period: 15s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    labels:
+      com.edr.component: "monitoring"
+      com.edr.service: "alertmanager"
 
   grafana:
     logging: *capped-logging
@@ -675,6 +805,7 @@ volumes:
   nats_data_2:
   nats_data_3:
   prometheus_data:
+  alertmanager_data:
   grafana_data:
   certs_data:
   ca_signer:

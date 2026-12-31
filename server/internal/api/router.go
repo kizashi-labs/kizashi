@@ -2478,6 +2478,7 @@ func (s *Server) darkwebStatusHandler() gin.HandlerFunc {
 			c.JSON(http.StatusOK, gin.H{"enabled": false})
 			return
 		}
+		enabled, torConfigured := darkwebRuntime()
 		ctx := c.Request.Context()
 		var totalSites, activeSites, totalFindings, totalMonitors int
 		if !handlers.ReadOK(c, s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM darkweb_ransomware_sites WHERE onion_url != '__cache__'`).Scan(&totalSites)) {
@@ -2493,7 +2494,8 @@ func (s *Server) darkwebStatusHandler() gin.HandlerFunc {
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{
-			"enabled":        true,
+			"enabled":        enabled,
+			"tor_configured": torConfigured,
 			"total_sites":    totalSites,
 			"active_sites":   activeSites,
 			"total_findings": totalFindings,

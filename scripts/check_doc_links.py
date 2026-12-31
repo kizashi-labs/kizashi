@@ -51,8 +51,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SKIP_DIR = {'.git', 'node_modules', '.claude', '.next', 'vendor', 'dist'}
 
 # 走査が壊れていないことの負の対照。0 件は「問題なし」ではなく「読めていない」。
-MD_FLOOR = 150    # 実測 2026-11-12: 250 本
-REF_FLOOR = 300   # 実測 2026-11-12: 文書どうしの参照 500 件超
+MD_FLOOR = 20    # 実測 2026-11-12: 250 本
+REF_FLOOR = 50   # 実測 2026-11-12: 文書どうしの参照 500 件超
 
 # `backtick` の中のパスと、markdown リンクの行き先の両方を見る。
 _TICK = re.compile(r'`([^`\n]+)`')

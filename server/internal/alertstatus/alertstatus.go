@@ -55,6 +55,23 @@ var HumanResolved = []string{"resolved", "closed"}
 // HumanResolvedSQL は HumanResolved の SQL 形（TestHumanResolvedSQLMatchesHumanResolved）。
 const HumanResolvedSQL = `'resolved','closed'`
 
+// FalsePositiveSQL は「誤検知」の SQL 形。人が「起きていない」と判定したもので、
+// 攻撃の証拠として数えてはいけない（相関がインシデントを作り直す。
+// `detection.CorrelationEngine.runOnce`・`correlation.Engine`）。
+const FalsePositiveSQL = `'false_positive'`
+
+// AwaitingHuman は「人がまだ片付けていない」alerts.status の一覧。
+//
+// **`Active` に `auto_resolved` を足したものです。** 仕組みが閉じたものは
+// 終わってはいるが、人は見ていない。「新しい事案として人に見せる必要が
+// あるか」を問うときに `Active` を使うと、自動で閉じた後の攻撃の連鎖を
+// 見落とします。
+var AwaitingHuman = []string{"open", "investigating", "auto_resolved"}
+
+// AwaitingHumanSQL は AwaitingHuman の SQL 形
+// （TestAwaitingHumanIsWhatPeopleHaveNotJudged が食い違いを留める）。
+const AwaitingHumanSQL = `'open','investigating','auto_resolved'`
+
 // Active は「まだ対応が終わっていない」alerts.status の一覧。`Closed` の裏側。
 //
 // **周期実行の通知が、これを見ずに時間窓だけで重複を判定していました。**

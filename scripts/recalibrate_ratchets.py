@@ -159,6 +159,20 @@ def lower(path: str, name: str, new: int) -> bool:
     return True
 
 
+# vitest の worker が起動できなかった（混んだ機械で出る）ときの文言。
+RUNNER_BROKE = (
+    'Failed to start', 'Timeout waiting for worker to respond',
+    'Timeout starting', 'Worker exited unexpectedly',
+)
+
+
+def failed_claims(out: str) -> list[str]:
+    """落ちた試験を名指しする行。vitest の `FAIL <ファイル>` も拾う。"""
+    lines = (re.sub(r'\x1b\[[0-9;]*m', '', ln).strip() for ln in out.splitlines())
+    return [ln[:160] for ln in lines
+            if 'AssertionError' in ln or ln.startswith(('--- FAIL', 'FAIL '))]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument('--apply', action='store_true',
@@ -257,18 +271,13 @@ def main() -> int:
             # 待ち時間は vitest の中の定数（cli-api の START_TIMEOUT = 6e4、
             # WORKER_START_TIMEOUT = 9e4）で、設定から変えられない。
             # `testTimeout` はテストの中身の上限なので、ここには効かない。
-            RUNNER_BROKE = (
-                'Failed to start', 'Timeout waiting for worker to respond',
-                'Timeout starting', 'Worker exited unexpectedly',
-            )
             if any(k in out for k in RUNNER_BROKE):
                 failed_to_run.append(
                     f'{label}: worker を起動できず、走り切っていません。'
                     f'まとめ行の件数は走ったぶんだけなので、緑の証拠になりません。'
                     f'**測れていません** —— 同じ木で走らせ直してください')
                 continue
-            claims = [ln.strip()[:160] for ln in out.splitlines()
-                      if 'AssertionError' in ln or ln.lstrip().startswith('--- FAIL')]
+            claims = failed_claims(out)
             unexplained.append(
                 f'{label}: 落ちていますが、下げられる指摘が1つも取れませんでした。'
                 f'**上限を実測より下げた（＝劣化した）可能性があります。**')
@@ -278,9 +287,17 @@ def main() -> int:
         # 下げたなら、緑になったことを確かめる。**下げっぱなしにしない。**
         if args.apply:
             code2, out2 = run(cwd, cmd)
+            # 2 回目も、走り切れなかっただけの回がある（2026-12-31、CI と重なった
+            # 生成が「下げたあとも落ちています」だけを残して 37 分で止まった）。
+            if code2 != 0 and any(k in out2 for k in RUNNER_BROKE):
+                code2, out2 = run(cwd, cmd)
+                if code2 != 0 and any(k in out2 for k in RUNNER_BROKE):
+                    failed_to_run.append(
+                        f'{label}: 下げたあとの確かめで worker を起動できませんでした。'
+                        f'**測れていません** —— 機械が空いてから走らせ直してください')
+                    continue
             if code2 != 0:
-                claims = [ln.strip()[:160] for ln in out2.splitlines()
-                          if 'AssertionError' in ln or ln.lstrip().startswith('--- FAIL')]
+                claims = failed_claims(out2)
                 unexplained.append(f'{label}: 下げたあとも落ちています')
                 unexplained.extend(f'    {c}' for c in claims[:5])
 

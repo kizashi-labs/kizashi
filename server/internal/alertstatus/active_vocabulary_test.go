@@ -47,6 +47,30 @@ func TestIsActiveAndIsClosedAgree(t *testing.T) {
 	}
 }
 
+// `AwaitingHuman` は「人の判定（解決・誤検知）が付いていないもの」の全部であること。
+// 状態を足したときにどちらにも入れ忘れると、相関がその状態のアラートだけの
+// 活動を黙って見送る。
+func TestAwaitingHumanIsWhatPeopleHaveNotJudged(t *testing.T) {
+	if want := sqlOf(AwaitingHumanForTest()); AwaitingHumanSQLForTest() != want {
+		t.Errorf("`AwaitingHumanSQL` が %q で、`AwaitingHuman` から作った %q と違います",
+			AwaitingHumanSQLForTest(), want)
+	}
+	judged := map[string]bool{strings.Trim(FalsePositiveSQLForTest(), "'"): true}
+	for _, s := range HumanResolvedForTest() {
+		judged[s] = true
+	}
+	awaiting := map[string]bool{}
+	for _, s := range AwaitingHumanForTest() {
+		awaiting[s] = true
+	}
+	for _, s := range append(append([]string{}, ActiveForTest()...), ClosedForTest()...) {
+		if judged[s] == awaiting[s] {
+			t.Errorf("status %q: 人の判定あり=%v・人の判定待ち=%v。どちらか一方だけに入れること",
+				s, judged[s], awaiting[s])
+		}
+	}
+}
+
 // ★**`contained` を入れないこと。** `alerts.status` には出てこない語彙で、
 // インシデント側（`IncidentClosed` の注記）のものです。入れると、`alerts` を
 // 読む側が存在しない状態を待ち続けます。

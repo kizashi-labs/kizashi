@@ -944,17 +944,18 @@ function ActiveIncidentsWidget() {
 }
 
 function SecurityScoreWidget({ scores }: { scores: ComplianceScore[] }) {
+  // 1 件も無いのは「測っていない」であって 0 点ではない（以前は「0・危険」と出ていた）。
   const avg = scores.length > 0
     ? Math.round(scores.reduce((sum, s) => sum + s.score, 0) / scores.length)
-    : 0
-  const color = avg >= 80 ? '#00e676' : avg >= 60 ? '#ff9800' : '#e8002d'
-  const label = avg >= 80 ? '良好' : avg >= 60 ? '注意' : '危険'
+    : null
+  const color = avg === null ? '#3d5068' : avg >= 80 ? '#00e676' : avg >= 60 ? '#ff9800' : '#e8002d'
+  const label = avg === null ? '未計測' : avg >= 80 ? '良好' : avg >= 60 ? '注意' : '危険'
 
   return (
     <div className="flex flex-col items-center justify-center h-full gap-3">
       <TrendingUp className="w-8 h-8" style={{ color }} />
       <div className="text-center">
-        <p className="text-4xl font-extrabold tabular-nums" style={{ color }}>{avg}</p>
+        <p className="text-4xl font-extrabold tabular-nums" style={{ color }}>{avg ?? '—'}</p>
         <p className="text-xs text-[#3d5068] mt-1">セキュリティスコア</p>
       </div>
       <span className="px-3 py-1 rounded-full text-xs font-semibold"
@@ -1237,7 +1238,11 @@ function WatchlistHitsWidget() {
 
 // ── SOC Work Queue Summary Widget ────────────────────────────────
 
-interface WorkQueueSummary { urgent: unknown[]; today: unknown[]; week: unknown[]; total: number }
+interface WorkQueueSummary {
+  urgent: unknown[]; today: unknown[]; week: unknown[]; total: number
+  /** 優先度ごとの総数。配列は先頭だけ（アラート 200・インシデント 100 件まで）。 */
+  counts?: { urgent: number; today: number; week: number }
+}
 
 function SocQueueSummaryWidget() {
   const { data, isLoading, isError } = useQuery<WorkQueueSummary>({
@@ -1256,9 +1261,9 @@ function SocQueueSummaryWidget() {
     return <WidgetFetchFailed what="SOC ワークキューの件数" />
   }
 
-  const urgent = data.urgent?.length ?? 0
-  const today  = data.today?.length  ?? 0
-  const week   = data.week?.length   ?? 0
+  const urgent = data.counts?.urgent ?? data.urgent?.length ?? 0
+  const today  = data.counts?.today  ?? data.today?.length  ?? 0
+  const week   = data.counts?.week   ?? data.week?.length   ?? 0
 
   return (
     <div className="flex flex-col gap-3 h-full py-1">

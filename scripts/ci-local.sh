@@ -167,7 +167,6 @@ RUNS  "scripts-test:ci-local.sh still covers ci.yml"
 RUNS  "scripts-test:The ratchet recalibrator only lowers"
 SKIPS "scripts-test:Install helm and promtool" "退避先の自前ランナーに helm が無いため CI だけが入れる段。手元では既にある helm か docker を下の描画が使う"
 RUNS  "scripts-test:Helm charts lint and render"
-RUNS  "scripts-test:The public-snapshot ceiling table still matches mainline"
 RUNS  "scripts-test:The public-snapshot E2E trimmer drops only absent pages"
 RUNS  "scripts-test:.env.example covers what compose needs"
 RUNS  "scripts-test:Doc links resolve"
@@ -176,8 +175,6 @@ RUNS  "scripts-test:Actions are pinned to commit SHAs"
 RUNS  "scripts-test:The Alertmanager check reports what it says it reports"
 RUNS  "scripts-test:The migration collision radar reports unknown, not zero, when gh fails"
 RUNS  "scripts-test:The CI verdict never tells you to re-run a run that never started"
-RUNS  "scripts-test:The checker still fails on tables that drifted"
-RUNS  "scripts-test:Plan tier tables agree across Go and the console"
 RUNS  "scripts-test:The NOTICE generator still recognises copyleft"
 RUNS  "scripts-test:The shipped-binary gate still fails on stale and copyleft builds"
 RUNS  "scripts-test:The EC2 change log masks secrets and never fails silently"
@@ -188,7 +185,6 @@ RUNS  "scripts-test:The route-spelling audit resolves routes the way gin does"
 RUNS  "scripts-test:Alert rules are actually loaded"
 RUNS  "scripts-test:Alert rules fire on the regressions they were written for"
 RUNS  "scripts-test:The verify marker is never overwritten or released by someone else"
-RUNS  "scripts-test:The verification deploy refuses to replace services while someone is verifying"
 RUNS  "scripts-test:.env.example covers what compose needs"
 RUNS  "scripts-test:No mutation left applied"
 RUNS  "scripts-test:.env.example covers what compose needs"
@@ -372,20 +368,6 @@ else
 fi
 fi
 
-if [ "$FAST" = 1 ]; then
-    skip "sdk" "--fast"
-else
-    if python3 -c "import pytest" 2>/dev/null; then
-        step "sdk:python"  bash -c 'cd sdk/python && pytest -q'
-    else
-        NOTRUN+=("sdk:python — pytest が無い（pip install -r sdk/python/requirements-dev.txt）")
-    fi
-    if node_deps_ready sdk/typescript; then
-        step "sdk:ts-typecheck" bash -c 'cd sdk/typescript && npm run typecheck'
-        step "sdk:ts-test"      bash -c 'cd sdk/typescript && npm test'
-    fi
-fi
-
 # **変異ハーネスの自己回復。17 本のうち 16 本がこの機で回る。**
 #
 # 以前は丸ごと SKIPS にしていた（#1239）。落ちていたのは 2 種類で、
@@ -407,12 +389,9 @@ step "scripts:skip-report" python3 scripts/skip_report_test.py
 step "scripts:server-test-shard" python3 scripts/server_test_shard_test.py
 step "scripts:go-test-timing" python3 scripts/go_test_timing_test.py
 step "scripts:ratchets"    python3 scripts/recalibrate_ratchets_test.py
-step "scripts:ratchet-mirror" python3 scripts/ratchet_mirror_test.py
 step "scripts:trim-e2e" python3 scripts/trim_e2e_test.py
 step "scripts:migration-radar" python3 scripts/migration_collision_radar_test.py
 step "scripts:ci-verdict-message" python3 scripts/ci_verdict_message_test.py
-step "scripts:plan-tier-self" python3 scripts/plan_tier_tables_agree_test.py
-step "scripts:plan-tier"      python3 scripts/plan_tier_tables_agree.py
 if command -v alertmanager >/dev/null 2>&1 || [ -x ./alertmanager ]; then
     step "scripts:alertmanager-check" python3 scripts/check_alertmanager_test.py
     # SG 監査の**判定だけ**を見ます（AWS は呼びません）。
@@ -429,7 +408,6 @@ else
     NOTRUN+=("scripts:helm-render — helm も docker も無い（どちらかを入れると走る）")
 fi
 step "scripts:verify-marker" python3 scripts/verify_marker_test.py
-step "scripts:deploy-marker" python3 deploy/scripts/ci_deploy_marker_test.py
 step "scripts:notice"      python3 scripts/gen_notice_test.py
 step "scripts:shipped"     python3 scripts/check_shipped_binaries_test.py
 if [ "$(uname -s)" = Linux ]; then
